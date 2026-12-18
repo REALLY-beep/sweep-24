@@ -1,0 +1,183 @@
+import type { ParsedQuery, ParsedToken } from "../server/domain/normalize";
+import type { Confidence, Valuation, ValuationReason, Verdict } from "../server/domain/valuation";
+
+export type { ParsedQuery, ParsedToken, Confidence, Valuation, ValuationReason, Verdict };
+
+export type RiskSeverity = "low" | "medium" | "high";
+export type ConditionKey = "like_new" | "good" | "used" | "damaged";
+export type ListingStatus = "new" | "contacted" | "bought" | "declined";
+
+export interface RiskFlagDTO {
+  code: string;
+  label: string;
+  severity: RiskSeverity;
+}
+
+export interface ListingDTO {
+  id: string;
+  source: string;
+  url: string;
+  title: string;
+  description: string;
+  price: number;
+  currency: string;
+  city: string;
+  district: string | null;
+  modelKey: string | null;
+  modelName: string | null;
+  brand: string | null;
+  storageGb: number | null;
+  ramGb: number | null;
+  condition: ConditionKey;
+  color: string | null;
+  sellerName: string;
+  sellerRating: number | null;
+  sellerListings: number;
+  sellerNew: boolean;
+  hasPhoto: boolean;
+  postedAt: number;
+  caughtAt: number;
+  latencyMs: number;
+  marketEstimate: number | null;
+  rangeLow: number | null;
+  rangeHigh: number | null;
+  discountPct: number | null;
+  discountAbs: number | null;
+  score: number | null;
+  verdict: Verdict;
+  confidence: Confidence | null;
+  comps: number | null;
+  favorite: boolean;
+  status: ListingStatus;
+  isRepost: boolean;
+  risk: RiskFlagDTO[];
+  /** Сколько поисков сработало по этому лоту (из таблицы alerts). */
+  alertCount: number;
+}
+
+export interface ListingDetailDTO extends ListingDTO {
+  valuation: Valuation | null;
+  matchedWatchlists: { id: number; query: string }[];
+}
+
+export interface ListingQuery {
+  q?: string;
+  verdict?: Verdict | "all";
+  city?: string;
+  model?: string;
+  minDiscount?: number;
+  maxPrice?: number;
+  sort?: "caught" | "discount" | "score" | "price_asc" | "price_desc";
+  favorite?: boolean;
+  alerted?: boolean;
+  status?: ListingStatus;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListingsResponse {
+  items: ListingDTO[];
+  total: number;
+  limit: number;
+  offset: number;
+  now: number;
+}
+
+export interface HourBucket {
+  hourStart: number;
+  count: number;
+  deals: number;
+}
+
+export interface StatsDTO {
+  now: number;
+  ingestMode: "demo" | "olx";
+  telegram: boolean;
+  listingsTotal: number;
+  listings24h: number;
+  deals24h: number;
+  suspicious24h: number;
+  alerts24h: number;
+  watchlistsActive: number;
+  avgLatencySec: number;
+  p95LatencySec: number;
+  medianDiscountPct: number | null;
+  bestDeal: { id: string; title: string; price: number; discountPct: number; city: string } | null;
+  hourly: HourBucket[];
+  verdicts24h: Record<string, number>;
+  topModels: { modelName: string; count: number; deals: number }[];
+  topCities: { city: string; count: number }[];
+}
+
+export interface WatchlistDTO {
+  id: number;
+  query: string;
+  parsed: ParsedQuery;
+  active: boolean;
+  createdAt: number;
+  matchesTotal: number;
+  lastMatchAt: number | null;
+}
+
+export interface CreateWatchlistResponse {
+  watchlist: WatchlistDTO;
+  retroMatched: number;
+  checked: number;
+}
+
+export interface AlertDTO {
+  id: number;
+  listingId: string;
+  watchlistId: number;
+  watchlistQuery: string;
+  createdAt: number;
+  listing: ListingDTO;
+}
+
+export interface CoverageCityDTO {
+  name: string;
+  listings24h: number;
+  deals24h: number;
+  avgLatencySec: number | null;
+  lastSweepAt: number | null;
+}
+
+export interface CrawlRunDTO {
+  id: number;
+  source: string;
+  city: string | null;
+  startedAt: number;
+  durationMs: number;
+  fetched: number;
+  inserted: number;
+  status: string;
+  note: string | null;
+}
+
+export interface CoverageDTO {
+  mode: "demo" | "olx";
+  now: number;
+  cities: CoverageCityDTO[];
+  runs: CrawlRunDTO[];
+  totals: {
+    runs24h: number;
+    blocked24h: number;
+    /** Доля успешных обходов за 24 ч; null, если обходов ещё не было. */
+    okRatePct: number | null;
+    fetched24h: number;
+    inserted24h: number;
+  };
+  /** Выгодные объявления текущего источника за 24 ч (не смешиваются с другим источником). */
+  deals24h: number;
+  /** Почасовая активность текущего источника за 24 ч. */
+  hourly: HourBucket[];
+  /** Средний перехват текущего источника за 24 ч; null, если объявлений нет. */
+  avgLatencySec: number | null;
+  telegram: boolean;
+  lastSweepAt: number | null;
+}
+
+export interface TickResponse {
+  created: ListingDTO[];
+  alerts: number;
+}

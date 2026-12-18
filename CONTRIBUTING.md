@@ -1,0 +1,53 @@
+# Contributing to SWEEP (24)
+
+Thanks for your interest! Issues and pull requests are welcome.
+
+## Ground rules
+
+- Be respectful — see [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- Report security problems privately as described in [SECURITY.md](SECURITY.md), not in public issues.
+- Never commit personal data: databases (`data/`, `*.db`), logs, `.env` files, real OLX listings, real-data screenshots, tokens or personal absolute paths. The landing screenshot must be taken in **demo mode** with synthetic data.
+- Keep the project independent: no OLX branding/logos in new assets; OLX is referenced only as a data source with the disclaimer.
+- Do not add CAPTCHA bypassing, automatic messages to sellers, scraping of private data, or paid-feature gating.
+
+## Development setup
+
+Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. Python 3 + Pillow are only needed to regenerate the icon (`python scripts/make-icon.py`).
+
+```bash
+npm ci
+npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
+npm test           # 151 tests in 10 files (domain, ingest, API integration, runtime, scripts); no live OLX access
+npm run typecheck
+npm run build
+```
+
+The default mode is `demo`: it never contacts OLX.kz. If you test live mode manually, use your own local database and do not commit it.
+
+## Making changes
+
+1. Open an issue first for larger features or changes to the API/data model.
+2. Fork the repository and create a topic branch from `main`.
+3. Follow the existing style: strict TypeScript, small focused functions, Russian UI copy, English code identifiers/comments where surrounding code is English (the codebase mixes English identifiers with Russian user-facing text and some Russian comments — match the file you edit).
+4. Add or update tests:
+   - domain logic → `server/domain/*.test.ts` or `server/services/queries.test.ts`;
+   - OLX adapter parsing/polling → `server/ingest/olx.test.ts`;
+   - HTTP API → `server/app.test.ts` using Fastify `inject` with an in-memory database;
+   - server lifecycle/static/CSP → `server/runtime.test.ts`;
+   - CLI scripts → `server/scripts/seed.test.ts`.
+
+   Keep tests offline: no real OLX/Telegram requests, use temporary or in-memory databases and clean up environment variables (`SWEEP_DB`, `SWEEP_DEMO_DB`, `TELEGRAM_*`, etc.) in tests.
+5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR.
+6. If your change affects test counts, version references or features, update `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx` and `CHANGELOG.md`.
+7. Keep UI changes accessible: keyboard reachable, `aria-label`s on icon-only controls, no horizontal overflow at 390 px, check both light and dark themes.
+
+## Commit and pull request guidelines
+
+- Write clear, imperative commit messages (e.g. `Fix alerted filter in /api/listings`).
+- Keep commits scoped; do not mix formatting-only churn with behavior changes.
+- Fill in the pull request template: what changed, why, how it was tested, and UI screenshots if relevant (demo data only).
+- CI must pass on Ubuntu and Windows (typecheck, tests, build).
+
+## Licensing
+
+By contributing, you agree that your contributions are licensed under the [MIT License](LICENSE).

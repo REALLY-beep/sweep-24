@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-portable:
+    name: Windows x64 portable ZIP
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Validate version and manifests
+        shell: pwsh
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $root = Get-Content package.json -Raw | ConvertFrom-Json
+          $desktop = Get-Content desktop/package.json -Raw | ConvertFrom-Json
+          # В packages у package-lock.json есть ключ "" (корневой пакет), поэтому нужен -AsHashtable:
+          # ConvertFrom-Json в pwsh 7 падает на пустом имени свойства у PSCustomObject.
+          $lock = Get-Content package-lock.json -Raw | ConvertFrom-Json -AsHashtable
+          if ($root.version -ne $desktop.version) {
+            throw "Version mismatch: package.json is $($root.version), desktop/package.json is $($desktop.version)"
+          }
+          $lockRootVersion = $lock['packages']['']['version']
+          if ($lock['version'] -ne $root.version -or $lockRootVersion -ne $root.version) {
+            throw "Version mismatch: package-lock.json ($($lock['version']) / packages[''] $lockRootVersion) does not match package.json ($($root.version))"
+          }
+          if ($env:REF_TYPE -eq "tag") {
+            $expected = "v$($root.version)"
+            if ($env:REF_NAME -ne $expected) {
+              throw "Tag $($env:REF_NAME) does not match package version $($root.version); expected tag $expected"
+            }
+          }
+          Write-Host "Version $($root.version) validated (ref: $($env:REF_TYPE) $($env:REF_NAME))"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Tests
+        run: npm test
+
+      - name: Package desktop app
+        run: npm run desktop:package
+
+      - name: Compute checksums and verify archive
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          $expectedName = "SWEEP-24-$version-win32-x64.zip"
+          $zips = @(Get-ChildItem release -Filter "SWEEP-24-*-win32-x64.zip")
+          if ($zips.Count -ne 1) { throw "Expected exactly one release ZIP, found $($zips.Count)" }
+          $zip = $zips[0]
+          if ($zip.Name -ne $expectedName) { throw "Unexpected ZIP name $($zip.Name); expected $expectedName" }
+          if ($zip.Length -le 0) { throw "Release ZIP is empty" }
+
+          # Независимая проверка содержимого архива перед публикацией
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+          } finally {
+            $archive.Dispose()
+          }
+          $required = @(
+            "SWEEP-24.exe",
+            "resources/app/main.cjs",
+            "resources/app/package.json",
+            "resources/app/build/server.cjs",
+            "resources/app/dist/index.html",
+            "resources/app/LICENSE",
+            "resources/app/THIRD-PARTY-NOTICES.txt"
+          )
+          foreach ($item in $required) {
+            if ($entries -notcontains $item) { throw "Release ZIP is missing required file: $item" }
+          }
+
+          $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
+          "$hash  $($zip.Name)" | Set-Content -Path "$($zip.FullName).sha256" -Encoding ascii
+          "SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ZIP_NAME=$($zip.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "SHA-256 of $($zip.Name): $hash ($($entries.Count) entries)"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          path: |
+            release/${{ env.ZIP_NAME }}
+            release/${{ env.ZIP_NAME }}.sha256
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          name: SWEEP (24) ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/${{ env.ZIP_NAME }}
+            release/${{ env.ZIP_NAME }}.sha256

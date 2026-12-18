@@ -1,0 +1,141 @@
+import type {
+  AlertDTO,
+  CoverageDTO,
+  CreateWatchlistResponse,
+  ListingDetailDTO,
+  ListingQuery,
+  ListingsResponse,
+  ParsedQuery,
+  StatsDTO,
+  TickResponse,
+  WatchlistDTO
+} from "../../shared/types";
+
+export interface MetaDTO {
+  mode: "demo" | "olx";
+  cities: { name: string; slug: string; factor: number }[];
+  models: { key: string; name: string; brand: string; releaseYear: number; storages: number[] }[];
+  verdictLabels: Record<string, string>;
+  confidenceLabels: Record<string, string>;
+}
+
+/** Верхняя граница ожидания ответа API: зависший fetch превращается в ошибку, а не блокирует опрос. */
+const REQUEST_TIMEOUT_MS = 12_000;
+const NETWORK_ERROR_TEXT = "Нет связи с API. Запустите npm run dev или npm start.";
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (init?.body) headers["content-type"] = "application/json";
+
+  // Внешний AbortSignal (от usePolling при размонтировании/смене зависимостей) и таймаут
+  // сводятся к одному контроллеру, который передаётся в fetch.
+  const controller = new AbortController();
+  const external = init?.signal ?? null;
+  const onExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+
+  try {
+    let res: Response;
+    try {
+      res = await fetch(`/api${path}`, {
+        ...init,
+        signal: controller.signal,
+        headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) }
+      });
+    } catch (e) {
+      if (external?.aborted) throw e;
+      throw new Error(NETWORK_ERROR_TEXT);
+    }
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`;
+      try {
+        const data = (await res.json()) as { error?: string };
+        if (data?.error) message = data.error;
+      } catch (e) {
+        // Внешняя отмена во время чтения тела ошибки не должна превращаться в HTTP-ошибку
+        if (external?.aborted) throw e;
+      }
+      throw new Error(message);
+    }
+    try {
+      return (await res.json()) as T;
+    } catch (e) {
+      if (external?.aborted) throw e;
+      throw new Error(NETWORK_ERROR_TEXT);
+    }
+  } finally {
+    window.clearTimeout(timeout);
+    external?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+export interface ListingSearch extends ListingQuery {
+  alerted?: boolean;
+}
+
+function buildListingQuery(p: ListingSearch): string {
+  const qs = new URLSearchParams();
+  if (p.q) qs.set("q", p.q);
+  if (p.verdict && p.verdict !== "all") qs.set("verdict", p.verdict);
+  if (p.city) qs.set("city", p.city);
+  if (p.model) qs.set("model", p.model);
+  if (p.minDiscount != null) qs.set("minDiscount", String(p.minDiscount));
+  if (p.maxPrice != null) qs.set("maxPrice", String(p.maxPrice));
+  if (p.sort) qs.set("sort", p.sort);
+  if (p.favorite) qs.set("favorite", "1");
+  if (p.status) qs.set("status", p.status);
+  if (p.alerted) qs.set("alerted", "1");
+  if (p.limit != null) qs.set("limit", String(p.limit));
+  if (p.offset != null) qs.set("offset", String(p.offset));
+  return qs.toString();
+}
+
+export const api = {
+  stats: (signal?: AbortSignal) => request<StatsDTO>("/stats", { signal }),
+  meta: (signal?: AbortSignal) => request<MetaDTO>("/meta", { signal }),
+  listings: (params: ListingSearch = {}, signal?: AbortSignal) => {
+    const qs = buildListingQuery(params);
+    return request<ListingsResponse>(`/listings${qs ? `?${qs}` : ""}`, { signal });
+  },
+  listing: (id: string, signal?: AbortSignal) =>
+    request<ListingDetailDTO>(`/listings/${encodeURIComponent(id)}`, { signal }),
+  patchListing: (id: string, patch: { favorite?: boolean; status?: ListingStatusPatch }) =>
+    request<ListingDetailDTO>(`/listings/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  parse: (query: string) =>
+    request<{ parsed: ParsedQuery }>("/parse", {
+      method: "POST",
+      body: JSON.stringify({ query })
+    }),
+  watchlists: (signal?: AbortSignal) => request<{ items: WatchlistDTO[] }>("/watchlists", { signal }),
+  createWatchlist: (query: string) =>
+    request<CreateWatchlistResponse>("/watchlists", {
+      method: "POST",
+      body: JSON.stringify({ query })
+    }),
+  toggleWatchlist: (id: number, active: boolean) =>
+    request<{ ok: true }>(`/watchlists/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ active })
+    }),
+  deleteWatchlist: (id: number) =>
+    request<{ ok: true }>(`/watchlists/${id}`, {
+      method: "DELETE"
+    }),
+  alerts: (limit = 24, signal?: AbortSignal) =>
+    request<{ items: AlertDTO[] }>(`/alerts?limit=${limit}`, { signal }),
+  coverage: (signal?: AbortSignal) => request<CoverageDTO>("/coverage", { signal }),
+  demoTick: (count = 1) =>
+    request<TickResponse>("/demo/tick", {
+      method: "POST",
+      body: JSON.stringify({ count })
+    })
+};
+
+type ListingStatusPatch = "new" | "contacted" | "bought" | "declined";

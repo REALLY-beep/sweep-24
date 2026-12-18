@@ -1,0 +1,385 @@
+import { type ReactNode } from "react";
+import { Link } from "react-router-dom";
+import { ArrowUpRight, Check, TriangleAlert } from "lucide-react";
+import { Led, Screw } from "../../components/ui";
+import { APP_VERSION } from "../../lib/build";
+
+function DocSection({
+  id,
+  index,
+  title,
+  children
+}: {
+  id: string;
+  index: string;
+  title: string;
+  children: ReactNode;
+}) {
+  return (
+    <section id={id} className="doc__section" aria-labelledby={`doc-${id}`}>
+      <div className="doc__section-head">
+        <span className="mono-label">{index}</span>
+        <h2 id={`doc-${id}`}>{title}</h2>
+      </div>
+      <div className="doc__section-body">{children}</div>
+    </section>
+  );
+}
+
+const PIPELINE = [
+  { n: "01", name: "Получение", tech: "JSON API / demo generator", text: "Адаптер забирает свежие объявления из источника: публичная JSON-лента OLX.kz (категория «Мобильные телефоны», весь Казахстан) или локальный демо-генератор в демо-режиме." },
+  { n: "02", name: "Дедупликация", tech: "external_id + хэш", text: "Повторные показы и репосты не создают новых записей. Репост помечается флагом, а не дублируется в ленте." },
+  { n: "03", name: "Нормализация", tech: "model · storage · city · condition", text: "Из заголовка и описания извлекаются модель, память, город, состояние, АКБ, комплект и признаки дефектов." },
+  { n: "04", name: "Разбор поисков", tech: "natural language", text: "Фраза «айфон 13 про до 270к не битый» превращается в структуру: модель, потолок цены, условие исключения." },
+  { n: "05", name: "Сопоставление", tech: "matcher", text: "Лот сверяется с активными поисками: модель и модификатор обязательны, бренды не путаются, опечатки допускаются." },
+  { n: "06", name: "Оценка", tech: "valuation", text: "Рыночная цена считается по приору модели и медиане похожих лотов, затем сравнивается с ценой продавца и считаются риски." },
+  { n: "07", name: "Сигнал", tech: "alerts → лента / Telegram", text: "Совпадение с поиском создаёт алерт. В Telegram уходит сообщение, только если он подключён в .env." }
+];
+
+const RISK_FLAGS = [
+  { code: "too_cheap", sev: "низкий / средний / высокий", text: "Скидка 36%+ — низкий риск; 38%+ у непроверенного продавца — средний (вердикт «ПРОВЕРЬ»); 46%+ — высокий." },
+  { code: "prepay", sev: "высокий", text: "В тексте просят предоплату, залог или перевод на карту. Такой лот автоматически получает вердикт «ПРОВЕРЬ»." },
+  { code: "no_photo", sev: "средний", text: "Объявление без фотографий." },
+  { code: "new_seller", sev: "низкий / средний", text: "У продавца нет истории и рейтинга. Severity повышается, если скидка на лот 30% и больше." },
+  { code: "damage_text", sev: "средний", text: "В описании есть слова о дефектах, хотя состояние заявлено как рабочее. Отрицания вроде «без сколов и трещин» и «не битый» не считаются дефектом." },
+  { code: "no_model", sev: "низкий", text: "Модель не распознана — оценка рынка не строится, вердикт «БЕЗ ОЦЕНКИ»." }
+];
+
+export function ManualView() {
+  return (
+    <div className="doc">
+      <section className="panel panel--screws doc__hero">
+        <Screw className="panel__screw panel__screw--tl" />
+        <Screw className="panel__screw panel__screw--tr" />
+        <Screw className="panel__screw panel__screw--bl" />
+        <Screw className="panel__screw panel__screw--br" />
+        <div className="doc__hero-main">
+          <span className="mono-label">ТЕХНИЧЕСКИЙ ПАСПОРТ · ФОРМА SWEEP-24 · РЕДАКЦИЯ {APP_VERSION}</span>
+          <h2 className="doc__hero-title">
+            Пульт перехвата
+            <br />
+            объявлений OLX.kz
+          </h2>
+          <p className="doc__hero-lead">
+            SWEEP (24) — один обход, все лоты. Пульт следит за лентой объявлений OLX.kz, опрашивая её каждые 25
+            секунд, подхватывает новые лоты, считает цену относительно рынка и присылает только то, что совпало с вашими
+            поисками. Пульт работает как настольное приложение для Windows (пока компьютер включён и приложение
+            запущено) или как веб-версия на сервере для режима 24/7.
+          </p>
+        </div>
+        <dl className="doc__hero-facts">
+          <div>
+            <dt>Изделие</dt>
+            <dd>SWEEP (24) · SWEEP-24</dd>
+          </div>
+          <div>
+            <dt>Класс</dt>
+            <dd>Мониторинг + оценка + CRM</dd>
+          </div>
+          <div>
+            <dt>Охват</dt>
+            <dd>Казахстан · 20 городов</dd>
+          </div>
+          <div>
+            <dt>Каталог</dt>
+            <dd>40 моделей · 10 брендов</dd>
+          </div>
+          <div>
+            <dt>Поставка</dt>
+            <dd>Windows-приложение · веб-пульт</dd>
+          </div>
+          <div>
+            <dt>Статус</dt>
+            <dd>
+              <Led tone="red" pulse /> Версия {APP_VERSION} · OLX.kz или демо-режим
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <div className="doc__cols">
+        <div className="doc__main">
+          <DocSection id="pipeline" index="01 / ПРИНЦИП РАБОТЫ" title="Как лот проходит путь до сигнала">
+            <p className="doc__p">
+              Конвейер разбит на семь независимых шагов. Каждый шаг можно заменить или расширить, не переписывая
+              остальные — именно поэтому новый источник вроде Avito подключается как ещё один адаптер.
+            </p>
+            <ol className="pipeline">
+              {PIPELINE.map((p) => (
+                <li key={p.n} className="pipeline__step">
+                  <span className="pipeline__n screen__digits">{p.n}</span>
+                  <div className="pipeline__body">
+                    <div className="pipeline__head">
+                      <span className="pipeline__name">{p.name}</span>
+                      <span className="pipeline__tech mono-label">{p.tech}</span>
+                    </div>
+                    <p className="pipeline__text">{p.text}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </DocSection>
+
+          <DocSection id="valuation" index="02 / ОЦЕНКА" title="Как считается рыночная цена и выгода">
+            <p className="doc__p">
+              У каждой из 40 моделей есть базовый рыночный приор по памяти и состоянию. Города и состояние умножаются
+              на коэффициенты: Алматы — 1,00, Шымкент — 0,95, «как новый» — 1,05, «с дефектами» — 0,68.
+            </p>
+            <div className="formula">
+              <div className="formula__row">
+                <span className="formula__k">Рынок</span>
+                <span className="formula__v">
+                  <b>50%</b> приор модели <span className="formula__op">+</span> <b>50%</b> медиана похожих лотов
+                  <span className="formula__cond">(если лотов ≥ 3)</span>
+                </span>
+              </div>
+              <div className="formula__row">
+                <span className="formula__k">Поправки</span>
+                <span className="formula__v">
+                  АКБ ≥ 90% <b>+1,5%</b> · АКБ &lt; 80% <b>−4%</b> · полный комплект <b>+1,5%</b>
+                </span>
+              </div>
+              <div className="formula__row">
+                <span className="formula__k">Выгода</span>
+                <span className="formula__v">
+                  (рынок − цена продавца) ÷ рынок × 100 → скидка в % и в тенге
+                </span>
+              </div>
+              <div className="formula__row">
+                <span className="formula__k">Скор</span>
+                <span className="formula__v">
+                  0–100: скидка (до 66) + скорость перехвата (до 12) + уверенность (до 6) + состояние (до 6) + срочность (до 2) − риски
+                </span>
+              </div>
+            </div>
+
+            <div className="tablewrap">
+              <table className="dtable">
+                <thead>
+                  <tr>
+                    <th scope="col">Вердикт</th>
+                    <th scope="col">Когда присваивается</th>
+                    <th scope="col">Что делать</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>
+                      <span className="verdict verdict--deal verdict--sm">
+                        <span className="verdict__dot" />
+                        <span className="verdict__label">ВЫГОДНО</span>
+                      </span>
+                    </td>
+                    <td>Цена ниже рынка на 14% и больше; нет высоких рисков и среднего too_cheap (средние no_photo, new_seller, damage_text допускаются)</td>
+                    <td>Звонить первым, пока лот не ушёл</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <span className="verdict verdict--fair verdict--sm">
+                        <span className="verdict__dot" />
+                        <span className="verdict__label">ПО РЫНКУ</span>
+                      </span>
+                    </td>
+                    <td>Отклонение от −8% до +14%</td>
+                    <td>Торговаться, если модель в спросе</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <span className="verdict verdict--overpriced verdict--sm">
+                        <span className="verdict__dot" />
+                        <span className="verdict__label">ДОРОГО</span>
+                      </span>
+                    </td>
+                    <td>Цена выше рынка более чем на 8%</td>
+                    <td>Пропустить или сбить цену</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <span className="verdict verdict--suspicious verdict--sm">
+                        <TriangleAlert size={11} aria-hidden="true" />
+                        <span className="verdict__label">ПРОВЕРЬ</span>
+                      </span>
+                    </td>
+                    <td>Сработал высокий риск (предоплата, too_cheap 46%+ или 38%+ у непроверенного продавца) или средний too_cheap</td>
+                    <td>Проверять продавца, не переводить предоплату</td>
+                  </tr>
+                  <tr>
+                    <td>
+                      <span className="verdict verdict--unknown verdict--sm">
+                        <span className="verdict__dot" />
+                        <span className="verdict__label">БЕЗ ОЦЕНКИ</span>
+                      </span>
+                    </td>
+                    <td>Модель не распознана</td>
+                    <td>Смотреть вручную</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p className="doc__p doc__p--small">
+              Если похожих объявлений меньше трёх, оценка строится только на приоре — в карточке это видно по пометке
+              «ПРИОР». Чем больше лотов накопит база, тем чаще оценка переключается на компары и растёт уверенность.
+              Если модель не распознана, рыночная оценка не строится — вердикт «БЕЗ ОЦЕНКИ».
+            </p>
+          </DocSection>
+
+          <DocSection id="risk" index="03 / РИСКИ" title="Риск-флаги: когда скидка — это приманка">
+            <p className="doc__p">
+              Риск-флаги считаются по тексту, продавцу и цене. Они не блокируют лот, но опускают скор и переводят вердикт
+              в «ПРОВЕРЬ», если сработал высокий риск или средний too_cheap. Средние no_photo, new_seller и damage_text
+              сами по себе вердикт не меняют.
+            </p>
+            <div className="tablewrap">
+              <table className="dtable risktable">
+                <thead>
+                  <tr>
+                    <th scope="col">Код</th>
+                    <th scope="col">Severity</th>
+                    <th scope="col">Правило</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {RISK_FLAGS.map((r) => (
+                    <tr key={r.code}>
+                      <td className="mono risktable__code">{r.code}</td>
+                      <td className="mono risktable__sev">{r.sev}</td>
+                      <td>{r.text}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </DocSection>
+
+          <DocSection id="queries" index="04 / ПОИСКИ" title="Что понимает пульт в запросах">
+            <p className="doc__p">
+              Поиск задаётся обычной фразой. Парсер сам вытаскивает модель, память, бюджет, город и условия; опечатки и
+              смешение раскладки/алфавита допускаются. Ниже — примеры конструкций.
+            </p>
+            <div className="qgrid">
+              <div className="qcard">
+                <span className="mono-label">МОДЕЛИ И ОПЕЧАТКИ</span>
+                <p>
+                  «айфон 13 про», «ифон 13 pro», «iphone 13 pro», «пм» = Pro Max, «редми нот 13 про» = Redmi Note 13 Pro,
+                  «пиксель 8а» = Pixel 8a.
+                </p>
+              </div>
+              <div className="qcard">
+                <span className="mono-label">ПАМЯТЬ</span>
+                <p>«128», «256 гб», «512gb», «1 тб» — если память не указана, подходят любые версии модели.</p>
+              </div>
+              <div className="qcard">
+                <span className="mono-label">БЮДЖЕТ</span>
+                <p>«до 250к», «до 150 000», «дешевле 200к», «250-300к» — потолок и вилка цены в тенге.</p>
+              </div>
+              <div className="qcard">
+                <span className="mono-label">ГОРОД</span>
+                <p>«Алматы», «Шымкент», «Усть-Каменогорск», сленг «Шым», «Уск»; без города — весь Казахстан.</p>
+              </div>
+              <div className="qcard">
+                <span className="mono-label">ИСКЛЮЧЕНИЯ</span>
+                <p>«не битый», «без сколов», «не после воды», «целый» — отсекают лоты с дефектами в тексте.</p>
+              </div>
+              <div className="qcard">
+                <span className="mono-label">КЛЮЧЕВЫЕ СЛОВА</span>
+                <p>«чек», «коробка», «полный комплект», «срочно» — лот должен содержать слово в описании.</p>
+              </div>
+            </div>
+          </DocSection>
+
+          <DocSection id="limits" index="05 / ОГРАНИЧЕНИЯ" title="Чего пульт не делает">
+            <ul className="doc__rules">
+              <li>
+                <TriangleAlert size={15} aria-hidden="true" />
+                <span>
+                  <b>Не обходит капчу и не взламывает защиты.</b> Опрос идёт раз в 25 секунд; при ответе 403 или 429
+                  адаптер делает паузу — по заголовку Retry-After или с экспоненциальным бэкоффом до 15 минут, — фиксирует
+                  блокировку в журнале и продолжает позже. В настольном приложении запросы идут через сетевой стек
+                  Chromium, как у обычной страницы в браузере.
+                </span>
+              </li>
+              <li>
+                <TriangleAlert size={15} aria-hidden="true" />
+                <span>
+                  <b>Не спамит продавцам.</b> Автоматических сообщений и авто-звонков нет: пульт только показывает лот и
+                  подсказывает, что делать. Договариваетесь вы сами.
+                </span>
+              </li>
+              <li>
+                <TriangleAlert size={15} aria-hidden="true" />
+                <span>
+                  <b>Не даёт гарантий цены.</b> Оценка — вероятностная: 50% приор + 50% медиана похожих лотов. Она
+                  показывает, где искать выгоду, но финальное решение всегда за вами.
+                </span>
+              </li>
+              <li>
+                <TriangleAlert size={15} aria-hidden="true" />
+                <span>
+                  <b>Демо-режим — синтетика.</b> Он включается строкой <code>INGEST_MODE=demo</code> в <code>.env</code>{" "}
+                  и использует отдельную базу: лента и журнал обхода генерируются локально и помечены как «ДЕМО-ПОТОК».
+                  В настольном приложении по умолчанию работает боевой режим с реальной лентой OLX.kz.
+                </span>
+              </li>
+              <li>
+                <TriangleAlert size={15} aria-hidden="true" />
+                <span>
+                  <b>Настольное приложение ловит объявления, пока компьютер включён и пульт запущен.</b> Для мониторинга
+                  24/7 при выключенном ПК разверните веб-версию на сервере или VPS.
+                </span>
+              </li>
+            </ul>
+            <div className="doc__callout">
+              <Check size={16} aria-hidden="true" />
+              <div>
+                <b>Как переключить режим.</b> Настольное приложение уже работает в боевом режиме и опрашивает публичную
+                JSON-ленту OLX.kz. Чтобы включить демо-стенд, создайте файл <code>.env</code> в{" "}
+                <code>%APPDATA%\SWEEP 24</code> со строкой <code>INGEST_MODE=demo</code> — демо-данные будут храниться в
+                отдельной базе и не смешаются с реальными. Для веб-версии из исходников задайте{" "}
+                <code>INGEST_MODE=olx</code> в <code>.env</code> проекта. Уведомления в Telegram включаются переменными{" "}
+                <code>TELEGRAM_BOT_TOKEN</code> и <code>TELEGRAM_CHAT_ID</code>.
+              </div>
+            </div>
+          </DocSection>
+        </div>
+
+        <aside className="doc__toc" aria-label="Содержание паспорта">
+          <div className="doc__toc-inner">
+            <span className="mono-label">СОДЕРЖАНИЕ</span>
+            <nav className="doc__toc-nav">
+              <a href="#doc-pipeline">
+                <span className="mono">01</span> Принцип работы
+              </a>
+              <a href="#doc-valuation">
+                <span className="mono">02</span> Оценка и вердикты
+              </a>
+              <a href="#doc-risk">
+                <span className="mono">03</span> Риск-флаги
+              </a>
+              <a href="#doc-queries">
+                <span className="mono">04</span> Поисковые запросы
+              </a>
+              <a href="#doc-limits">
+                <span className="mono">05</span> Ограничения
+              </a>
+            </nav>
+            <div className="doc__toc-specs">
+              <span className="mono-label">В КОРОБКЕ</span>
+              <ul>
+                <li>Источник: публичная JSON-лента OLX.kz</li>
+                <li>Приложение: Electron (Windows x64)</li>
+                <li>Бэкенд: Node.js + Fastify</li>
+                <li>Хранилище: SQLite (встроенный)</li>
+                <li>Фронтенд: React + Vite</li>
+                <li>Алерты: Telegram Bot API</li>
+                <li>Тесты: 151 проверка (10 файлов: домен, ingest, API, сервер, скрипты)</li>
+              </ul>
+            </div>
+            <Link to="/console/watchlists" className="doc__toc-cta">
+              Попробовать поиск <ArrowUpRight size={14} aria-hidden="true" />
+            </Link>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}

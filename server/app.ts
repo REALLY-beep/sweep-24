@@ -1,0 +1,360 @@
+import Fastify, { type FastifyInstance } from "fastify";
+import type { Db } from "./db";
+import { CITIES, MODELS } from "./domain/ontology";
+import { parseQuery } from "./domain/normalize";
+import { CONFIDENCE_LABELS, VERDICT_LABELS } from "./domain/valuation";
+import { DemoWriteBlockedError } from "./domain/seed";
+import { tickOnce } from "./ingest/simulator";
+import {
+  MAX_WATCHLIST_QUERY_LENGTH,
+  createWatchlist,
+  deleteWatchlist,
+  getAlerts,
+  getCoverage,
+  getListingDetail,
+  getStats,
+  getWatchlists,
+  searchListings,
+  setWatchlistActive,
+  updateListing,
+  validateWatchlistQuery
+} from "./services/queries";
+import type { ListingQuery, ListingStatus, Verdict } from "../shared/types";
+
+export interface AppOptions {
+  db: Db;
+  mode: "demo" | "olx";
+  /**
+   * Разрешена ли ручная демо-генерация для этой базы. Runtime передаёт false,
+   * если демо-база содержит боевые или неклассифицированные данные; по умолчанию true
+   * (сама запись всё равно проверяет отметку базы внутри транзакции).
+   */
+  demoIngestAllowed?: boolean;
+}
+
+const VALID_VERDICTS: Verdict[] = ["deal", "fair", "overpriced", "suspicious", "unknown"];
+const VALID_STATUSES: ListingStatus[] = ["new", "contacted", "bought", "declined"];
+const VALID_SORTS: NonNullable<ListingQuery["sort"]>[] = ["caught", "discount", "score", "price_asc", "price_desc"];
+const LISTING_QUERY_KEYS = [
+  "q",
+  "verdict",
+  "city",
+  "model",
+  "minDiscount",
+  "maxPrice",
+  "sort",
+  "favorite",
+  "alerted",
+  "status",
+  "limit",
+  "offset"
+] as const;
+const MAX_LISTING_LIMIT = 100;
+const MAX_LISTING_OFFSET = 1_000_000_000;
+const MAX_ALERTS_LIMIT = 100;
+const MAX_PRICE_FILTER = 1e15;
+
+type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
+
+/** CSP для HTML-ответов; совпадает с мета-тегом, который Vite добавляет в production-сборку. */
+export const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join("; ");
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/** Скалярный query-параметр: повторённый (?q=a&q=b) или вложенный (?q[x]=1) отклоняется с 400. */
+function scalarQuery(query: unknown, key: string): Parsed<string | undefined> {
+  if (typeof query !== "object" || query === null || Array.isArray(query)) {
+    return { ok: false, error: "Некорректная строка запроса" };
+  }
+  const raw = (query as Record<string, unknown>)[key];
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (typeof raw !== "string") return { ok: false, error: `Параметр ${key} должен быть указан один раз строкой` };
+  return { ok: true, value: raw };
+}
+
+function parseIntegerParam(raw: string | undefined, key: string, def: number, min: number, max: number): Parsed<number> {
+  if (raw === undefined || raw === "") return { ok: true, value: def };
+  const text = raw.trim();
+  if (!/^-?\d+$/.test(text)) return { ok: false, error: `Параметр ${key} должен быть целым числом` };
+  const value = Number(text);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return { ok: false, error: `Параметр ${key} вне допустимого диапазона (${min}..${max})` };
+  }
+  return { ok: true, value };
+}
+
+function parseNumberParam(
+  raw: string | undefined,
+  key: string,
+  min: number,
+  max: number
+): Parsed<number | undefined> {
+  if (raw === undefined || raw === "") return { ok: true, value: undefined };
+  const text = raw.trim();
+  if (!/^-?\d+(?:\.\d+)?$/.test(text)) return { ok: false, error: `Параметр ${key} должен быть числом` };
+  const value = Number(text);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    return { ok: false, error: `Параметр ${key} вне допустимого диапазона` };
+  }
+  return { ok: true, value };
+}
+
+function parseFlagParam(raw: string | undefined, key: string): Parsed<boolean> {
+  if (raw === undefined || raw === "" || raw === "0" || raw === "false") return { ok: true, value: false };
+  if (raw === "1" || raw === "true") return { ok: true, value: true };
+  return { ok: false, error: `Параметр ${key} должен быть 0, 1, true или false` };
+}
+
+/** Положительный целый id из параметра маршрута. */
+function parseId(raw: unknown): number | null {
+  if (typeof raw !== "string" || !/^[1-9]\d{0,15}$/.test(raw)) return null;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+export function buildApp(opts: AppOptions): FastifyInstance {
+  const { db, mode } = opts;
+  const app = Fastify({ logger: false, bodyLimit: 64 * 1024 });
+
+  app.addHook("onSend", async (_req, reply, payload) => {
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("Referrer-Policy", "no-referrer");
+    const contentType = String(reply.getHeader("content-type") ?? "");
+    if (contentType.includes("text/html")) {
+      reply.header("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+    }
+    return payload;
+  });
+
+  app.get("/api/health", async () => ({ ok: true, mode, now: Date.now() }));
+
+  app.get("/api/meta", async () => ({
+    mode,
+    cities: CITIES.map((c) => ({ name: c.name, slug: c.slug, factor: c.factor })),
+    models: MODELS.map((m) => ({
+      key: m.key,
+      name: m.name,
+      brand: m.brand,
+      releaseYear: m.releaseYear,
+      storages: Object.keys(m.prices).map(Number).sort((a, b) => a - b)
+    })),
+    verdictLabels: VERDICT_LABELS,
+    confidenceLabels: CONFIDENCE_LABELS
+  }));
+
+  app.get("/api/stats", async () => getStats(db, mode));
+
+  app.get("/api/listings", async (req, reply) => {
+    const raw: Record<string, string | undefined> = {};
+    for (const key of LISTING_QUERY_KEYS) {
+      const parsed = scalarQuery(req.query, key);
+      if (!parsed.ok) return reply.code(400).send({ error: parsed.error });
+      raw[key] = parsed.value;
+    }
+
+    const q = raw.q?.trim();
+    if (q && q.length > MAX_WATCHLIST_QUERY_LENGTH) {
+      return reply.code(400).send({ error: `Поисковая строка длиннее ${MAX_WATCHLIST_QUERY_LENGTH} символов` });
+    }
+    const city = raw.city?.trim();
+    if (city && city.length > 120) return reply.code(400).send({ error: "Слишком длинное название города" });
+    const model = raw.model?.trim();
+    if (model && model.length > 120) return reply.code(400).send({ error: "Слишком длинный ключ модели" });
+
+    let verdict: Verdict | "all" = "all";
+    if (raw.verdict && raw.verdict !== "all") {
+      if (!(VALID_VERDICTS as string[]).includes(raw.verdict)) {
+        return reply.code(400).send({ error: "Неизвестный фильтр verdict" });
+      }
+      verdict = raw.verdict as Verdict;
+    }
+
+    let status: ListingStatus | undefined;
+    if (raw.status && raw.status !== "") {
+      if (!(VALID_STATUSES as string[]).includes(raw.status)) {
+        return reply.code(400).send({ error: "Неизвестный статус объявления" });
+      }
+      status = raw.status as ListingStatus;
+    }
+
+    let sort: NonNullable<ListingQuery["sort"]> = "caught";
+    if (raw.sort && raw.sort !== "") {
+      if (!(VALID_SORTS as string[]).includes(raw.sort)) {
+        return reply.code(400).send({ error: "Неизвестная сортировка" });
+      }
+      sort = raw.sort as NonNullable<ListingQuery["sort"]>;
+    }
+
+    const minDiscount = parseNumberParam(raw.minDiscount, "minDiscount", -1000, 1000);
+    if (!minDiscount.ok) return reply.code(400).send({ error: minDiscount.error });
+    const maxPrice = parseNumberParam(raw.maxPrice, "maxPrice", 0, MAX_PRICE_FILTER);
+    if (!maxPrice.ok) return reply.code(400).send({ error: maxPrice.error });
+    const favorite = parseFlagParam(raw.favorite, "favorite");
+    if (!favorite.ok) return reply.code(400).send({ error: favorite.error });
+    const alerted = parseFlagParam(raw.alerted, "alerted");
+    if (!alerted.ok) return reply.code(400).send({ error: alerted.error });
+    const limit = parseIntegerParam(raw.limit, "limit", 30, 1, MAX_LISTING_LIMIT);
+    if (!limit.ok) return reply.code(400).send({ error: limit.error });
+    const offset = parseIntegerParam(raw.offset, "offset", 0, 0, MAX_LISTING_OFFSET);
+    if (!offset.ok) return reply.code(400).send({ error: offset.error });
+
+    const params: ListingQuery = {
+      q: q || undefined,
+      verdict,
+      city: city || undefined,
+      model: model || undefined,
+      minDiscount: minDiscount.value,
+      maxPrice: maxPrice.value,
+      sort,
+      favorite: favorite.value,
+      alerted: alerted.value,
+      status,
+      limit: limit.value,
+      offset: offset.value
+    };
+    return searchListings(db, params);
+  });
+
+  app.get("/api/listings/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const item = getListingDetail(db, id);
+    if (!item) {
+      return reply.code(404).send({ error: "Объявление не найдено" });
+    }
+    return item;
+  });
+
+  app.patch("/api/listings/:id", async (req, reply) => {
+    const { id } = req.params as { id: string };
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = req.body;
+    for (const key of Object.keys(body)) {
+      if (key !== "favorite" && key !== "status") {
+        return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
+      }
+    }
+    const patch: { favorite?: boolean; status?: ListingStatus } = {};
+    if ("favorite" in body) {
+      if (typeof body.favorite !== "boolean") {
+        return reply.code(400).send({ error: "Поле favorite должно быть boolean" });
+      }
+      patch.favorite = body.favorite;
+    }
+    if ("status" in body) {
+      if (typeof body.status !== "string" || !(VALID_STATUSES as string[]).includes(body.status)) {
+        return reply.code(400).send({ error: "Поле status должно быть одним из: new, contacted, bought, declined" });
+      }
+      patch.status = body.status as ListingStatus;
+    }
+    if (patch.favorite === undefined && patch.status === undefined) {
+      return reply.code(400).send({ error: "Укажите хотя бы одно поле: favorite или status" });
+    }
+    const item = updateListing(db, id, patch);
+    if (!item) {
+      return reply.code(404).send({ error: "Объявление не найдено" });
+    }
+    return item;
+  });
+
+  app.post("/api/parse", async (req, reply) => {
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = req.body;
+    if ("query" in body && body.query !== undefined && typeof body.query !== "string") {
+      return reply.code(400).send({ error: "Поле query должно быть строкой" });
+    }
+    const raw = typeof body.query === "string" ? body.query : "";
+    // Лимит длины применяется до нормализации — защита от перегрузки парсера
+    if (raw.length > MAX_WATCHLIST_QUERY_LENGTH) {
+      return reply.code(400).send({ error: `Запрос длиннее ${MAX_WATCHLIST_QUERY_LENGTH} символов` });
+    }
+    return { parsed: parseQuery(raw.replace(/\s+/g, " ").trim()) };
+  });
+
+  app.get("/api/watchlists", async () => ({ items: getWatchlists(db) }));
+
+  app.post("/api/watchlists", async (req, reply) => {
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const validated = validateWatchlistQuery(req.body.query);
+    if (!validated.ok) return reply.code(400).send({ error: validated.error });
+    const res = createWatchlist(db, validated.clean);
+    if (!res.ok) return reply.code(400).send({ error: res.error });
+    return reply.code(201).send(res.data);
+  });
+
+  app.patch("/api/watchlists/:id", async (req, reply) => {
+    const id = parseId((req.params as { id?: unknown }).id);
+    if (id === null) return reply.code(400).send({ error: "Некорректный id" });
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    if (typeof req.body.active !== "boolean") return reply.code(400).send({ error: "Поле active обязательно" });
+    if (!setWatchlistActive(db, id, req.body.active)) return reply.code(404).send({ error: "Поиск не найден" });
+    return { ok: true };
+  });
+
+  app.delete("/api/watchlists/:id", async (req, reply) => {
+    const id = parseId((req.params as { id?: unknown }).id);
+    if (id === null) return reply.code(400).send({ error: "Некорректный id" });
+    if (!deleteWatchlist(db, id)) return reply.code(404).send({ error: "Поиск не найден" });
+    return { ok: true };
+  });
+
+  app.get("/api/alerts", async (req, reply) => {
+    const rawLimit = scalarQuery(req.query, "limit");
+    if (!rawLimit.ok) return reply.code(400).send({ error: rawLimit.error });
+    const limit = parseIntegerParam(rawLimit.value, "limit", 24, 1, MAX_ALERTS_LIMIT);
+    if (!limit.ok) return reply.code(400).send({ error: limit.error });
+    return { items: getAlerts(db, limit.value) };
+  });
+
+  app.get("/api/coverage", async () => getCoverage(db, mode));
+
+  app.post("/api/demo/tick", async (req, reply) => {
+    if (mode !== "demo") {
+      return reply.code(409).send({ error: "Демо-генератор недоступен в боевом режиме OLX" });
+    }
+    if (opts.demoIngestAllowed === false) {
+      return reply.code(409).send({ error: "Демо-генератор отключён: база не предназначена для демо-режима" });
+    }
+    if (req.body !== undefined && !isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = (req.body ?? {}) as { count?: unknown };
+    if (body.count !== undefined && (typeof body.count !== "number" || !Number.isFinite(body.count))) {
+      return reply.code(400).send({ error: "Поле count должно быть числом" });
+    }
+    const count = Math.min(3, Math.max(1, Math.floor(Number(body.count ?? 1))));
+    try {
+      return tickOnce(db, { count });
+    } catch (err) {
+      if (err instanceof DemoWriteBlockedError) {
+        return reply.code(409).send({ error: `Демо-генератор недоступен для этой базы: ${err.message}` });
+      }
+      throw err;
+    }
+  });
+
+  return app;
+}

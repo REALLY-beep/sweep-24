@@ -1,0 +1,310 @@
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+import type { Valuation } from "./domain/valuation";
+
+export type Db = DatabaseSync;
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS listings (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  price INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'KZT',
+  city TEXT NOT NULL,
+  district TEXT,
+  category TEXT NOT NULL DEFAULT 'phones',
+  model_key TEXT,
+  model_name TEXT,
+  brand TEXT,
+  storage_gb INTEGER,
+  ram_gb INTEGER,
+  condition TEXT NOT NULL,
+  color TEXT,
+  seller_name TEXT NOT NULL,
+  seller_rating REAL,
+  seller_listings INTEGER NOT NULL DEFAULT 0,
+  seller_new INTEGER NOT NULL DEFAULT 0,
+  has_photo INTEGER NOT NULL DEFAULT 1,
+  posted_at INTEGER NOT NULL,
+  caught_at INTEGER NOT NULL,
+  latency_ms INTEGER NOT NULL,
+  market_estimate INTEGER,
+  range_low INTEGER,
+  range_high INTEGER,
+  discount_pct REAL,
+  score INTEGER,
+  verdict TEXT,
+  confidence TEXT,
+  comps INTEGER,
+  valuation_json TEXT NOT NULL,
+  favorite INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'new',
+  is_repost INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_listings_caught ON listings(caught_at DESC);
+CREATE INDEX IF NOT EXISTS idx_listings_model ON listings(model_key);
+CREATE INDEX IF NOT EXISTS idx_listings_city ON listings(city);
+CREATE INDEX IF NOT EXISTS idx_listings_verdict ON listings(verdict);
+CREATE INDEX IF NOT EXISTS idx_listings_price ON listings(price);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_listings_source_external ON listings(source, external_id);
+
+CREATE TABLE IF NOT EXISTS watchlists (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  query TEXT NOT NULL,
+  parsed_json TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  matches_total INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  listing_id TEXT NOT NULL,
+  watchlist_id INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'in_app',
+  UNIQUE(listing_id, watchlist_id)
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS crawl_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source TEXT NOT NULL,
+  city TEXT,
+  started_at INTEGER NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  fetched INTEGER NOT NULL,
+  inserted INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  note TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_crawl_runs_started ON crawl_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_crawl_runs_source_status ON crawl_runs(source, status, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_crawl_runs_city_started ON crawl_runs(city, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+`;
+
+export function openDb(dbPath?: string): Db {
+  const file = dbPath ?? process.env.SWEEP_DB ?? path.join(process.cwd(), "data", "sweep.db");
+  if (file !== ":memory:") {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+  }
+  const db = new DatabaseSync(file);
+  // SQLite lower() понимает только ASCII — для кириллицы в поиске по ленте нужна своя функция
+  db.function("ru_lower", (s) => String(s ?? "").toLowerCase().replace(/ё/g, "е"));
+  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  db.exec(SCHEMA);
+  return db;
+}
+
+let singleton: Db | null = null;
+
+export function getDb(): Db {
+  if (!singleton) singleton = openDb();
+  return singleton;
+}
+
+export function closeDb(): void {
+  if (singleton) {
+    singleton.close();
+    singleton = null;
+  }
+}
+
+const txDepth = new WeakMap<Db, number>();
+
+/**
+ * Транзакция с поддержкой вложенности: внешний вызов делает BEGIN IMMEDIATE,
+ * вложенный — SAVEPOINT, чтобы проверка допустимости записи и сама запись
+ * выполнялись в одной транзакции даже при вызове из другого обработчика.
+ */
+export function withTransaction<T>(db: Db, fn: () => T): T {
+  const depth = txDepth.get(db) ?? 0;
+  if (depth > 0) {
+    const sp = `sweep_sp_${depth}`;
+    db.exec(`SAVEPOINT ${sp}`);
+    txDepth.set(db, depth + 1);
+    try {
+      const result = fn();
+      db.exec(`RELEASE ${sp}`);
+      return result;
+    } catch (err) {
+      try {
+        db.exec(`ROLLBACK TO ${sp}`);
+        db.exec(`RELEASE ${sp}`);
+      } catch {
+        // транзакция уже откатилась
+      }
+      throw err;
+    } finally {
+      txDepth.set(db, depth);
+    }
+  }
+  db.exec("BEGIN IMMEDIATE");
+  txDepth.set(db, 1);
+  try {
+    const result = fn();
+    db.exec("COMMIT");
+    return result;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // транзакция уже откатилась
+    }
+    throw err;
+  } finally {
+    txDepth.set(db, depth);
+  }
+}
+
+export function getMeta(db: Db, key: string): string | null {
+  const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+export function setMeta(db: Db, key: string, value: string): void {
+  db.prepare("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, value);
+}
+
+export function nextListingId(db: Db, prefix = "d"): string {
+  const cur = Number(getMeta(db, "listing_seq") ?? "0") + 1;
+  setMeta(db, "listing_seq", String(cur));
+  return `${prefix}-${String(cur).padStart(5, "0")}`;
+}
+
+export interface NewListingInput {
+  id: string;
+  source: "demo" | "olx";
+  externalId: string;
+  url: string;
+  title: string;
+  description: string;
+  price: number;
+  city: string;
+  district?: string | null;
+  modelKey: string | null;
+  modelName: string | null;
+  brand: string | null;
+  storageGb: number | null;
+  ramGb: number | null;
+  condition: string;
+  color?: string | null;
+  sellerName: string;
+  sellerRating: number | null;
+  sellerListings: number;
+  sellerNew: boolean;
+  hasPhoto: boolean;
+  postedAt: number;
+  caughtAt: number;
+  latencyMs: number;
+  isRepost?: boolean;
+  valuation: Valuation;
+}
+
+export function insertListing(db: Db, l: NewListingInput): void {
+  db.prepare(`
+    INSERT INTO listings (
+      id, source, external_id, url, title, description, price, currency, city, district, category,
+      model_key, model_name, brand, storage_gb, ram_gb, condition, color,
+      seller_name, seller_rating, seller_listings, seller_new, has_photo,
+      posted_at, caught_at, latency_ms,
+      market_estimate, range_low, range_high, discount_pct, score, verdict, confidence, comps,
+      valuation_json, favorite, status, is_repost, created_at
+    ) VALUES (
+      ?, ?, ?, ?, ?, ?, ?, 'KZT', ?, ?, 'phones',
+      ?, ?, ?, ?, ?, ?, ?,
+      ?, ?, ?, ?, ?,
+      ?, ?, ?,
+      ?, ?, ?, ?, ?, ?, ?, ?,
+      ?, 0, 'new', ?, ?
+    )
+  `).run(
+    l.id, l.source, l.externalId, l.url, l.title, l.description, l.price, l.city, l.district ?? null,
+    l.modelKey, l.modelName, l.brand, l.storageGb, l.ramGb, l.condition, l.color ?? null,
+    l.sellerName, l.sellerRating, l.sellerListings, l.sellerNew ? 1 : 0, l.hasPhoto ? 1 : 0,
+    l.postedAt, l.caughtAt, l.latencyMs,
+    l.valuation.marketEstimate, l.valuation.rangeLow, l.valuation.rangeHigh, l.valuation.discountPct,
+    l.valuation.score, l.valuation.verdict, l.valuation.confidence, l.valuation.comps,
+    JSON.stringify(l.valuation), l.isRepost ? 1 : 0, l.caughtAt
+  );
+}
+
+export interface ListingRow {
+  id: string;
+  source: string;
+  external_id: string;
+  url: string;
+  title: string;
+  description: string;
+  price: number;
+  currency: string;
+  city: string;
+  district: string | null;
+  category: string;
+  model_key: string | null;
+  model_name: string | null;
+  brand: string | null;
+  storage_gb: number | null;
+  ram_gb: number | null;
+  condition: string;
+  color: string | null;
+  seller_name: string;
+  seller_rating: number | null;
+  seller_listings: number;
+  seller_new: number;
+  has_photo: number;
+  posted_at: number;
+  caught_at: number;
+  latency_ms: number;
+  market_estimate: number | null;
+  range_low: number | null;
+  range_high: number | null;
+  discount_pct: number | null;
+  score: number | null;
+  verdict: string | null;
+  confidence: string | null;
+  comps: number | null;
+  valuation_json: string;
+  favorite: number;
+  status: string;
+  is_repost: number;
+  created_at: number;
+  /** Есть только в выборках ленты (подзапрос по alerts). */
+  alert_count?: number;
+}
+
+export function getListingRow(db: Db, id: string): ListingRow | undefined {
+  return db.prepare("SELECT * FROM listings WHERE id = ?").get(id) as ListingRow | undefined;
+}
+
+export function updateListingValuation(db: Db, id: string, price: number, v: Valuation): void {
+  db.prepare(`
+    UPDATE listings SET price = ?, market_estimate = ?, range_low = ?, range_high = ?,
+      discount_pct = ?, score = ?, verdict = ?, confidence = ?, comps = ?, valuation_json = ?
+    WHERE id = ?
+  `).run(price, v.marketEstimate, v.rangeLow, v.rangeHigh, v.discountPct, v.score, v.verdict, v.confidence, v.comps, JSON.stringify(v), id);
+}
+
+export function getComps(
+  db: Db,
+  modelKey: string,
+  excludeId: string,
+  sinceMs: number,
+  source: "demo" | "olx"
+): { price: number; city: string; condition: string; storageGb: number | null }[] {
+  const rows = db.prepare(
+    "SELECT price, city, condition, storage_gb AS storageGb FROM listings WHERE model_key = ? AND source = ? AND id != ? AND caught_at >= ? ORDER BY caught_at DESC LIMIT 120"
+  ).all(modelKey, source, excludeId, sinceMs) as { price: number; city: string; condition: string; storageGb: number | null }[];
+  return rows;
+}

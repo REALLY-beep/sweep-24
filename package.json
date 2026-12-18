@@ -1,0 +1,64 @@
+{
+  "name": "sweep-24",
+  "private": true,
+  "version": "0.4.0",
+  "channel": "public",
+  "type": "module",
+  "description": "SWEEP (24) — every sweep, every lot. Open-source listing monitor for OLX.kz: Windows desktop app and self-hosted web console.",
+  "license": "MIT",
+  "author": "REALLY-beep (Den)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/REALLY-beep/sweep-24.git"
+  },
+  "homepage": "https://github.com/REALLY-beep/sweep-24#readme",
+  "bugs": {
+    "url": "https://github.com/REALLY-beep/sweep-24/issues"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n SERVER,WEB -c red,white \"npm:dev:server\" \"npm:dev:web\"",
+    "dev:server": "tsx watch server/index.ts",
+    "dev:web": "vite",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run typecheck && vite build",
+    "start": "cross-env NODE_ENV=production tsx server/index.ts",
+    "seed": "tsx server/scripts/seed.ts",
+    "inspect": "tsx server/scripts/inspect.ts",
+    "desktop:build": "npm run build && node scripts/build-desktop.mjs",
+    "desktop:start": "npm run desktop:build && electron desktop/main.cjs",
+    "desktop:package": "npm run desktop:build && node scripts/package-desktop.mjs",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@fastify/static": "^8.2.0",
+    "@fontsource-variable/archivo": "^5.3.1",
+    "@fontsource-variable/doto": "^5.3.1",
+    "@fontsource-variable/golos-text": "^5.3.1",
+    "@fontsource-variable/jetbrains-mono": "^5.3.1",
+    "fastify": "^5.12.10",
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.9.6",
+    "zod": "^4.1.13"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "@types/node": "^24.10.1",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^5.1.1",
+    "concurrently": "^9.2.1",
+    "cross-env": "^10.1.0",
+    "electron": "^45.8.2",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.20.6",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4",
+    "vitest": "^4.0.15"
+  }
+}

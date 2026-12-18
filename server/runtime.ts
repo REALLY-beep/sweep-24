@@ -1,0 +1,425 @@
+import fs from "node:fs";
+import path from "node:path";
+import type { AddressInfo } from "node:net";
+import fastifyStatic from "@fastify/static";
+import { buildApp } from "./app";
+import { getMeta, openDb, setMeta, withTransaction, type Db } from "./db";
+import {
+  DB_MODE_META_KEY,
+  inspectDatabase,
+  seedDemo,
+  seedStarterWatchlists,
+  type DatabaseInspection
+} from "./domain/seed";
+import { OlxKzAdapter, pollOlxOnce, type FetchLike, type OlxPollResult } from "./ingest/olx";
+import { startSimulator } from "./ingest/simulator";
+
+export type IngestMode = "demo" | "olx";
+
+/** Loopback-адреса, на которых пульт доступен только с этого компьютера. */
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "0:0:0:0:0:0:0:1"]);
+
+/** Снимает квадратные скобки с IPv6-литерала: «[::1]» → «::1» (bind/listen ждут адрес без скобок). */
+export function stripHostBrackets(host: string): string {
+  const trimmed = host.trim();
+  return trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+}
+
+export function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(stripHostBrackets(host).toLowerCase());
+}
+
+/** Хост для URL: IPv6-литералы заключаются в скобки, «any»-адреса заменяются на loopback. */
+export function formatUrlHost(host: string): string {
+  const h = stripHostBrackets(host).toLowerCase();
+  if (h === "0.0.0.0" || h === "::" || h === "0:0:0:0:0:0:0:0") return "127.0.0.1";
+  if (h === "0:0:0:0:0:0:0:1") return "[::1]";
+  return h.includes(":") ? `[${h}]` : h;
+}
+
+export interface StartRadarOptions {
+  /** Папка с .env и data/ по умолчанию (для настольного приложения — userData) */
+  root?: string;
+  /** Готовая сборка фронтенда; null — не раздавать статику */
+  distDir?: string | null;
+  /** Файл .env; false — не читать */
+  envFile?: string | false;
+  dbPath?: string;
+  /** Отдельная база для демо-режима: настольное приложение держит демо и боевую базы раздельно */
+  demoDbPath?: string;
+  port?: number;
+  host?: string;
+  mode?: IngestMode;
+  /** Режим, если он не задан в opts.mode и в INGEST_MODE (.env); по умолчанию demo */
+  defaultMode?: IngestMode;
+  tickMs?: number;
+  /** Интервал опроса OLX в боевом режиме, мс (по умолчанию OLX_POLL_MS или 25 000) */
+  olxPollMs?: number;
+  /** Сетевой стек для запросов к OLX (в Electron — net.fetch); по умолчанию fetch Node.js */
+  fetchImpl?: FetchLike;
+  log?: (message: string) => void;
+}
+
+export interface RadarInstance {
+  db: Db;
+  dbPath: string;
+  host: string;
+  port: number;
+  url: string;
+  mode: IngestMode;
+  hasDist: boolean;
+  close: () => Promise<void>;
+}
+
+/** Мини-загрузка .env без внешних зависимостей: уже заданные переменные окружения не перетираются. */
+export function loadDotEnv(file: string): void {
+  try {
+    if (!fs.existsSync(file)) return;
+    for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+      const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/i);
+      if (!m) continue;
+      let value = m[2].trim();
+      if ((value.startsWith("\"") && value.endsWith("\"")) || (value.startsWith("'") && value.endsWith("'"))) {
+        value = value.slice(1, -1);
+      }
+      if (process.env[m[1]] === undefined) process.env[m[1]] = value;
+    }
+  } catch {
+    // .env необязателен
+  }
+}
+
+function demoRefusalWarning(dbPath: string, info: DatabaseInspection): string {
+  const tail =
+    "Демо-данные не пересоздаются и симулятор не запускается, чтобы не потерять и не смешать их; " +
+    "для чистого демо укажите отдельную базу (SWEEP_DEMO_DB) или запустите боевой режим INGEST_MODE=olx.";
+  if (info.kind === "live") {
+    return (
+      `[sweep] ВНИМАНИЕ: в демо-базе ${dbPath} найдены боевые данные (боевые объявления: ${info.liveListings}, ` +
+      `боевые записи журнала: ${info.liveCrawlRuns}, поиски: ${info.watchlists}). ${tail}`
+    );
+  }
+  return (
+    `[sweep] ВНИМАНИЕ: в демо-базе ${dbPath} найдены неклассифицированные пользовательские данные ` +
+    `(объявления: ${info.listings}, в том числе боевые объявления: ${info.liveListings}, поиски: ${info.watchlists}, ` +
+    `записи журнала: ${info.crawlRuns}). ${tail}`
+  );
+}
+
+/**
+ * Чистит данные прежней демо-версии при первом запуске боевого режима на той же базе:
+ * синтетические объявления, их алерты и записи журнала обхода. Поиски пользователя сохраняются.
+ */
+function cleanupLegacyDemo(db: Db): { listings: number; alerts: number; runs: number } {
+  const previousMarker = getMeta(db, DB_MODE_META_KEY);
+  const alerts = Number(
+    db.prepare("DELETE FROM alerts WHERE listing_id IN (SELECT id FROM listings WHERE source != 'olx')").run().changes
+  );
+  const listings = Number(db.prepare("DELETE FROM listings WHERE source != 'olx'").run().changes);
+  const runs = Number(db.prepare("DELETE FROM crawl_runs WHERE source != 'olx'").run().changes);
+  const removedOrphans = Number(db.prepare("DELETE FROM alerts WHERE listing_id NOT IN (SELECT id FROM listings)").run().changes);
+  db.prepare("DELETE FROM meta WHERE key IN ('seeded_at', 'last_tick_at', 'inserted_since_sweep', 'last_sweep_at')").run();
+  // Счётчики совпадений пересчитываем по оставшимся боевым алертам только когда в базе
+  // действительно были демо-данные (или она помечена как demo): синтетические совпадения
+  // не должны оставаться в истории поисков после миграции. В чисто боевой базе
+  // matches_total — пожизненный счётчик (алерты старше срока хранения уже удалены),
+  // поэтому повторный запуск OLX его не трогает.
+  if (alerts > 0 || removedOrphans > 0 || listings > 0 || runs > 0 || previousMarker === "demo") {
+    db.prepare(
+      "UPDATE watchlists SET matches_total = (SELECT COUNT(*) FROM alerts WHERE alerts.watchlist_id = watchlists.id)"
+    ).run();
+  }
+  return { listings, alerts, runs };
+}
+
+/**
+ * Готовит базу к боевому режиму OLX одной транзакцией: чистит демо-данные,
+ * добавляет стартовые поиски и выставляет отметку olx. При сбое любого шага
+ * база остаётся в прежнем состоянии (демо-данные и отметка не теряются).
+ */
+export function initializeOlxDatabase(db: Db): { removed: { listings: number; alerts: number; runs: number }; starters: number } {
+  return withTransaction(db, () => {
+    const removed = cleanupLegacyDemo(db);
+    const starters = seedStarterWatchlists(db);
+    setMeta(db, DB_MODE_META_KEY, "olx");
+    return { removed, starters };
+  });
+}
+
+interface OlxLoopHandle {
+  start: () => void;
+  stop: () => void;
+  whenIdle: () => Promise<void>;
+}
+
+/**
+ * Последовательный цикл опроса OLX.kz: следующий запрос планируется только после завершения
+ * предыдущего. При ошибке/блокировке — экспоненциальная пауза (Retry-After до 15 минут для
+ * 403/429, до 5 минут для сетевых ошибок). Первый успешный опрос после каждого запуска
+ * приложения запрашивает две страницы ленты (чтобы после паузы подхватить свежие лоты,
+ * ушедшие глубже первой страницы), последующие — одну.
+ */
+export function createOlxLoop(
+  db: Db,
+  adapter: OlxKzAdapter,
+  pollMs: number,
+  log: (message: string) => void,
+  pageDelayMs = 1200
+): OlxLoopHandle {
+  let stopRequested = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let abort: AbortController | null = null;
+  let inFlight: Promise<void> | null = null;
+  let failures = 0;
+  let hadSuccess = false;
+  // Двухстраничный добор выполняется один раз за запуск приложения, а не один раз за жизнь базы:
+  // после долгой паузы свежие объявления могли уйти на вторую страницу ленты.
+  let backfillDone = false;
+
+  const schedule = (delay: number): void => {
+    if (stopRequested) return;
+    timer = setTimeout(() => {
+      timer = null;
+      startPoll();
+    }, delay);
+    timer.unref?.();
+  };
+
+  const runPoll = async (): Promise<void> => {
+    const controller = new AbortController();
+    abort = controller;
+    let res: OlxPollResult | null = null;
+    let failure: string | null = null;
+    try {
+      res = await pollOlxOnce(db, adapter, { signal: controller.signal, pages: backfillDone ? 1 : 2, pageDelayMs });
+    } catch (err) {
+      failure = err instanceof Error ? err.message : String(err);
+    }
+    if (stopRequested) return;
+
+    let delay = pollMs;
+    if (res && res.status === "ok") {
+      const recovered = failures > 0;
+      failures = 0;
+      // Двухстраничный добор считается завершённым только после полного ответа:
+      // если вторая страница не получена, следующий опрос повторит добор.
+      if (!backfillDone && res.complete) backfillDone = true;
+      if (!hadSuccess || recovered || res.inserted > 0) {
+        log(`[sweep] OLX: ${res.note}`);
+      }
+      hadSuccess = true;
+    } else {
+      failures += 1;
+      // Частичный обход мог что-то вставить — пригодится для журнала
+      if (res && res.inserted > 0) hadSuccess = true;
+      if (res && res.status === "blocked") {
+        const backoff = res.retryAfterMs != null ? Math.max(pollMs, res.retryAfterMs) : pollMs * 2 ** Math.min(failures, 5);
+        delay = Math.min(15 * 60_000, Math.round(backoff));
+      } else {
+        delay = Math.min(5 * 60_000, Math.round(pollMs * 2 ** Math.min(failures, 5)));
+      }
+      const note = res ? res.note : `сбой опроса: ${failure ?? "неизвестная ошибка"}`;
+      const sentence = /[.!?…]$/.test(note) ? note : `${note}.`;
+      log(`[sweep] OLX (${res ? res.status : "error"}): ${sentence} Следующая попытка через ${Math.round(delay / 1000)} с.`);
+    }
+    schedule(delay);
+  };
+
+  const startPoll = (): void => {
+    if (stopRequested || inFlight) return;
+    const task = runPoll().catch((err) => {
+      if (!stopRequested) log(`[sweep] OLX: внутренняя ошибка цикла: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    inFlight = task;
+    void task.finally(() => {
+      if (abort) abort = null;
+      if (inFlight === task) inFlight = null;
+    });
+  };
+
+  return {
+    start: () => {
+      startPoll();
+    },
+    stop: () => {
+      stopRequested = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      abort?.abort();
+    },
+    whenIdle: async () => {
+      const task = inFlight;
+      if (!task) return;
+      // Ждём завершения текущего опроса не дольше 1,5 с, чтобы успеть закрыть базу без гонок
+      await Promise.race([
+        task.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 1500);
+          t.unref?.();
+        })
+      ]);
+    }
+  };
+}
+
+/**
+ * Запускает ядро SWEEP (24): SQLite, API, раздачу интерфейса и конвейер ingest.
+ * Используется и CLI-сервером (server/index.ts), и настольным приложением (desktop/main.cjs).
+ */
+export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarInstance> {
+  const root = path.resolve(opts.root ?? process.cwd());
+  const log = opts.log ?? ((message: string) => console.log(message));
+
+  if (opts.envFile !== false) {
+    loadDotEnv(opts.envFile ?? path.join(root, ".env"));
+  }
+
+  const port = opts.port ?? (Number(process.env.PORT ?? "8790") || 8790);
+  const host = stripHostBrackets(opts.host ?? process.env.HOST ?? "127.0.0.1") || "127.0.0.1";
+  if (!isLoopbackHost(host)) {
+    log(
+      `[sweep] ВНИМАНИЕ: HOST=${host} — сервер слушает не только loopback и доступен другим устройствам в сети. ` +
+        "В пульте нет авторизации: не открывайте порт в интернет без обратного прокси и дополнительной защиты."
+    );
+  }
+  const envMode = process.env.INGEST_MODE;
+  const mode: IngestMode =
+    opts.mode ?? (envMode === "olx" ? "olx" : envMode === "demo" ? "demo" : opts.defaultMode ?? "demo");
+  const rawTick = Number(process.env.DEMO_TICK_MS ?? "4000");
+  const tickMs = opts.tickMs ?? Math.max(1500, Number.isFinite(rawTick) && rawTick > 0 ? rawTick : 4000);
+  // У боевого и демо-режимов разные базы по умолчанию: переключение INGEST_MODE не должно
+  // пересобирать или затирать боевую data/sweep.db. Явно заданные SWEEP_DB/opts.dbPath
+  // сохраняют прежнее поведение (один путь для обоих режимов), если не задан demoDbPath/SWEEP_DEMO_DB.
+  const explicitDb = opts.dbPath ?? (process.env.SWEEP_DB || undefined);
+  const baseDbPath = explicitDb ?? path.join(root, "data", "sweep.db");
+  const demoDbPath =
+    opts.demoDbPath ??
+    (process.env.SWEEP_DEMO_DB || undefined) ??
+    (explicitDb ? baseDbPath : path.join(root, "data", "sweep-demo.db"));
+  const dbPath = mode === "demo" ? demoDbPath : baseDbPath;
+  const rawDistDir = opts.distDir === undefined ? path.join(root, "dist") : opts.distDir;
+  const distDir = rawDistDir ? path.resolve(rawDistDir) : null;
+
+  const db = openDb(dbPath);
+  let demoIngestAllowed = mode === "demo";
+  if (mode === "olx") {
+    const { removed, starters } = initializeOlxDatabase(db);
+    const notes: string[] = [`база ${dbPath}`];
+    if (removed.listings > 0 || removed.runs > 0) {
+      notes.push(`удалены демо-данные прежней версии: объявлений ${removed.listings}, записей журнала ${removed.runs}`);
+    }
+    if (starters > 0) notes.push(`добавлены стартовые поиски: ${starters}`);
+    log(`[sweep] боевой режим OLX: ${notes.join("; ")}`);
+  } else {
+    const info = inspectDatabase(db);
+    if (info.kind === "empty") {
+      const res = seedDemo(db);
+      log(`[sweep] демо-база создана: ${res.listings} объявлений, ${res.watchlists} поисков, ${res.alerts} алертов`);
+    } else if (info.kind === "demo") {
+      // Демо-база прежней версии без отметки в meta — закрепляем назначение базы.
+      if (info.marker !== "demo") {
+        const marked = withTransaction(db, () => {
+          const fresh = inspectDatabase(db);
+          if (fresh.kind !== "demo") return false;
+          if (fresh.marker !== "demo") setMeta(db, DB_MODE_META_KEY, "demo");
+          return true;
+        });
+        if (!marked) {
+          demoIngestAllowed = false;
+          log(demoRefusalWarning(dbPath, inspectDatabase(db)));
+        }
+      }
+    } else {
+      // Боевая или неклассифицированная база: не пересоздаём её и не запускаем
+      // синтетический поток, чтобы не потерять и не смешать пользовательские данные.
+      demoIngestAllowed = false;
+      log(demoRefusalWarning(dbPath, info));
+    }
+  }
+
+  const app = buildApp({ db, mode, demoIngestAllowed });
+  const hasDist = Boolean(distDir) && fs.existsSync(path.join(distDir as string, "index.html"));
+  if (hasDist && distDir) {
+    await app.register(fastifyStatic, { root: distDir, prefix: "/" });
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith("/api/")) {
+        return reply.code(404).send({ error: "Метод API не найден" });
+      }
+      if (req.url.startsWith("/assets/")) {
+        return reply.code(404).type("text/plain; charset=utf-8").send("Файл не найден");
+      }
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        return reply.code(405).send({ error: "Метод не поддерживается" });
+      }
+      return reply.type("text/html; charset=utf-8").sendFile("index.html");
+    });
+  } else {
+    app.setNotFoundHandler((req, reply) => {
+      if (req.url.startsWith("/api/")) {
+        return reply.code(404).send({ error: "Метод API не найден" });
+      }
+      return reply.code(404).type("text/plain; charset=utf-8").send("Сборка интерфейса не найдена — запустите npm run build");
+    });
+  }
+
+  let startIngest: (() => void) | null = null;
+  let stopIngest: (() => void) | null = null;
+  let settleIngest: (() => Promise<void>) | null = null;
+
+  if (mode === "demo") {
+    if (demoIngestAllowed) {
+      const sim = startSimulator(db, tickMs);
+      stopIngest = () => sim.stop();
+      log(`[sweep] режим DEMO: синтетический поток каждые ${tickMs} мс (это не реальные объявления OLX.kz)`);
+    }
+  } else {
+    const adapter = new OlxKzAdapter({ fetchImpl: opts.fetchImpl });
+    const rawPoll = Number(process.env.OLX_POLL_MS ?? "25000");
+    const pollMs = Math.max(10_000, opts.olxPollMs ?? (Number.isFinite(rawPoll) && rawPoll > 0 ? rawPoll : 25_000));
+    const loop = createOlxLoop(db, adapter, pollMs, log);
+    startIngest = () => {
+      log(
+        `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч`
+      );
+      loop.start();
+    };
+    stopIngest = () => loop.stop();
+    settleIngest = () => loop.whenIdle();
+  }
+
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    startIngest = null;
+    stopIngest?.();
+    stopIngest = null;
+    if (settleIngest) await settleIngest();
+    settleIngest = null;
+    await app.close().catch(() => undefined);
+    try {
+      db.close();
+    } catch {
+      // уже закрыта
+    }
+  };
+
+  try {
+    await app.listen({ port, host });
+  } catch (err) {
+    await close();
+    throw err;
+  }
+
+  const address = app.server.address() as AddressInfo | null;
+  const actualPort = address?.port ?? port;
+  const url = `http://${formatUrlHost(host)}:${actualPort}`;
+  // Сначала начинаем слушать порт, и только потом запускаем конвейер ingest
+  startIngest?.();
+  startIngest = null;
+  log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
+
+  return { db, dbPath, host, port: actualPort, url, mode, hasDist, close };
+}
