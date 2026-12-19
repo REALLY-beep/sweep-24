@@ -5,6 +5,9 @@ import { parseQuery } from "./domain/normalize";
 import { CONFIDENCE_LABELS, VERDICT_LABELS } from "./domain/valuation";
 import { DemoWriteBlockedError } from "./domain/seed";
 import { tickOnce } from "./ingest/simulator";
+import rootPkg from "../package.json";
+import { getDiagnostics } from "./services/diagnostics";
+import { WebUpdateChecker, type FetchLike as UpdateFetchLike } from "./services/updates";
 import {
   MAX_WATCHLIST_QUERY_LENGTH,
   createWatchlist,
@@ -30,6 +33,16 @@ export interface AppOptions {
    * (сама запись всё равно проверяет отметку базы внутри транзакции).
    */
   demoIngestAllowed?: boolean;
+  /** Версия приложения для диагностики и проверки обновлений; по умолчанию — из package.json. */
+  version?: string;
+  /** Момент запуска ядра (для отчёта «работает N минут»). */
+  startedAt?: number;
+  /** Путь к файлу базы (для проверки папки данных); ":memory:" или не задан — без проверки диска. */
+  dbPath?: string;
+  /** Сетевой стек для проверки релизов GitHub (в тестах — подмена; в Electron можно net.fetch). */
+  updateFetchImpl?: UpdateFetchLike;
+  /** Часы для диагностики и кэша обновлений (для тестов). */
+  now?: () => number;
 }
 
 const VALID_VERDICTS: Verdict[] = ["deal", "fair", "overpriced", "suspicious", "unknown"];
@@ -130,6 +143,13 @@ function parseId(raw: unknown): number | null {
 export function buildApp(opts: AppOptions): FastifyInstance {
   const { db, mode } = opts;
   const app = Fastify({ logger: false, bodyLimit: 64 * 1024 });
+  const version = opts.version ?? rootPkg.version;
+  const startedAt = opts.startedAt ?? Date.now();
+  const updateChecker = new WebUpdateChecker({
+    currentVersion: version,
+    fetchImpl: opts.updateFetchImpl,
+    now: opts.now
+  });
 
   app.addHook("onSend", async (_req, reply, payload) => {
     reply.header("X-Content-Type-Options", "nosniff");
@@ -143,6 +163,24 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   });
 
   app.get("/api/health", async () => ({ ok: true, mode, now: Date.now() }));
+
+  app.get("/api/diagnostics", async () =>
+    getDiagnostics(db, {
+      mode,
+      version,
+      startedAt,
+      dbPath: opts.dbPath,
+      now: opts.now?.()
+    })
+  );
+
+  app.get("/api/updates", async (req, reply) => {
+    const rawRefresh = scalarQuery(req.query, "refresh");
+    if (!rawRefresh.ok) return reply.code(400).send({ error: rawRefresh.error });
+    const refresh = parseFlagParam(rawRefresh.value, "refresh");
+    if (!refresh.ok) return reply.code(400).send({ error: refresh.error });
+    return updateChecker.get(refresh.value);
+  });
 
   app.get("/api/meta", async () => ({
     mode,

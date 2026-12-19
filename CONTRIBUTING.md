@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # 151 tests in 10 files (domain, ingest, API integration, runtime, scripts); no live OLX access
+npm test           # 209 tests in 15 files (domain, ingest, API, runtime, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
 npm run typecheck
 npm run build
 ```
@@ -34,6 +34,8 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - OLX adapter parsing/polling → `server/ingest/olx.test.ts`;
    - HTTP API → `server/app.test.ts` using Fastify `inject` with an in-memory database;
    - server lifecycle/static/CSP → `server/runtime.test.ts`;
+   - diagnostics and GitHub release check → `server/services/diagnostics.test.ts`, `server/services/updates.test.ts`, `server/app.status.test.ts`;
+   - desktop updater and Windows-only PowerShell helper → `desktop/updater.test.ts`, `desktop/apply-update.test.ts`;
    - CLI scripts → `server/scripts/seed.test.ts`.
 
    Keep tests offline: no real OLX/Telegram requests, use temporary or in-memory databases and clean up environment variables (`SWEEP_DB`, `SWEEP_DEMO_DB`, `TELEGRAM_*`, etc.) in tests.

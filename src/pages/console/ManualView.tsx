@@ -1,6 +1,6 @@
 import { type ReactNode } from "react";
 import { Link, useOutletContext } from "react-router-dom";
-import { ArrowUpRight, Check, CircleHelp, TriangleAlert } from "lucide-react";
+import { ArrowUpRight, Check, CircleHelp, Info, TriangleAlert } from "lucide-react";
 import { Led, Screw } from "../../components/ui";
 import { APP_VERSION } from "../../lib/build";
 
@@ -46,7 +46,7 @@ const RISK_FLAGS = [
 ];
 
 export function ManualView() {
-  const { openOnboarding } = useOutletContext<{ openOnboarding: () => void }>();
+  const { openOnboarding, openStatus } = useOutletContext<{ openOnboarding: () => void; openStatus?: () => void }>();
   return (
     <div className="doc">
       <section className="panel panel--screws doc__hero">
@@ -341,6 +341,34 @@ export function ManualView() {
               </div>
             </div>
           </DocSection>
+
+          <DocSection id="status" index="06 / СТАТУС И ОБНОВЛЕНИЯ" title="Самодиагностика и мягкое автообновление">
+            <p className="doc__p">
+              Кнопка «Статус работы» в правом верхнем углу пульта открывает окно с двумя секциями. Первая — локальная
+              диагностика: ядро и API, целостность базы SQLite (<code>PRAGMA quick_check</code>), папка данных и свободное
+              место, последний обход OLX.kz и блокировки, Telegram и режим работы. Диагностика не делает дополнительных
+              запросов к OLX.kz; готовый отчёт можно скопировать одной кнопкой и приложить к описанию проблемы.
+            </p>
+            <p className="doc__p">
+              Вторая секция — обновления. Настольное приложение проверяет последний стабильный релиз на GitHub, скачивает
+              portable-архив <code>SWEEP-24-&lt;версия&gt;-win32-x64.zip</code>, сверяет размер и контрольную сумму SHA-256
+              (из API GitHub и файла <code>.sha256</code>), безопасно распаковывает его во временную папку рядом с
+              программой и только после вашего подтверждения перезапускается. Данные пользователя (
+              <code>%APPDATA%\SWEEP 24</code>: база, поиски, избранное, <code>.env</code>, логи) при этом не перемещаются.
+              Перед заменой создаётся согласованная резервная копия базы, а если новая версия не запустится и не подтвердит
+              работу, прежняя папка и база автоматически вернутся на место. Установщик и права администратора не нужны; если
+              папка программы защищена от записи, пульт предложит скачать релиз вручную.
+            </p>
+            <div className="doc__callout">
+              <Check size={16} aria-hidden="true" />
+              <div>
+                <b>Веб-версия обновляется вручную.</b> В веб-пульте секция обновлений показывает текущую и последнюю
+                версию, список изменений и ссылку на релиз GitHub, но не заменяет файлы на сервере. Чтобы обновить
+                веб-версию, скачайте новый релиз или выполните <code>git pull</code>, <code>npm ci</code> и{" "}
+                <code>npm run build</code>; папка <code>data/</code> с базой и поисками сохраняется.
+              </div>
+            </div>
+          </DocSection>
         </div>
 
         <aside className="doc__toc" aria-label="Содержание паспорта">
@@ -362,6 +390,9 @@ export function ManualView() {
               <a href="#doc-limits">
                 <span className="mono">05</span> Ограничения
               </a>
+              <a href="#doc-status">
+                <span className="mono">06</span> Статус и обновления
+              </a>
             </nav>
             <div className="doc__toc-specs">
               <span className="mono-label">В КОРОБКЕ</span>
@@ -373,7 +404,7 @@ export function ManualView() {
                 <li>Фронтенд: React + Vite</li>
                 <li>Алерты: Telegram Bot API</li>
                 <li>Интерфейс: обучение при первом запуске, поиск, фильтры и карточка лота</li>
-                <li>Тесты: 151 проверка (10 файлов: домен, ingest, API, сервер, скрипты)</li>
+                <li>Тесты: 209 проверок (15 файлов: домен, ingest, API, сервер, диагностика и обновления, обновлятор и PowerShell-помощник)</li>
               </ul>
             </div>
             <Link to="/console/watchlists" className="doc__toc-cta">
@@ -382,6 +413,11 @@ export function ManualView() {
             <button type="button" className="doc__toc-cta doc__toc-cta--ghost" onClick={openOnboarding}>
               Пройти обучение заново <CircleHelp size={14} aria-hidden="true" />
             </button>
+            {openStatus && (
+              <button type="button" className="doc__toc-cta doc__toc-cta--ghost" onClick={openStatus}>
+                Статус работы и обновления <Info size={14} aria-hidden="true" />
+              </button>
+            )}
           </div>
         </aside>
       </div>

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 |---|---|
-| 0.4.x (latest) | ✅ |
-| < 0.4 | ❌ |
+| 0.5.x (latest) | ✅ |
+| < 0.5 | ❌ |
 
 ## Reporting a vulnerability
 
@@ -31,6 +31,7 @@ SWEEP (24) is a local, single-user tool with **no authentication**:
 - The desktop app's embedded core listens on `127.0.0.1` only; its window uses `contextIsolation`, `sandbox`, `nodeIntegration: false` and `webSecurity: true`.
 - HTML responses send a strict `Content-Security-Policy` (no inline or remote scripts) plus `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`.
 - External links from the desktop app open in the system browser only for allowlisted HTTPS hosts (`olx.kz` and subdomains, GitHub, Telegram and common donation hosts; extend with `SWEEP_ALLOWED_EXTERNAL_HOSTS`).
+- Auto-update downloads release archives only from `github.com/REALLY-beep/sweep-24`, accepts only stable `vX.Y.Z` releases with the exact `SWEEP-24-<version>-win32-x64.zip` asset, requires a matching SHA-256 in both the GitHub API `digest` and the `.sha256` asset (refuses missing or conflicting checksums), extracts with zip-slip/ADS/duplicate/symlink/size checks, and exposes update IPC only to the main window through a narrow preload bridge with sender validation. The update replaces only the application folder; `%APPDATA%\SWEEP 24` user data is never moved, and a database snapshot is kept until the new version confirms startup.
 - Secrets (Telegram bot token, `.env`) are never sent to the browser or committed; `.env*`, databases and logs are git-ignored.
 - The app does not bypass CAPTCHAs or platform protections, and never sends automatic messages to sellers.
 

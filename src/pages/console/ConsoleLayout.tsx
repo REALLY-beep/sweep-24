@@ -10,6 +10,8 @@ import { cx, formatClock, formatDate } from "../../lib/format";
 import { Barcode, Brand, Led } from "../../components/ui";
 import { ThemeToggle } from "../../components/ThemeToggle";
 import { Onboarding } from "../../components/Onboarding";
+import { StatusModal } from "../../components/StatusModal";
+import { useDesktopUpdater } from "../../lib/useDesktopUpdater";
 
 const NAV = [
   { to: "/console", end: true, index: "01", label: "Сигнал", icon: Activity, key: "feed" },
@@ -45,6 +47,8 @@ export function ConsoleLayout() {
   const location = useLocation();
   const now = useNow(1000);
   const [tourOpen, setTourOpen] = useState(() => !hasSeenOnboarding());
+  const [statusOpen, setStatusOpen] = useState(false);
+  const desktop = useDesktopUpdater();
   const statsPoll = usePolling(api.stats, 6000, []);
   const watchlistsPoll = usePolling(api.watchlists, 9000, []);
   const coveragePoll = usePolling(api.coverage, 12000, []);
@@ -93,6 +97,8 @@ export function ConsoleLayout() {
   else if (ingestState === "idle") headerChip = { text: "ОЖИДАНИЕ ОБХОДА", tone: "dim", pulse: false };
   else headerChip = { text: "В ЭФИРЕ", tone: "red", pulse: true };
 
+  const updateBadge =
+    desktop.state?.phase === "ready" || desktop.state?.phase === "applying";
   const apiStateLabel =
     apiState === "online"
       ? "ОНЛАЙН"
@@ -231,9 +237,20 @@ export function ConsoleLayout() {
             <p className="topbar__sub">{meta.sub}</p>
           </div>
           <div className="topbar__status">
-            <div className="topbar__chip" role="status">
-              <Led tone={headerChip.tone} pulse={headerChip.pulse} /> <span>{headerChip.text}</span>
-            </div>
+            <button
+              type="button"
+              className="topbar__statusbtn"
+              onClick={() => setStatusOpen(true)}
+              aria-label={`Статус работы: ${headerChip.text}${updateBadge ? ", обновление готово к установке" : ""}`}
+              title="Статус работы: диагностика, обновления и состояние эфира"
+            >
+              <Led tone={headerChip.tone} pulse={headerChip.pulse} />
+              <span className="topbar__statusbtn-text">
+                <span className="topbar__statusbtn-label">СТАТУС РАБОТЫ</span>
+                <span className="topbar__statusbtn-live">{headerChip.text}</span>
+              </span>
+              {updateBadge && <span className="topbar__statusbtn-dot" aria-hidden="true" />}
+            </button>
             <ThemeToggle className="topbar__theme" />
             <button
               type="button"
@@ -253,7 +270,7 @@ export function ConsoleLayout() {
         </header>
 
         <main className="console-content">
-          <Outlet context={{ openOnboarding: () => setTourOpen(true) }} />
+          <Outlet context={{ openOnboarding: () => setTourOpen(true), openStatus: () => setStatusOpen(true) }} />
         </main>
 
         <footer className="console-foot mono-label">
@@ -271,6 +288,7 @@ export function ConsoleLayout() {
       </div>
 
       <Onboarding open={tourOpen} ingestMode={ingestMode} onClose={() => setTourOpen(false)} />
+      <StatusModal open={statusOpen} onClose={() => setStatusOpen(false)} desktop={desktop} />
     </div>
   );
 }

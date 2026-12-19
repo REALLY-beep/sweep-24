@@ -11,10 +11,12 @@
  * внешние ссылки открываются только по allowlist (см. isAllowedExternalUrl).
  */
 
-const { app, BrowserWindow, Menu, dialog, shell, screen, net: electronNet } = require("electron");
+const { app, BrowserWindow, Menu, dialog, shell, screen, net: electronNet, ipcMain } = require("electron");
 const fs = require("node:fs");
+const http = require("node:http");
 const nodeNet = require("node:net");
 const path = require("node:path");
+const { createUpdater } = require("./updater.cjs");
 
 app.setName("SWEEP 24");
 if (process.platform === "win32") app.setAppUserModelId("io.github.really-beep.sweep24");
@@ -134,6 +136,10 @@ let logFile = null;
 let quitting = false;
 let saveStateTimer = null;
 let logWritesSinceCheck = 0;
+let updater = null;
+let updateConfirmInProgress = false;
+const CONFIRM_UPDATE_TIMEOUT_SEC = 75;
+const startupStartedAt = Date.now();
 
 /** Ротация лога: main.log → main.log.1 → main.log.2, чтобы файл не рос бесконечно. */
 function rotateLogIfNeeded(incomingBytes) {
@@ -287,6 +293,231 @@ function openExternal(url) {
   shell.openExternal(url).catch((err) => writeLog(`[desktop] openExternal: ${err.message}`));
 }
 
+/* ─────────── Статус работы: автообновление и IPC ─────────── */
+
+/** Состояние на случай, если интерфейс спросит обновления до готовности ядра. */
+function fallbackUpdateState() {
+  return {
+    phase: "idle",
+    supported: false,
+    currentVersion: app.getVersion(),
+    latestVersion: null,
+    updateAvailable: false,
+    releaseUrl: null,
+    releaseName: null,
+    releaseNotes: null,
+    publishedAt: null,
+    assetName: null,
+    receivedBytes: 0,
+    totalBytes: 0,
+    percent: null,
+    canCheck: false,
+    canDownload: false,
+    canCancel: false,
+    canApply: false,
+    checkedAt: null,
+    error: null,
+    message: null,
+    blockedReason: "Обновлятор ещё не готов — ядро приложения запускается.",
+    lastResult: null
+  };
+}
+
+function broadcastUpdateState(state) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.send("updates:changed", state);
+    }
+  } catch (err) {
+    writeLog(`[desktop] не удалось отправить состояние обновления: ${err && err.message ? err.message : err}`);
+  }
+}
+
+/**
+ * IPC обновления доступен только главному окну и только его главному фрейму,
+ * загруженному с собственного адреса пульта (/console). Renderer не может
+ * передать пути, URL или иные параметры — только фиксированные действия.
+ */
+function isTrustedUpdateSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (!event || event.sender !== mainWindow.webContents) return false;
+  const frame = event.senderFrame;
+  if (!frame || frame !== mainWindow.webContents.mainFrame) return false;
+  if (!radarUrl) return false;
+  try {
+    const frameUrl = new URL(frame.url);
+    const appUrl = new URL(radarUrl);
+    return (
+      frameUrl.origin === appUrl.origin &&
+      (frameUrl.pathname === "/console" || frameUrl.pathname.startsWith("/console/"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function registerUpdateIpc() {
+  const handle = (channel, handler) => {
+    ipcMain.handle(channel, async (event, arg) => {
+      if (!isTrustedUpdateSender(event)) {
+        throw new Error("Действие недоступно из этого окна");
+      }
+      return handler(arg);
+    });
+  };
+
+  handle("updates:status", (arg) => {
+    if (arg !== undefined) throw new Error("Некорректный запрос");
+    return updater ? updater.getState() : fallbackUpdateState();
+  });
+
+  handle("updates:check", (arg) => {
+    let refresh = false;
+    if (arg !== undefined) {
+      if (typeof arg !== "object" || arg === null || Array.isArray(arg)) throw new Error("Некорректный запрос");
+      for (const key of Object.keys(arg)) {
+        if (key !== "refresh") throw new Error("Некорректный запрос");
+      }
+      if (arg.refresh !== undefined && typeof arg.refresh !== "boolean") throw new Error("Некорректный запрос");
+      refresh = arg.refresh === true;
+    }
+    if (!updater) return fallbackUpdateState();
+    return updater.check({ refresh });
+  });
+
+  handle("updates:download", (arg) => {
+    if (arg !== undefined) throw new Error("Некорректный запрос");
+    return updater ? updater.download() : fallbackUpdateState();
+  });
+
+  handle("updates:cancel", (arg) => {
+    if (arg !== undefined) throw new Error("Некорректный запрос");
+    return updater ? updater.cancel() : fallbackUpdateState();
+  });
+
+  handle("updates:apply", (arg) => {
+    if (arg !== undefined) throw new Error("Некорректный запрос");
+    return updater ? updater.apply() : fallbackUpdateState();
+  });
+
+  ipcMain.handle("app:openLogs", async (event, arg) => {
+    if (!isTrustedUpdateSender(event)) throw new Error("Действие недоступно из этого окна");
+    if (arg !== undefined) throw new Error("Некорректный запрос");
+    const logsDir = path.join(app.getPath("userData"), "logs");
+    try {
+      fs.mkdirSync(logsDir, { recursive: true });
+      const error = await shell.openPath(logsDir);
+      return { ok: !error, error: error || null };
+    } catch (err) {
+      return { ok: false, error: err && err.message ? err.message : "не удалось открыть папку логов" };
+    }
+  });
+}
+
+/** Согласованная резервная копия баз перед заменой версии. */
+async function snapshotDatabases(tx) {
+  const userData = app.getPath("userData");
+  fs.mkdirSync(tx.dbBackupDir, { recursive: true });
+  const activePath = radar && radar.dbPath ? path.resolve(radar.dbPath) : null;
+  for (const name of ["sweep.db", "sweep-demo.db"]) {
+    const source = path.join(userData, name);
+    const dest = path.join(tx.dbBackupDir, name);
+    const isActive = activePath != null && activePath.toLowerCase() === source.toLowerCase();
+    if (isActive && radar && radar.db) {
+      // VACUUM INTO делает целостную копию открытой базы без гонок с WAL.
+      const literal = dest.replace(/'/g, "''");
+      radar.db.exec(`VACUUM INTO '${literal}'`);
+    } else if (fs.existsSync(source)) {
+      fs.copyFileSync(source, dest);
+    } else {
+      continue;
+    }
+    if (!fs.existsSync(dest) || fs.statSync(dest).size === 0) {
+      throw new Error(`резервная копия базы ${name} не создана`);
+    }
+    // Проверяем, что копию можно открыть и она целостна (если модуль встроен в среду).
+    try {
+      const { DatabaseSync } = require("node:sqlite");
+      const check = new DatabaseSync(dest);
+      try {
+        const rows = check.prepare("PRAGMA quick_check").all();
+        const first = rows[0] ? String(Object.values(rows[0])[0] ?? "") : "";
+        if (first.toLowerCase() !== "ok") throw new Error(`quick_check: ${first || "неизвестный ответ"}`);
+      } finally {
+        check.close();
+      }
+    } catch (err) {
+      if (err && err.code === "ERR_UNKNOWN_BUILTIN_MODULE") {
+        // Среда без node:sqlite — полагаемся на VACUUM INTO
+      } else {
+        throw new Error(`резервная копия базы ${name} повреждена: ${err && err.message ? err.message : err}`);
+      }
+    }
+  }
+  writeLog(`[updater] резервная копия баз создана: ${tx.dbBackupDir}`);
+}
+
+function probeHealth() {
+  return new Promise((resolve) => {
+    if (!radarUrl) return resolve(false);
+    let target;
+    try {
+      target = new URL("/api/health", radarUrl);
+    } catch {
+      return resolve(false);
+    }
+    const req = http.get(target, { timeout: 5000 }, (res) => {
+      let body = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        if (body.length < 4096) body += chunk;
+      });
+      res.on("end", () => {
+        try {
+          const data = JSON.parse(body);
+          resolve(res.statusCode === 200 && Boolean(data && data.ok === true));
+        } catch {
+          resolve(false);
+        }
+      });
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => resolve(false));
+  });
+}
+
+/** После загрузки пульта новая версия подтверждает запуск helper-скрипту. */
+async function maybeConfirmUpdate() {
+  if (!updater || updateConfirmInProgress) return;
+  const id = updater.pendingConfirmId || process.env.SWEEP_UPDATE_ID || null;
+  if (!id) return;
+  updateConfirmInProgress = true;
+  try {
+    const healthy = await probeHealth();
+    let dbOk = true;
+    try {
+      if (radar && radar.db) {
+        const rows = radar.db.prepare("PRAGMA quick_check").all();
+        const first = rows[0] ? String(Object.values(rows[0])[0] ?? "") : "";
+        dbOk = first.toLowerCase() === "ok";
+      }
+    } catch (err) {
+      dbOk = false;
+      writeLog(`[updater] проверка базы перед подтверждением не прошла: ${err && err.message ? err.message : err}`);
+    }
+    if (!healthy || !dbOk) {
+      writeLog(`[updater] запуск не подтверждён: health=${healthy ? "ok" : "fail"}, db=${dbOk ? "ok" : "fail"}`);
+      return;
+    }
+    const done = await updater.confirmStarted(id);
+    writeLog(`[updater] подтверждение запуска ${app.getVersion()}: ${done ? "принято" : "не требуется"}`);
+  } catch (err) {
+    writeLog(`[updater] ошибка подтверждения запуска: ${err && err.message ? err.message : err}`);
+  } finally {
+    updateConfirmInProgress = false;
+  }
+}
+
 function createWindow() {
   const saved = loadWindowState();
   const iconPath = path.join(__dirname, "icon.ico");
@@ -304,6 +535,7 @@ function createWindow() {
     backgroundColor: "#141311",
     autoHideMenuBar: true,
     webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -357,6 +589,12 @@ function createWindow() {
     Menu.buildFromTemplate(items).popup({ window: mainWindow });
   });
 
+  mainWindow.webContents.on("did-finish-load", () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!isAppUrl(mainWindow.webContents.getURL())) return;
+    void maybeConfirmUpdate();
+  });
+
   let retried = false;
   mainWindow.webContents.on("did-fail-load", (_event, code, description, _url, isMainFrame) => {
     if (!isMainFrame || code === -3) return;
@@ -400,6 +638,7 @@ async function startDesktop() {
   const { startRadar } = require(serverEntry);
   const port = await pickPort();
   writeLog(`[desktop] запуск ядра, порт ${port || "auto"}, данные: ${userData}`);
+  const updateFetch = (input, init) => electronNet.fetch(input, init);
   radar = await startRadar({
     root: userData,
     envFile: path.join(userData, ".env"),
@@ -410,15 +649,40 @@ async function startDesktop() {
     port,
     host: "127.0.0.1",
     defaultMode: "olx",
+    version: app.getVersion(),
+    startedAt: startupStartedAt,
     // Сетевой стек Chromium: тот же, что у обычного браузера (системный fetch Node.js
     // в некоторых сетях получает от OLX 403, а net.fetch работает как страница в браузере)
     fetchImpl: (input, init) => electronNet.fetch(input, init),
+    updateFetchImpl: updateFetch,
     log: writeLog
   });
   radarUrl = radar.url;
   // startRadar мог прочитать .env ещё раз — обновляем allowlist перед созданием окна.
   refreshExternalAllowlist();
   writeLog(`[desktop] ядро готово: ${radarUrl} (режим ${radar.mode})`);
+
+  // Мягкое автообновление portable-сборки: проверка, загрузка, подготовка и установка
+  // с откатом. В режиме разработки (не упаковано) обновление честно помечается недоступным.
+  updater = createUpdater({
+    currentVersion: app.getVersion(),
+    userData,
+    installDir: path.dirname(app.getPath("exe")),
+    helperSourcePath: path.join(__dirname, "apply-update.ps1"),
+    fetchImpl: updateFetch,
+    platform: process.platform,
+    arch: process.arch,
+    isPackaged: app.isPackaged,
+    processId: process.pid,
+    log: writeLog,
+    onState: broadcastUpdateState,
+    requestQuit: () => app.quit(),
+    prepareDbBackup: snapshotDatabases,
+    confirmTimeoutSec: CONFIRM_UPDATE_TIMEOUT_SEC
+  });
+  if (updater.pendingConfirmId) {
+    writeLog(`[updater] версия ${app.getVersion()} запущена после обновления, ждём загрузки пульта для подтверждения`);
+  }
   createWindow();
 }
 
@@ -442,6 +706,7 @@ if (!gotLock) {
       console.info = () => {};
     }
     Menu.setApplicationMenu(null);
+    registerUpdateIpc();
     try {
       await startDesktop();
     } catch (err) {

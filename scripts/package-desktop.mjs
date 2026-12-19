@@ -5,9 +5,9 @@
  * release/SWEEP-24-<версия>-win32-x64.zip рядом с контрольной суммой SHA-256.
  *
  * Упаковка идёт из чистой staging-папки во временном каталоге: в неё попадают только
- * явно разрешённые файлы (main.cjs, package.json, icon.ico, build/, dist/), лицензия
- * проекта и THIRD-PARTY-NOTICES.txt. Любая ошибка упаковки или проверки архива
- * завершает скрипт с ненулевым кодом и удаляет недособранный ZIP.
+ * явно разрешённые файлы (main.cjs, preload.cjs, updater.cjs, apply-update.ps1, package.json,
+ * icon.ico, build/, dist/), лицензия проекта и THIRD-PARTY-NOTICES.txt. Любая ошибка упаковки
+ * или проверки архива завершает скрипт с ненулевым кодом и удаляет недособранный ZIP.
  */
 
 import { packager } from "@electron/packager";
@@ -33,7 +33,8 @@ if (rootPkg.version !== desktopPkg.version) {
     `Версии package.json (${rootPkg.version}) и desktop/package.json (${desktopPkg.version}) не совпадают — исправьте манифесты перед упаковкой`
   );
 }
-for (const rel of ["build/server.cjs", "dist/index.html", "main.cjs", "icon.ico", "package.json"]) {
+const DESKTOP_FILES = ["main.cjs", "preload.cjs", "updater.cjs", "apply-update.ps1", "package.json", "icon.ico"];
+for (const rel of ["build/server.cjs", "dist/index.html", ...DESKTOP_FILES]) {
   if (!fs.existsSync(path.join(DESKTOP, rel))) {
     throw new Error(`Не найден desktop/${rel}. Сначала выполните: npm run desktop:build`);
   }
@@ -41,10 +42,18 @@ for (const rel of ["build/server.cjs", "dist/index.html", "main.cjs", "icon.ico"
 if (!fs.existsSync(path.join(ROOT, "LICENSE"))) {
   throw new Error("Не найден LICENSE проекта — лицензия обязательна в распространяемой сборке");
 }
+// PowerShell 5.1 читает скрипты без BOM как ANSI, поэтому helper обновления должен быть строго ASCII.
+const helperScript = fs.readFileSync(path.join(DESKTOP, "apply-update.ps1"), "utf8");
+if (/[^\x00-\x7F]/.test(helperScript)) {
+  throw new Error("desktop/apply-update.ps1 должен содержать только ASCII-символы (совместимость с Windows PowerShell 5.1)");
+}
 
 /** Файлы, которые разрешено класть в resources/app упакованного приложения. */
 const ALLOWED_APP_FILES = new Set([
   "main.cjs",
+  "preload.cjs",
+  "updater.cjs",
+  "apply-update.ps1",
   "package.json",
   "icon.ico",
   "LICENSE",
@@ -71,6 +80,9 @@ function listFilesRecursive(dir, base = dir) {
 function validateAppDir(appContentDir, expectedDistFiles) {
   for (const rel of [
     "main.cjs",
+    "preload.cjs",
+    "updater.cjs",
+    "apply-update.ps1",
     "package.json",
     "icon.ico",
     "build/server.cjs",
@@ -231,6 +243,9 @@ function validateZip(zipPath) {
   const required = [
     EXE,
     "resources/app/main.cjs",
+    "resources/app/preload.cjs",
+    "resources/app/updater.cjs",
+    "resources/app/apply-update.ps1",
     "resources/app/package.json",
     "resources/app/icon.ico",
     "resources/app/build/server.cjs",
@@ -286,7 +301,7 @@ const started = Date.now();
 const staging = fs.mkdtempSync(path.join(os.tmpdir(), "sweep24-package-"));
 let appDir;
 try {
-  for (const file of ["main.cjs", "package.json", "icon.ico"]) {
+  for (const file of DESKTOP_FILES) {
     fs.copyFileSync(path.join(DESKTOP, file), path.join(staging, file));
   }
   // Серверная сборка копируется в staging пофайлово: только build/server.cjs.

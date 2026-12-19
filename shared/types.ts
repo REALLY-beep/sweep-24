@@ -181,3 +181,91 @@ export interface TickResponse {
   created: ListingDTO[];
   alerts: number;
 }
+
+/* ─────────── Статус работы: диагностика и обновления ─────────── */
+
+export type DiagnosticStatus = "ok" | "warn" | "error" | "info";
+
+export interface DiagnosticCheckDTO {
+  id: string;
+  title: string;
+  status: DiagnosticStatus;
+  summary: string;
+  detail: string | null;
+}
+
+export interface DiagnosticsDTO {
+  /** Итог: error — есть проблемы, warn — есть замечания, ok — всё в порядке. */
+  status: "ok" | "warn" | "error";
+  /** true, если нет ошибок (предупреждения допустимы). */
+  ok: boolean;
+  checkedAt: number;
+  mode: "demo" | "olx";
+  version: string;
+  uptimeSec: number;
+  summary: string;
+  checks: DiagnosticCheckDTO[];
+  /** Готовый текстовый отчёт для кнопки «Скопировать отчёт». */
+  report: string;
+}
+
+export interface WebUpdateStatusDTO {
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  releaseName: string | null;
+  publishedAt: string | null;
+  releaseNotes: string | null;
+  checkedAt: number | null;
+  error: string | null;
+  /** Веб-пульт не заменяет себя сам: обновление на сервере выполняется вручную. */
+  canInstall: false;
+  source: "github" | "cache" | "none";
+}
+
+export type DesktopUpdatePhase =
+  | "idle"
+  | "checking"
+  | "up-to-date"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "preparing"
+  | "ready"
+  | "applying"
+  | "error";
+
+export interface UpdateLastResult {
+  status: "success" | "rolled-back" | "failed";
+  fromVersion: string;
+  toVersion: string;
+  at: number;
+  message: string;
+  backupKept?: boolean;
+}
+
+export interface DesktopUpdateState {
+  phase: DesktopUpdatePhase;
+  supported: boolean;
+  currentVersion: string;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string | null;
+  releaseName: string | null;
+  releaseNotes: string | null;
+  publishedAt: string | null;
+  assetName: string | null;
+  receivedBytes: number;
+  totalBytes: number;
+  percent: number | null;
+  canCheck: boolean;
+  canDownload: boolean;
+  canCancel: boolean;
+  canApply: boolean;
+  checkedAt: number | null;
+  error: string | null;
+  message: string | null;
+  blockedReason: string | null;
+  lastResult: UpdateLastResult | null;
+}

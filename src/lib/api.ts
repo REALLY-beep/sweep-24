@@ -2,13 +2,15 @@ import type {
   AlertDTO,
   CoverageDTO,
   CreateWatchlistResponse,
+  DiagnosticsDTO,
   ListingDetailDTO,
   ListingQuery,
   ListingsResponse,
   ParsedQuery,
   StatsDTO,
   TickResponse,
-  WatchlistDTO
+  WatchlistDTO,
+  WebUpdateStatusDTO
 } from "../../shared/types";
 
 export interface MetaDTO {
@@ -131,6 +133,10 @@ export const api = {
   alerts: (limit = 24, signal?: AbortSignal) =>
     request<{ items: AlertDTO[] }>(`/alerts?limit=${limit}`, { signal }),
   coverage: (signal?: AbortSignal) => request<CoverageDTO>("/coverage", { signal }),
+  diagnostics: (signal?: AbortSignal) => request<DiagnosticsDTO>("/diagnostics", { signal }),
+  /** Веб-версия: только информация о релизе GitHub и ссылка; установка выполняется вручную. */
+  updates: (refresh = false, signal?: AbortSignal) =>
+    request<WebUpdateStatusDTO>(`/updates${refresh ? "?refresh=1" : ""}`, { signal }),
   demoTick: (count = 1) =>
     request<TickResponse>("/demo/tick", {
       method: "POST",

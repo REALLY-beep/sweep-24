@@ -13,6 +13,8 @@ import {
 } from "./domain/seed";
 import { OlxKzAdapter, pollOlxOnce, type FetchLike, type OlxPollResult } from "./ingest/olx";
 import { startSimulator } from "./ingest/simulator";
+import rootPkg from "../package.json";
+import type { FetchLike as UpdateFetchLike } from "./services/updates";
 
 export type IngestMode = "demo" | "olx";
 
@@ -57,6 +59,12 @@ export interface StartRadarOptions {
   olxPollMs?: number;
   /** Сетевой стек для запросов к OLX (в Electron — net.fetch); по умолчанию fetch Node.js */
   fetchImpl?: FetchLike;
+  /** Версия приложения для /api/diagnostics и /api/updates; по умолчанию — из package.json */
+  version?: string;
+  /** Момент запуска ядра (мс); по умолчанию — время вызова startRadar */
+  startedAt?: number;
+  /** Сетевой стек для проверки обновлений на GitHub; по умолчанию fetch Node.js */
+  updateFetchImpl?: UpdateFetchLike;
   log?: (message: string) => void;
 }
 
@@ -271,6 +279,7 @@ export function createOlxLoop(
 export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarInstance> {
   const root = path.resolve(opts.root ?? process.cwd());
   const log = opts.log ?? ((message: string) => console.log(message));
+  const startedAt = opts.startedAt ?? Date.now();
 
   if (opts.envFile !== false) {
     loadDotEnv(opts.envFile ?? path.join(root, ".env"));
@@ -339,7 +348,15 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     }
   }
 
-  const app = buildApp({ db, mode, demoIngestAllowed });
+  const app = buildApp({
+    db,
+    mode,
+    demoIngestAllowed,
+    version: opts.version ?? rootPkg.version,
+    startedAt,
+    dbPath,
+    updateFetchImpl: opts.updateFetchImpl
+  });
   const hasDist = Boolean(distDir) && fs.existsSync(path.join(distDir as string, "index.html"));
   if (hasDist && distDir) {
     await app.register(fastifyStatic, { root: distDir, prefix: "/" });

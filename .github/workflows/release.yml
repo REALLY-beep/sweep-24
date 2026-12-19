@@ -85,6 +85,9 @@ jobs:
           $required = @(
             "SWEEP-24.exe",
             "resources/app/main.cjs",
+            "resources/app/preload.cjs",
+            "resources/app/updater.cjs",
+            "resources/app/apply-update.ps1",
             "resources/app/package.json",
             "resources/app/build/server.cjs",
             "resources/app/dist/index.html",

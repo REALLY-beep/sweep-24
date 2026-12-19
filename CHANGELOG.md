@@ -5,6 +5,25 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] — 2026-12-19
+
+### Added
+
+- **«Статус работы» window** opened from the console top bar (it replaces the passive live chip and shows the feed state plus a red dot when a prepared update is ready or being applied):
+  - **Diagnostics** (`GET /api/diagnostics`, `server/services/diagnostics.ts`): API/core and version, SQLite `PRAGMA quick_check` with listing and saved-search counts, data folder write access and free space, last sweep/block/error state from the crawl log, Telegram configuration and active mode. The overall verdict is «Всё работает» / «Есть замечания» / «Есть проблемы»; diagnostics makes no additional OLX.kz requests, «Проверить снова» re-runs only local checks. The text report can be copied to the clipboard; the desktop app can open the logs folder, and the manual links to «Покрытие» and logs.
+  - **Web update check** (`GET /api/updates`, `server/services/updates.ts`): cached lookup of the latest stable `vX.Y.Z` GitHub release (30 min TTL, `?refresh=1` with a 10 s minimum gap, 10 s timeout). The web version only shows whether a newer version exists, release notes and a GitHub link; it never downloads, installs or restarts anything, and no install/download/apply HTTP endpoints exist.
+  - **Desktop soft auto-update** (`desktop/updater.cjs`, `desktop/main.cjs`, `desktop/preload.cjs`, `desktop/apply-update.ps1`): background check after startup → download `SWEEP-24-<version>-win32-x64.zip` with progress and cancel → verify size and SHA-256 against the GitHub API `digest` and the attached `.sha256` file (refuses when checksums are missing or conflict) → safe extraction into a staging folder next to the app (zip-slip, ADS/colon, absolute paths, duplicates, symlinks, reserved names, entry count and size limits) → «Перезапустить и обновить» / «Позже» → a detached PowerShell helper waits for the old process to exit, renames the current install folder to a backup, moves the staging folder into place, launches the new `SWEEP-24.exe` with `SWEEP_UPDATE_ID` and waits for startup confirmation (server health, DB check, console window loaded). On success the backup folder and DB snapshot are deleted; on failure the previous folder and a consistent database snapshot are restored (stale `-wal`/`-shm` removed) and the old version is relaunched. `%APPDATA%\SWEEP 24` is never moved; before switching, a consistent snapshot of the active database is created via `VACUUM INTO` and kept until confirmation. If user files are mixed into the install folder, the backup directory is kept instead of being deleted. Unsupported platforms/architectures, read-only install folders and releases without a verified archive show a manual GitHub download link instead.
+  - Narrow `window.sweepDesktop` preload bridge (`contextBridge` + validated IPC channels `updates:status/check/download/cancel/apply/changed` and `app:openLogs`), available only in the desktop main window; the strict CSP is unchanged.
+- Manual section «06 / Статус и обновления» (with a TOC entry and a button in the manual aside) describing diagnostics, the update flow and manual web updates; onboarding step 4 now explains the «Статус работы» button and its indicator.
+- Tests: `server/services/updates.test.ts` (18), `server/services/diagnostics.test.ts` (8), `server/app.status.test.ts` (6), `desktop/updater.test.ts` (20, including a full check → download → prepare → apply → confirm cycle with the real PowerShell helper) and Windows-only `desktop/apply-update.test.ts` (6: safe extraction, zip-slip/ADS/duplicate rejection, folder switch, confirmation, rollback with database restore and stale WAL/SHM cleanup). The suite is now **209 tests in 15 files**.
+
+### Changed
+
+- Version bumped to 0.5.0; Windows release archives are named `SWEEP-24-0.5.0-win32-x64.zip`.
+- Desktop packaging and the Release workflow now include and verify `preload.cjs`, `updater.cjs` and `apply-update.ps1` (ASCII-only for Windows PowerShell 5.1 compatibility) inside `resources/app`; packaging fails if unexpected files appear in the ZIP.
+- `buildApp()` and `startRadar()` accept `version`, `startedAt`, `dbPath` and `updateFetchImpl` options, and `RadarInstance` exposes `dbPath` (used for diagnostics and the pre-update database snapshot).
+- The desktop app now checks GitHub Releases once in the background after startup and contacts GitHub only for update checks and user-approved downloads; OLX.kz requests are unchanged.
+
 ## [0.4.1] — 2026-12-19
 
 ### Added
