@@ -16,7 +16,7 @@ import { useDesktopUpdater } from "../../lib/useDesktopUpdater";
 
 const NAV = [
   { to: "/console", end: true, index: "01", label: "Сигнал", icon: Activity, key: "feed" },
-  { to: "/console/watchlists", end: false, index: "02", label: "Поиски", icon: ListFilter, key: "watchlists" },
+  { to: "/console/watchlists", end: false, index: "02", label: "Мои поиски", icon: ListFilter, key: "watchlists" },
   { to: "/console/coverage", end: false, index: "03", label: "Покрытие", icon: MapIcon, key: "coverage" },
   { to: "/console/settings", end: false, index: "04", label: "Настройки", icon: BellRing, key: "settings" },
   { to: "/console/manual", end: false, index: "05", label: "Паспорт", icon: FileText, key: "manual" }
@@ -30,8 +30,8 @@ const TITLES: Record<string, { index: string; title: string; sub: string }> = {
   },
   watchlists: {
     index: "РАЗДЕЛ 02 / ПОИСКИ",
-    title: "Поисковые задания",
-    sub: "Естественный язык → модель, бюджет, город, условия"
+    title: "Мои поиски",
+    sub: "Что ищете — словами: телефоны, ноутбуки и любые товары OLX"
   },
   coverage: {
     index: "РАЗДЕЛ 03 / ПОКРЫТИЕ",

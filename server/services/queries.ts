@@ -46,6 +46,7 @@ export function toListingDTO(row: ListingRow, valuation?: Valuation | null): Lis
     currency: row.currency,
     city: row.city,
     district: row.district,
+    category: row.category ?? "phones",
     modelKey: row.model_key,
     modelName: row.model_name,
     brand: row.brand,
@@ -171,6 +172,10 @@ export function searchListings(db: Db, params: SearchParams): ListingsResponse {
   }
   if (params.favorite) where.push("favorite = 1");
   if (params.alerted) where.push("EXISTS (SELECT 1 FROM alerts a WHERE a.listing_id = listings.id)");
+  if (params.watchlistId != null && Number.isFinite(params.watchlistId)) {
+    where.push("EXISTS (SELECT 1 FROM alerts a WHERE a.listing_id = listings.id AND a.watchlist_id = ?)");
+    args.push(params.watchlistId);
+  }
   if (params.status) {
     where.push("status = ?");
     args.push(params.status);
@@ -332,7 +337,9 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
 export function getWatchlists(db: Db): WatchlistDTO[] {
   const rows = db
     .prepare(
-      `SELECT w.*, (SELECT MAX(created_at) FROM alerts a WHERE a.watchlist_id = w.id) AS last_match_at
+      `SELECT w.*,
+              (SELECT MAX(created_at) FROM alerts a WHERE a.watchlist_id = w.id) AS last_match_at,
+              (SELECT COUNT(*) FROM alerts a JOIN listings l ON l.id = a.listing_id WHERE a.watchlist_id = w.id) AS current_matches
        FROM watchlists w ORDER BY w.active DESC, w.id DESC`
     )
     .all() as unknown as {
@@ -342,6 +349,7 @@ export function getWatchlists(db: Db): WatchlistDTO[] {
     active: number;
     created_at: number;
     matches_total: number;
+    current_matches: number;
     last_match_at: number | null;
     notify: number;
     min_discount_pct: number | null;
@@ -355,6 +363,7 @@ export function getWatchlists(db: Db): WatchlistDTO[] {
     minDiscountPct: r.min_discount_pct == null ? null : Number(r.min_discount_pct),
     createdAt: r.created_at,
     matchesTotal: r.matches_total,
+    currentMatches: Number(r.current_matches ?? 0),
     lastMatchAt: r.last_match_at
   }));
 }

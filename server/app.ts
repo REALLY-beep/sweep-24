@@ -31,9 +31,23 @@ import {
 import { NOTIFICATION_LIMITS } from "../shared/notifications";
 import type { ListingQuery, ListingStatus, Verdict } from "../shared/types";
 
+export interface QueryCheckHookOptions {
+  watchlistId?: number;
+  queue?: boolean;
+}
+
+export interface QueryCheckHookResult {
+  matched: number;
+}
+
 export interface AppOptions {
   db: Db;
   mode: "demo" | "olx";
+  /**
+   * Немедленная проверка поиска без модели (произвольный запрос к OLX) после создания.
+   * Вызывается только для query-поисков; ошибки/таймаут не должны ломать создание поиска.
+   */
+  checkQueryWatchlists?: (opts: QueryCheckHookOptions) => Promise<QueryCheckHookResult> | QueryCheckHookResult;
   /**
    * Разрешена ли ручная демо-генерация для этой базы. Runtime передаёт false,
    * если демо-база содержит боевые или неклассифицированные данные; по умолчанию true
@@ -69,6 +83,7 @@ const LISTING_QUERY_KEYS = [
   "sort",
   "favorite",
   "alerted",
+  "watchlistId",
   "status",
   "limit",
   "offset"
@@ -264,6 +279,17 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (!favorite.ok) return reply.code(400).send({ error: favorite.error });
     const alerted = parseFlagParam(raw.alerted, "alerted");
     if (!alerted.ok) return reply.code(400).send({ error: alerted.error });
+    let watchlistId: number | undefined;
+    if (raw.watchlistId !== undefined) {
+      // Явно переданный пустой параметр (?watchlistId=) — ошибка, а не снятие фильтра.
+      const wl = parseIntegerParam(raw.watchlistId, "watchlistId", 1, 1, Number.MAX_SAFE_INTEGER);
+      if (!wl.ok || raw.watchlistId.trim() === "") {
+        return reply.code(400).send({
+          error: wl.ok ? "Параметр watchlistId должен быть целым числом" : wl.error
+        });
+      }
+      watchlistId = wl.value;
+    }
     const limit = parseIntegerParam(raw.limit, "limit", 30, 1, MAX_LISTING_LIMIT);
     if (!limit.ok) return reply.code(400).send({ error: limit.error });
     const offset = parseIntegerParam(raw.offset, "offset", 0, 0, MAX_LISTING_OFFSET);
@@ -279,6 +305,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       sort,
       favorite: favorite.value,
       alerted: alerted.value,
+      watchlistId,
       status,
       limit: limit.value,
       offset: offset.value
@@ -375,7 +402,21 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       minDiscountPct: req.body.minDiscountPct as number | null | undefined
     });
     if (!res.ok) return reply.code(400).send({ error: res.error });
-    return reply.code(201).send(res.data);
+    let matched = 0;
+    let watchlist = res.data.watchlist;
+    if (opts.checkQueryWatchlists && Array.isArray(watchlist.parsed.models) && watchlist.parsed.models.length === 0) {
+      try {
+        const checked = await opts.checkQueryWatchlists({ watchlistId: watchlist.id, queue: false });
+        const n = Number(checked?.matched ?? 0);
+        matched = Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+      } catch {
+        matched = 0;
+      }
+      // Всегда обновляем DTO после проверки: currentMatches должен учесть и ретро-алерты,
+      // и совпадения немедленной проверки (даже если matched оказался 0 или хук упал).
+      watchlist = getWatchlists(db).find((w) => w.id === watchlist.id) ?? watchlist;
+    }
+    return reply.code(201).send({ ...res.data, watchlist, matched });
   });
 
   app.patch("/api/watchlists/:id", async (req, reply) => {

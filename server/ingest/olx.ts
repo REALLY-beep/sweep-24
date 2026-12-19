@@ -23,9 +23,17 @@
  */
 
 import type { Db } from "../db";
-import { getComps, insertListing, nextListingId, withTransaction, type NewListingInput } from "../db";
+import {
+  getComps,
+  getListingRow,
+  insertListing,
+  nextListingId,
+  withTransaction,
+  type ListingRow,
+  type NewListingInput
+} from "../db";
 import { matchAndAlert } from "../domain/alerts";
-import { extractAttributes, extractRamFromText, extractStorageFromText } from "../domain/normalize";
+import { extractAttributes, extractRamFromText, extractStorageFromText, hasDamageText } from "../domain/normalize";
 import { cityByName, modelByKey } from "../domain/ontology";
 import { norm } from "../domain/text";
 import { buildValuation } from "../domain/valuation";
@@ -72,6 +80,8 @@ export interface RawOlxListing {
   currency: string;
   city: string;
   district: string | null;
+  /** Категория OLX: phones для телефонной ленты, type из объявления для произвольного запроса. */
+  category?: string;
   region: string | null;
   sellerName: string;
   sellerNew: boolean;
@@ -207,6 +217,7 @@ interface OlxApiOffer {
   } | null;
   photos?: unknown[] | null;
   status?: unknown;
+  category?: { type?: unknown; id?: unknown } | string | null;
 }
 
 interface OlxApiPayload {
@@ -252,7 +263,7 @@ export function parseFormattedPriceLabel(label: string): number | null {
   return amount;
 }
 
-function extractPriceParam(offer: OlxApiOffer): { price: number; currency: string; negotiable: boolean } | null {
+function extractPriceParam(offer: OlxApiOffer): { price: number; currency: string | null; negotiable: boolean } | null {
   const p = findParam(offer, "price");
   if (!p) return null;
   let amount: number | null = null;
@@ -272,8 +283,8 @@ function extractPriceParam(offer: OlxApiOffer): { price: number; currency: strin
     amount = parseFormattedPriceLabel(p.label);
   }
   if (amount == null || !Number.isSafeInteger(amount) || amount <= 0) return null;
-  const currency = typeof p.currency === "string" && p.currency.trim() ? p.currency.trim().toUpperCase() : "KZT";
-  return { price: amount, currency, negotiable: Boolean(p.negotiable) };
+  const rawCurrency = typeof p.currency === "string" ? p.currency.trim().toUpperCase() : "";
+  return { price: amount, currency: rawCurrency || null, negotiable: Boolean(p.negotiable) };
 }
 
 /** Состояние из параметра OLX + текста объявления. */
@@ -301,23 +312,37 @@ type SkipReason = "invalid" | "inactive" | "stale" | "no_price" | "currency";
 function parseOffer(
   offer: OlxApiOffer | null | undefined,
   now: number,
-  maxAgeMs: number
+  maxAgeMs: number | null,
+  queryMode = false
 ): { listing?: RawOlxListing; skip?: SkipReason } {
   if (!offer || typeof offer !== "object") return { skip: "invalid" };
   const rawId = typeof offer.id === "number" || typeof offer.id === "string" ? String(offer.id).trim() : "";
   const url = asString(offer.url)?.trim() ?? "";
   const title = (asString(offer.title) ?? "").replace(/\s+/g, " ").trim();
   if (!rawId || !url || !/^https?:\/\//i.test(url) || !title) return { skip: "invalid" };
-  if (offer.status !== undefined && offer.status !== null && String(offer.status).toLowerCase() !== "active") {
+  const status = typeof offer.status === "string" ? offer.status.trim().toLowerCase() : null;
+  if (queryMode) {
+    // Произвольный поиск не должен принимать объявление без подтверждённого статуса active.
+    if (status !== "active") return { skip: "inactive" };
+  } else if (offer.status !== undefined && offer.status !== null && status !== "active") {
     return { skip: "inactive" };
   }
   const createdMs = typeof offer.created_time === "string" ? Date.parse(offer.created_time) : Number.NaN;
   if (!Number.isFinite(createdMs)) return { skip: "invalid" };
-  if (now - createdMs > maxAgeMs) return { skip: "stale" };
+  // Произвольный запрос (не телефонная лента) допускает старые объявления:
+  // важна релевантность запросу, а не свежесть публикации.
+  if (maxAgeMs != null && now - createdMs > maxAgeMs) return { skip: "stale" };
 
   const priceInfo = extractPriceParam(offer);
   if (!priceInfo) return { skip: "no_price" };
-  if (priceInfo.currency !== "KZT") return { skip: "currency" };
+  // В query-режиме валюта должна быть явно указана как KZT; телефонная лента
+  // сохраняет прежнюю совместимость и трактует отсутствующую валюту как KZT.
+  if (priceInfo.currency === null) {
+    if (queryMode) return { skip: "currency" };
+  } else if (priceInfo.currency !== "KZT") {
+    return { skip: "currency" };
+  }
+  const currency = priceInfo.currency ?? "KZT";
 
   const location = offer.location ?? null;
   const cityName = asString(location?.city?.name)?.trim() || asString(location?.region?.name)?.trim() || "Казахстан";
@@ -339,17 +364,44 @@ function parseOffer(
   const capacityLabel = asString(findParam(offer, "capacity")?.label);
   const stateLabel = asString(findParam(offer, "state")?.label);
 
-  const base = extractAttributes(title, description);
-  const model = base.modelKey ? modelByKey.get(base.modelKey) ?? null : null;
-  // Память: параметр OLX авторитетнее текста; если в параметре «другое» — ищем в заголовке/описании
-  const storageGb =
-    parseCapacityGb(capacityLabel, title) ??
-    extractStorageFromText(title) ??
-    extractStorageFromText(description) ??
-    base.storageGb;
-  const ramGb = extractRamFromText(title, storageGb) ?? extractRamFromText(description, storageGb);
-  const condition = resolveCondition(base.condition, base.isDamaged, stateLabel, title, description);
-  const brand = model?.brand ?? tidyBrand(manufacturer);
+  let modelKey: string | null = null;
+  let modelName: string | null = null;
+  let storageGb: number | null = null;
+  let ramGb: number | null = null;
+  let brand: string | null = null;
+  let condition: RawOlxListing["condition"];
+  let isDamaged = false;
+  let category = "phones";
+
+  if (queryMode) {
+    // Не-телефонное объявление: не применяем телефонные extractAttributes/модель/память.
+    const text = norm(`${title} ${description}`);
+    isDamaged = hasDamageText(text);
+    let baseCondition: RawOlxListing["condition"] = "good";
+    if (isDamaged) baseCondition = "damaged";
+    else if (/(как нов|идеальн|новый|запечатан|запакован|не использовал)/.test(text)) baseCondition = "like_new";
+    else if (/(б\/у|(^|\s)бу(?=\s|,|\.|$)|пользовал|потертост|царапин|акб \d{2}%|износ)/.test(text)) baseCondition = "used";
+    condition = resolveCondition(baseCondition, isDamaged, stateLabel, title, description);
+    const rawCategory =
+      typeof offer.category === "string" ? offer.category : asString(offer.category?.type) ?? "";
+    const cleanCategory = rawCategory.trim().toLowerCase();
+    category = /^[a-z0-9_-]{1,40}$/.test(cleanCategory) ? cleanCategory : "other";
+  } else {
+    const base = extractAttributes(title, description);
+    const model = base.modelKey ? modelByKey.get(base.modelKey) ?? null : null;
+    modelKey = model?.key ?? null;
+    modelName = model?.name ?? null;
+    // Память: параметр OLX авторитетнее текста; если в параметре «другое» — ищем в заголовке/описании
+    storageGb =
+      parseCapacityGb(capacityLabel, title) ??
+      extractStorageFromText(title) ??
+      extractStorageFromText(description) ??
+      base.storageGb;
+    ramGb = extractRamFromText(title, storageGb) ?? extractRamFromText(description, storageGb);
+    condition = resolveCondition(base.condition, base.isDamaged, stateLabel, title, description);
+    brand = model?.brand ?? tidyBrand(manufacturer);
+    isDamaged = base.isDamaged;
+  }
 
   const refreshMs = typeof offer.last_refresh_time === "string" ? Date.parse(offer.last_refresh_time) : Number.NaN;
 
@@ -360,22 +412,23 @@ function parseOffer(
       title,
       description,
       price: priceInfo.price,
-      currency: priceInfo.currency,
+      currency,
       city: cityName,
       district,
+      category,
       region,
       sellerName,
       sellerNew,
       hasPhoto: Array.isArray(offer.photos) && offer.photos.length > 0,
       postedAt: createdMs,
       refreshedAt: Number.isFinite(refreshMs) ? refreshMs : null,
-      modelKey: model?.key ?? null,
-      modelName: model?.name ?? null,
+      modelKey,
+      modelName,
       brand,
       storageGb,
       ramGb,
       condition,
-      isDamaged: base.isDamaged,
+      isDamaged,
       priceNegotiable: priceInfo.negotiable
     }
   };
@@ -388,7 +441,7 @@ function parseOffer(
 export function parseOlxApiBatch(
   payload: unknown,
   now: number,
-  opts: { maxAgeHours?: number } = {}
+  opts: { maxAgeHours?: number | null; queryMode?: boolean } = {}
 ): OlxFeedBatch {
   // Валидируем конверт ответа: 200 с JSON-ошибкой или изменившейся схемой не должен
   // выглядеть как успешный пустой обход. Пустой массив data — валидная пустая лента.
@@ -420,13 +473,17 @@ export function parseOlxApiBatch(
     indices = data.map((_, i) => (data[i]?.promotion?.top_ad ? -1 : i)).filter((i) => i >= 0);
   }
 
-  const maxAgeMs = Math.max(1, opts.maxAgeHours ?? DEFAULT_OLX_MAX_AGE_HOURS) * 3600 * 1000;
+  const queryMode = opts.queryMode === true;
+  const maxAgeMs =
+    queryMode || opts.maxAgeHours === null
+      ? null
+      : Math.max(1, opts.maxAgeHours ?? DEFAULT_OLX_MAX_AGE_HOURS) * 3600 * 1000;
   const skipped: OlxFeedBatch["skipped"] = { stale: 0, noPrice: 0, invalid: 0, inactive: 0, currency: 0 };
   const offers: RawOlxListing[] = [];
   const seen = new Set<string>();
 
   for (const idx of indices) {
-    const parsed = parseOffer(data[idx], now, maxAgeMs);
+    const parsed = parseOffer(data[idx], now, maxAgeMs, queryMode);
     if (!parsed.listing) {
       if (parsed.skip === "stale") skipped.stale++;
       else if (parsed.skip === "no_price") skipped.noPrice++;
@@ -448,14 +505,18 @@ export function parseOlxApiBatch(
   };
 }
 
+const MAX_RETRY_AFTER_MS = 2_147_483_647; // максимум задержки setTimeout в Node.js
+
 function parseRetryAfterMs(res: Response): number | null {
   try {
     const header = res.headers?.get?.("retry-after");
     if (!header) return null;
     const seconds = Number(header);
-    if (Number.isFinite(seconds) && seconds > 0) return Math.min(15 * 60_000, Math.round(seconds * 1000));
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(MAX_RETRY_AFTER_MS, Math.round(seconds * 1000));
+    }
     const at = Date.parse(header);
-    if (Number.isFinite(at) && at > Date.now()) return Math.min(15 * 60_000, at - Date.now());
+    if (Number.isFinite(at) && at > Date.now()) return Math.min(MAX_RETRY_AFTER_MS, at - Date.now());
   } catch {
     // заголовок недоступен
   }
@@ -519,8 +580,41 @@ export class OlxKzAdapter {
     return url.toString();
   }
 
+  /** URL произвольного поиска OLX: без category_id, с текстовым query. */
+  buildQueryUrl(query: string, offset = 0): string {
+    const url = new URL(this.apiUrl);
+    url.searchParams.set("offset", String(Math.max(0, Math.floor(offset))));
+    url.searchParams.set("limit", String(this.limit));
+    // category_id мог прийти в настроенном OLX_API_URL — произвольный поиск идёт без категории.
+    url.searchParams.delete("category_id");
+    url.searchParams.set("query", query);
+    return url.toString();
+  }
+
   async fetchListings(now: number = Date.now(), opts: { signal?: AbortSignal; offset?: number } = {}): Promise<OlxFeedBatch> {
-    const url = this.buildUrl(opts.offset ?? 0);
+    return this.fetchBatch(this.buildUrl(opts.offset ?? 0), now, opts.signal, { maxAgeHours: this.maxAgeHours });
+  }
+
+  /** Запрос произвольного поиска: старые объявления допускаются, разбор без телефонной модели. */
+  async fetchQueryListings(
+    query: string,
+    now: number = Date.now(),
+    opts: { signal?: AbortSignal; offset?: number } = {}
+  ): Promise<OlxFeedBatch> {
+    const q = query.trim();
+    if (!q) throw new Error("Пустой поисковый запрос");
+    return this.fetchBatch(this.buildQueryUrl(q, opts.offset ?? 0), now, opts.signal, {
+      queryMode: true,
+      maxAgeHours: null
+    });
+  }
+
+  private async fetchBatch(
+    url: string,
+    now: number,
+    signal: AbortSignal | undefined,
+    parseOpts: { maxAgeHours?: number | null; queryMode?: boolean }
+  ): Promise<OlxFeedBatch> {
     const controller = new AbortController();
     let timedOut = false;
     // Таймаут и внешняя отмена действуют на весь запрос, включая чтение тела ответа
@@ -530,13 +624,13 @@ export class OlxKzAdapter {
     }, this.timeoutMs);
     timer.unref?.();
     const onExternalAbort = () => controller.abort();
-    if (opts.signal) {
-      if (opts.signal.aborted) controller.abort();
-      else opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", onExternalAbort, { once: true });
     }
 
     const mapError = (err: unknown, reading: boolean): Error => {
-      if (opts.signal?.aborted) return err instanceof Error ? err : new Error(String(err));
+      if (signal?.aborted) return err instanceof Error ? err : new Error(String(err));
       if (timedOut) {
         return new Error(
           reading
@@ -584,10 +678,10 @@ export class OlxKzAdapter {
       } catch {
         throw new Error("OLX API вернул не-JSON ответ (возможно, страницу проверки)");
       }
-      return parseOlxApiBatch(payload, now, { maxAgeHours: this.maxAgeHours });
+      return parseOlxApiBatch(payload, now, parseOpts);
     } finally {
       clearTimeout(timer);
-      opts.signal?.removeEventListener("abort", onExternalAbort);
+      signal?.removeEventListener("abort", onExternalAbort);
     }
   }
 }
@@ -648,6 +742,87 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     timer.unref?.();
     signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/** Generic-лот из произвольного поиска ещё не проходил телефонный конвейер. */
+function needsPhoneEnrichment(row: ListingRow): boolean {
+  if (row.phone_processed_at != null) return false;
+  if (row.model_key != null || row.brand != null || row.storage_gb != null || row.ram_gb != null) return false;
+  try {
+    return (JSON.parse(row.valuation_json) as { method?: unknown }).method === "none";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Дополняет существующий generic-лот данными телефонного конвейера, сохраняя
+ * id, favorite, status, caught_at и все прежние алерты. Новые телефонные поиски
+ * получают алерты через matchAndAlert; очередь уведомлений дедуплицируется по лоту.
+ */
+function enrichGenericPhoneListing(
+  db: Db,
+  existing: ListingRow,
+  r: RawOlxListing,
+  now: number,
+  queue: boolean
+): number {
+  return withTransaction(db, () => {
+    const current = getListingRow(db, existing.id);
+    if (!current || !needsPhoneEnrichment(current)) return 0;
+    const latencyMs = Math.max(0, now - r.postedAt);
+    const comps = r.modelKey ? getComps(db, r.modelKey, current.id, now - COMPS_RETRO_MS, "olx") : [];
+    const valuation = buildValuation(
+      {
+        modelKey: r.modelKey,
+        storageGb: r.storageGb,
+        price: r.price,
+        city: r.city,
+        condition: r.condition,
+        title: r.title,
+        description: r.description,
+        hasPhoto: r.hasPhoto,
+        sellerNew: r.sellerNew,
+        sellerRating: null,
+        sellerListings: 0,
+        latencyMs
+      },
+      comps
+    );
+    db.prepare(
+      `UPDATE listings SET
+         url = ?, title = ?, description = ?, price = ?, city = ?, district = ?, category = ?,
+         model_key = ?, model_name = ?, brand = ?, storage_gb = ?, ram_gb = ?, condition = ?,
+         seller_name = ?, seller_new = ?, has_photo = ?, posted_at = ?,
+         market_estimate = ?, range_low = ?, range_high = ?, discount_pct = ?, score = ?,
+         verdict = ?, confidence = ?, comps = ?, valuation_json = ?, phone_processed_at = ?
+       WHERE id = ?`
+    ).run(
+      r.url, r.title, r.description, r.price, r.city, r.district, r.category ?? "phones",
+      r.modelKey, r.modelName, r.brand, r.storageGb, r.ramGb, r.condition,
+      r.sellerName, r.sellerNew ? 1 : 0, r.hasPhoto ? 1 : 0, r.postedAt,
+      valuation.marketEstimate, valuation.rangeLow, valuation.rangeHigh, valuation.discountPct,
+      valuation.score, valuation.verdict, valuation.confidence, valuation.comps,
+      JSON.stringify(valuation), now, current.id
+    );
+    const hits = matchAndAlert(
+      db,
+      {
+        id: current.id,
+        modelKey: r.modelKey,
+        modelName: r.modelName,
+        storageGb: r.storageGb,
+        price: r.price,
+        city: r.city,
+        title: r.title,
+        description: r.description,
+        condition: r.condition
+      },
+      now,
+      { queue }
+    );
+    return hits.length;
   });
 }
 
@@ -713,13 +888,24 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
     // Старые по времени публикации вставляем первыми: свежие получают больший id и оказываются выше в ленте
     merged.sort((a, b) => a.postedAt - b.postedAt);
 
-    const existsStmt = db.prepare("SELECT 1 AS x FROM listings WHERE source = 'olx' AND external_id = ?");
+    const existsStmt = db.prepare("SELECT * FROM listings WHERE source = 'olx' AND external_id = ? LIMIT 1");
+    const seenStmt = db.prepare("SELECT 1 AS x FROM olx_seen_offers WHERE external_id = ? LIMIT 1");
     let inserted = 0;
     let alerts = 0;
     const insertedIds: string[] = [];
 
     for (const r of merged) {
-      if (existsStmt.get(r.externalId)) continue;
+      const existing = existsStmt.get(r.externalId) as ListingRow | undefined;
+      if (existing) {
+        // Раньше этот лот мог попасть в базу через произвольный поиск как generic:
+        // телефонная лента дополняет его атрибутами и оценкой, не создавая дубль.
+        if (needsPhoneEnrichment(existing)) {
+          alerts += enrichGenericPhoneListing(db, existing, r, now, !opts.silent);
+        }
+        continue;
+      }
+      // История переживает ретеншн: старый удалённый лот не воскрешаем как новый.
+      if (seenStmt.get(r.externalId)) continue;
       const latencyMs = Math.max(0, now - r.postedAt);
       const comps = r.modelKey ? getComps(db, r.modelKey, "", now - COMPS_RETRO_MS, "olx") : [];
       const valuation = buildValuation(
@@ -750,6 +936,7 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         price: r.price,
         city: r.city,
         district: r.district,
+        category: r.category ?? "phones",
         modelKey: r.modelKey,
         modelName: r.modelName,
         brand: r.brand,
@@ -766,6 +953,7 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         caughtAt: now,
         latencyMs,
         isRepost: false,
+        phoneProcessedAt: now,
         valuation
       };
       // Вставка лота, in-app алерты и запись в очередь уведомлений — одной

@@ -211,14 +211,16 @@ export function SettingsView() {
         setPrefsNote({
           type: "ok",
           text: next.background
-            ? "Фоновый режим включён: окно можно закрыть, пульт останется в трее и продолжит опрос и уведомления."
-            : "Фоновый режим выключен: закрытие окна завершает приложение, как раньше."
+            ? "Фоновый режим включён: кнопки «×» и «—» прячут окно в трей, а пульт продолжает опрос OLX, поиски и уведомления."
+            : "Фоновый режим выключен: «×» завершает приложение, «—» сворачивает окно на панель задач."
         });
       } else if ("autostart" in patch) {
         setPrefsNote({
           type: "ok",
           text: next.autostart
-            ? "Автозапуск включён: при входе в систему пульт стартует автоматически."
+            ? `Автозапуск включён: при входе в систему пульт стартует автоматически${
+                next.background ? " скрытно в трей." : " с открытым окном."
+              }`
             : "Автозапуск выключен."
         });
       }
@@ -523,14 +525,22 @@ export function SettingsView() {
                   Фоновая работа и автозапуск
                 </h2>
               </div>
-              <Monitor size={18} aria-hidden="true" />
+              {bridge && prefsApi && prefs ? (
+                <span className={cx("setdesktop-badge mono-label", prefs.background && "is-on")}>
+                  <Led tone={prefs.background ? "ink" : "dim"} />
+                  {prefs.background ? "ФОН ВКЛЮЧЁН" : "ФОН ВЫКЛЮЧЕН"}
+                </span>
+              ) : (
+                <Monitor size={18} aria-hidden="true" />
+              )}
             </div>
 
             {!bridge && (
               <div className="setdesktop-note">
                 <p>
-                  Фоновая работа в трее и автозапуск доступны в настольном приложении для Windows. Веб-версия на сервере
-                  работает круглосуточно и без окна — эти настройки ей не нужны.
+                  Фоновая работа в трее и автозапуск доступны в настольном приложении для Windows: там фоновый режим
+                  включён по умолчанию, а «×» и «—» прячут окно в трей. Веб-версия на сервере работает круглосуточно и
+                  без окна — эти настройки ей не нужны.
                 </p>
               </div>
             )}
@@ -538,7 +548,7 @@ export function SettingsView() {
             {bridge && !prefsApi && (
               <div className="setdesktop-note">
                 <p>
-                  В этой версии настольного приложения ещё нет настроек фона. Обновите приложение до 0.7.0 или новее
+                  В этой версии настольного приложения ещё нет настроек фона. Обновите приложение до 0.7.1 или новее
                   через «Статус работы» → «Проверить обновления».
                 </p>
               </div>
@@ -559,13 +569,32 @@ export function SettingsView() {
 
             {bridge && prefsApi && prefs && (
               <>
+                <div className="setdesktop-state" role="status">
+                  <span className="setdesktop-state__item">
+                    <Led tone={prefs.background ? "ink" : "dim"} />
+                    <span>
+                      Фоновый режим: <b>{prefs.background ? "включён" : "выключен"}</b>
+                      {prefs.background
+                        ? " — «×» и «—» прячут окно в трей"
+                        : " — «×» завершает приложение"}
+                    </span>
+                  </span>
+                  <span className="setdesktop-state__item">
+                    <Led tone={prefs.autostart ? "ink" : "dim"} />
+                    <span>
+                      Автозапуск: <b>{prefs.autostart ? "включён" : "выключен"}</b>
+                      {prefs.autostart && prefs.background ? " — старт скрытно в трей" : ""}
+                    </span>
+                  </span>
+                </div>
                 <div className="setprefs">
                   <div className="setpref">
                     <div>
-                      <span className="setpref__title">Оставаться в трее после закрытия окна</span>
+                      <span className="setpref__title">Оставаться в трее после закрытия и сворачивания</span>
                       <p className="setfield__hint">
-                        Закрытие окна прячет пульт в системный трей: опрос OLX.kz, поиски и уведомления продолжают
-                        работать. Значок в трее открывает окно обратно, пункт «Выход» полностью завершает приложение.
+                        Включено по умолчанию. Кнопки «×» и «—» прячут окно в системный трей: опрос OLX.kz, поиски и
+                        уведомления продолжают работать. При первом скрытии пульт один раз покажет подсказку. Значок в
+                        трее открывает окно обратно, пункт «Выход» полностью завершает приложение.
                       </p>
                     </div>
                     <Toggle

@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS listings (
   favorite INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'new',
   is_repost INTEGER NOT NULL DEFAULT 0,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  phone_processed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_listings_caught ON listings(caught_at DESC);
 CREATE INDEX IF NOT EXISTS idx_listings_model ON listings(model_key);
@@ -115,6 +116,12 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS olx_seen_offers (
+  external_id TEXT PRIMARY KEY,
+  first_seen_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL
+);
 `;
 
 /**
@@ -130,6 +137,10 @@ function migrateSchema(db: Db): void {
   if (!names.has("min_discount_pct")) {
     db.exec("ALTER TABLE watchlists ADD COLUMN min_discount_pct REAL");
   }
+  const listingColumns = db.prepare("PRAGMA table_info(listings)").all() as unknown as { name: string }[];
+  if (!listingColumns.some((c) => c.name === "phone_processed_at")) {
+    db.exec("ALTER TABLE listings ADD COLUMN phone_processed_at INTEGER");
+  }
 }
 
 export function openDb(dbPath?: string): Db {
@@ -143,6 +154,11 @@ export function openDb(dbPath?: string): Db {
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
   migrateSchema(db);
+  // История увиденных OLX-лотов переживает ретеншн объявлений: старый лот,
+  // вернувшийся из поиска после удаления, не должен снова считаться новым.
+  db.exec(
+    "INSERT OR IGNORE INTO olx_seen_offers(external_id, first_seen_at, last_seen_at) SELECT external_id, caught_at, caught_at FROM listings WHERE source = 'olx'"
+  );
   return db;
 }
 
@@ -232,6 +248,7 @@ export interface NewListingInput {
   price: number;
   city: string;
   district?: string | null;
+  category?: string;
   modelKey: string | null;
   modelName: string | null;
   brand: string | null;
@@ -248,7 +265,21 @@ export interface NewListingInput {
   caughtAt: number;
   latencyMs: number;
   isRepost?: boolean;
+  /** Когда лот прошёл телефонный конвейер; null — обычный generic-лот произвольного поиска. */
+  phoneProcessedAt?: number | null;
   valuation: Valuation;
+}
+
+/** Запоминает внешний id OLX-лота независимо от срока хранения объявления. */
+export function rememberOlxOffer(db: Db, externalId: string, seenAt: number): void {
+  db.prepare(
+    `INSERT INTO olx_seen_offers(external_id, first_seen_at, last_seen_at) VALUES (?, ?, ?)
+     ON CONFLICT(external_id) DO UPDATE SET last_seen_at = MAX(last_seen_at, excluded.last_seen_at)`
+  ).run(externalId, seenAt, seenAt);
+}
+
+export function hasSeenOlxOffer(db: Db, externalId: string): boolean {
+  return Boolean(db.prepare("SELECT 1 AS x FROM olx_seen_offers WHERE external_id = ? LIMIT 1").get(externalId));
 }
 
 export function insertListing(db: Db, l: NewListingInput): void {
@@ -259,24 +290,25 @@ export function insertListing(db: Db, l: NewListingInput): void {
       seller_name, seller_rating, seller_listings, seller_new, has_photo,
       posted_at, caught_at, latency_ms,
       market_estimate, range_low, range_high, discount_pct, score, verdict, confidence, comps,
-      valuation_json, favorite, status, is_repost, created_at
+      valuation_json, favorite, status, is_repost, created_at, phone_processed_at
     ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, 'KZT', ?, ?, 'phones',
+      ?, ?, ?, ?, ?, ?, ?, 'KZT', ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
       ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, 0, 'new', ?, ?
+      ?, 0, 'new', ?, ?, ?
     )
   `).run(
-    l.id, l.source, l.externalId, l.url, l.title, l.description, l.price, l.city, l.district ?? null,
+    l.id, l.source, l.externalId, l.url, l.title, l.description, l.price, l.city, l.district ?? null, l.category ?? "phones",
     l.modelKey, l.modelName, l.brand, l.storageGb, l.ramGb, l.condition, l.color ?? null,
     l.sellerName, l.sellerRating, l.sellerListings, l.sellerNew ? 1 : 0, l.hasPhoto ? 1 : 0,
     l.postedAt, l.caughtAt, l.latencyMs,
     l.valuation.marketEstimate, l.valuation.rangeLow, l.valuation.rangeHigh, l.valuation.discountPct,
     l.valuation.score, l.valuation.verdict, l.valuation.confidence, l.valuation.comps,
-    JSON.stringify(l.valuation), l.isRepost ? 1 : 0, l.caughtAt
+    JSON.stringify(l.valuation), l.isRepost ? 1 : 0, l.caughtAt, l.phoneProcessedAt ?? null
   );
+  if (l.source === "olx") rememberOlxOffer(db, l.externalId, l.caughtAt);
 }
 
 export interface ListingRow {
@@ -319,6 +351,7 @@ export interface ListingRow {
   status: string;
   is_repost: number;
   created_at: number;
+  phone_processed_at: number | null;
   /** Есть только в выборках ленты (подзапрос по alerts). */
   alert_count?: number;
 }

@@ -91,6 +91,7 @@ function buildListingQuery(p: ListingSearch): string {
   if (p.maxPrice != null) qs.set("maxPrice", String(p.maxPrice));
   if (p.sort) qs.set("sort", p.sort);
   if (p.favorite) qs.set("favorite", "1");
+  if (p.watchlistId != null) qs.set("watchlistId", String(p.watchlistId));
   if (p.status) qs.set("status", p.status);
   if (p.alerted) qs.set("alerted", "1");
   if (p.limit != null) qs.set("limit", String(p.limit));

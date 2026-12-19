@@ -11,7 +11,7 @@
  * внешние ссылки открываются только по allowlist (см. isAllowedExternalUrl).
  */
 
-const { app, BrowserWindow, Menu, Tray, nativeImage, dialog, shell, screen, net: electronNet, ipcMain } = require("electron");
+const { app, BrowserWindow, Menu, Notification, Tray, nativeImage, dialog, shell, screen, net: electronNet, ipcMain } = require("electron");
 const fs = require("node:fs");
 const http = require("node:http");
 const nodeNet = require("node:net");
@@ -163,8 +163,8 @@ const CONFIRM_UPDATE_TIMEOUT_SEC = 75;
 const startupStartedAt = Date.now();
 
 /** Настройки настольного приложения. Хранятся в userData и не входят в файлы сборки. */
-const DEFAULT_DESKTOP_SETTINGS = Object.freeze({ background: false, autostart: false });
-let desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS };
+const DEFAULT_DESKTOP_SETTINGS = Object.freeze({ background: true, autostart: false });
+let desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS, hintShown: false };
 
 function desktopSettingsPath() {
   return path.join(app.getPath("userData"), "desktop-settings.json");
@@ -173,12 +173,16 @@ function desktopSettingsPath() {
 function loadDesktopSettings() {
   try {
     const raw = JSON.parse(fs.readFileSync(desktopSettingsPath(), "utf8").replace(/^\uFEFF/, ""));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid desktop-settings");
+    // Явно сохранённый false уважаем; если поля нет или файл отсутствует/повреждён —
+    // фоновый режим включён по умолчанию (v0.7.1).
     desktopSettings = {
-      background: raw && raw.background === true,
-      autostart: raw && raw.autostart === true
+      background: raw.background !== false,
+      autostart: raw.autostart === true,
+      hintShown: raw.hintShown === true
     };
   } catch {
-    desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS };
+    desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS, hintShown: false };
   }
 }
 
@@ -239,6 +243,51 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
+/**
+ * Однократная подсказка при первом сворачивании в трей (закрытие/сворачивание окна
+ * или скрытный старт при автозапуске): поясняет, что пульт продолжает работать.
+ */
+function showTrayHintOnce() {
+  if (desktopSettings.hintShown) return;
+  desktopSettings = { ...desktopSettings, hintShown: true };
+  saveDesktopSettings();
+  if (!tray) return;
+  const title = "SWEEP (24) работает в фоне";
+  const content =
+    "Пульт следит за объявлениями, даже когда окно скрыто. Значок в трее откроет окно, «Выход» завершит приложение.";
+  try {
+    if (process.platform === "win32" && typeof tray.displayBalloon === "function") {
+      tray.displayBalloon({
+        title,
+        content,
+        icon: path.join(__dirname, "icon.ico"),
+        noSound: true
+      });
+      return;
+    }
+  } catch (err) {
+    writeLog(`[desktop] трей-подсказка (balloon): ${err && err.message ? err.message : err}`);
+  }
+  try {
+    if (Notification.isSupported()) {
+      new Notification({ title, body: content, silent: true }).show();
+    }
+  } catch (err) {
+    writeLog(`[desktop] трей-подсказка (notification): ${err && err.message ? err.message : err}`);
+  }
+}
+
+/** Прячет окно в трей (при доступном трее и включённом фоновом режиме). */
+function hideMainWindowToTray() {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (!desktopSettings.background || !ensureTray()) return false;
+  // Скрываем из панели задач и показываем однократную подсказку о работе в фоне.
+  mainWindow.setSkipTaskbar(true);
+  mainWindow.hide();
+  showTrayHintOnce();
+  return true;
+}
+
 function destroyTray() {
   if (!tray) return;
   try {
@@ -266,6 +315,11 @@ function ensureTray() {
     );
     tray.on("click", () => showMainWindow());
     tray.on("double-click", () => showMainWindow());
+    try {
+      tray.on("balloon-click", () => showMainWindow());
+    } catch {
+      // balloon-click есть только в Windows
+    }
     trayUnavailable = false;
     return true;
   } catch (err) {
@@ -726,6 +780,7 @@ function createWindow() {
     // Если трей недоступен, окно всё равно показываем — иначе пульт оказался бы невидимым.
     if (startHidden && ensureTray()) {
       mainWindow.setSkipTaskbar(true);
+      showTrayHintOnce();
     } else {
       mainWindow.show();
       mainWindow.focus();
@@ -735,14 +790,21 @@ function createWindow() {
 
   mainWindow.on("resize", scheduleSaveWindowState);
   mainWindow.on("move", scheduleSaveWindowState);
+  // Сворачивание (—) в фоновом режиме тоже прячет окно в трей, а не оставляет на панели задач.
+  mainWindow.on("minimize", (event) => {
+    if (forceExit || quitting || !desktopSettings.background) return;
+    if (!ensureTray()) return;
+    event.preventDefault();
+    mainWindow.setSkipTaskbar(true);
+    mainWindow.hide();
+    showTrayHintOnce();
+  });
   mainWindow.on("close", (event) => {
     saveWindowState();
-    // В фоновом режиме закрытие окна прячет его в трей; ядро и опрос OLX продолжают работу.
+    // В фоновом режиме закрытие (×) прячет окно в трей; ядро и опрос OLX продолжают работу.
     // Если трей создать не удалось, закрытие проходит как обычно — без «зависшего» процесса.
-    if (!forceExit && !quitting && desktopSettings.background && ensureTray()) {
+    if (!forceExit && !quitting && hideMainWindowToTray()) {
       event.preventDefault();
-      mainWindow.setSkipTaskbar(true);
-      mainWindow.hide();
     }
   });
 

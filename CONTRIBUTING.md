@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # 252 tests in 20 files (domain, ingest, API, runtime, notifications, capabilities, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
+npm test           # 285 tests in 22 files (domain, ingest, API, query watch, runtime, notifications, capabilities, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
 npm run typecheck
 npm run build
 ```
@@ -31,8 +31,9 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
 3. Follow the existing style: strict TypeScript, small focused functions, Russian UI copy, English code identifiers/comments where surrounding code is English (the codebase mixes English identifiers with Russian user-facing text and some Russian comments — match the file you edit).
 4. Add or update tests:
    - domain logic → `server/domain/*.test.ts` or `server/services/queries.test.ts`;
-   - OLX adapter parsing/polling → `server/ingest/olx.test.ts`;
-   - HTTP API → `server/app.test.ts` using Fastify `inject` with an in-memory database;
+   - OLX adapter parsing/polling (category feed and arbitrary text-query mode) → `server/ingest/olx.test.ts`;
+   - HTTP API (including `watchlistId` feed filtering, listing `category` and immediate query-search check) → `server/app.test.ts`, `server/app.query.test.ts` using Fastify `inject` with an in-memory database;
+   - arbitrary query-search checks, backfill/queue isolation and loop → `server/services/queryWatch.test.ts` and `server/app.query.test.ts`;
    - server lifecycle/static/CSP and ingest start/stop → `server/runtime.test.ts`;
    - capability contract and access state → `shared/capabilities.ts`, `server/services/capabilities.test.ts`;
    - notification settings, queue, dispatcher and notification API → `shared/notifications.test.ts`, `server/services/notifications.test.ts`, `server/app.notifications.test.ts`, `server/runtime.notifications.test.ts`;
@@ -41,7 +42,7 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - CLI scripts → `server/scripts/seed.test.ts`.
 
    Keep tests offline: no real OLX/Telegram requests, use temporary or in-memory databases and clean up environment variables (`SWEEP_DB`, `SWEEP_DEMO_DB`, `TELEGRAM_*`, etc.) in tests.
-5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR. Changes in `desktop/main.cjs` and `desktop/preload.cjs` have no automated tests — smoke-test them in a packaged Windows build (tray, close-to-tray, Exit, autostart, settings persisted in `desktop-settings.json`) and describe what you checked in the PR.
+5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR. Changes in `desktop/main.cjs` and `desktop/preload.cjs` have no automated tests — smoke-test them in a packaged Windows build (background mode default-on with missing/invalid `desktop-settings.json` and respected `background:false`, close `×` and minimize `—` to tray, one-time hint with persisted `hintShown`, tray open/Exit, explicit exit bypassing hide, autostart, settings persisted in `desktop-settings.json`) and describe what you checked in the PR.
 6. If your change affects test counts, version references or features, update `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx` and `CHANGELOG.md`.
 7. Keep UI changes accessible: keyboard reachable, `aria-label`s on icon-only controls, no horizontal overflow at 390 px, check both light and dark themes.
 

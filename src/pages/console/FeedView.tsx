@@ -7,6 +7,8 @@ import { cx, formatDiscountToMarket, formatTenge, formatTimeSec, shortAgo, toSec
 import { STATUS_LABEL } from "../../lib/labels";
 import { usePolling } from "../../lib/usePolling";
 import { useMediaQuery, useNow } from "../../lib/useNow";
+import { categoryLabel } from "../../lib/labels";
+import { openOlxListing } from "../../lib/olx";
 import { Led, RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
 import { Inspector } from "../../components/Inspector";
 
@@ -37,7 +39,8 @@ const VERDICT_TABS: { value: Verdict | "all"; label: string }[] = [
   { value: "deal", label: "Выгодные" },
   { value: "suspicious", label: "Проверь" },
   { value: "fair", label: "По рынку" },
-  { value: "overpriced", label: "Дорого" }
+  { value: "overpriced", label: "Дорого" },
+  { value: "unknown", label: "Без оценки" }
 ];
 
 function ListSkeleton() {
@@ -60,21 +63,48 @@ function ListSkeleton() {
 export function FeedView() {
   const [searchParams, setSearchParams] = useSearchParams();
   const selectedId = searchParams.get("id");
+  const rawWatchlistId = searchParams.get("watchlistId");
+  const parsedWatchlistId = rawWatchlistId != null && /^\d+$/.test(rawWatchlistId) ? Number(rawWatchlistId) : NaN;
+  const watchlistId =
+    Number.isSafeInteger(parsedWatchlistId) && parsedWatchlistId > 0 ? parsedWatchlistId : null;
   const isDesktop = useMediaQuery("(min-width: 1120px)");
   const now = useNow(1000);
 
   const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
   const [debouncedQ, setDebouncedQ] = useState("");
   const [pagesLoaded, setPagesLoaded] = useState(1);
+  const [watchlistLabel, setWatchlistLabel] = useState<string | null>(null);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedQ(filters.q.trim()), 250);
     return () => window.clearTimeout(t);
   }, [filters.q]);
 
+  // Название поиска для плашки фильтра «Показать совпадения»
+  useEffect(() => {
+    if (watchlistId == null) {
+      setWatchlistLabel(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .watchlists()
+      .then((res) => {
+        if (cancelled) return;
+        const found = res.items.find((w) => w.id === watchlistId);
+        setWatchlistLabel(found ? found.query : null);
+      })
+      .catch(() => {
+        if (!cancelled) setWatchlistLabel(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [watchlistId]);
+
   useEffect(() => {
     setPagesLoaded(1);
-  }, [debouncedQ, filters.verdict, filters.city, filters.sort, filters.alerted, filters.favorite]);
+  }, [debouncedQ, filters.verdict, filters.city, filters.sort, filters.alerted, filters.favorite, watchlistId]);
 
   function setF<K extends keyof Filters>(key: K, value: Filters[K]) {
     setFilters((f) => ({ ...f, [key]: value }));
@@ -86,7 +116,8 @@ export function FeedView() {
     city: filters.city || undefined,
     sort: filters.sort,
     alerted: filters.alerted || undefined,
-    favorite: filters.favorite || undefined
+    favorite: filters.favorite || undefined,
+    watchlistId: watchlistId ?? undefined
   };
   const listParamsKey = JSON.stringify({ ...params, pagesLoaded });
 
@@ -288,6 +319,14 @@ export function FeedView() {
   };
 
   const activeFilters =
+    watchlistId != null ||
+    filters.verdict !== "all" ||
+    Boolean(filters.city) ||
+    filters.sort !== "caught" ||
+    filters.alerted ||
+    filters.favorite ||
+    Boolean(filters.q.trim());
+  const otherFiltersActive =
     filters.verdict !== "all" ||
     Boolean(filters.city) ||
     filters.sort !== "caught" ||
@@ -295,13 +334,22 @@ export function FeedView() {
     filters.favorite ||
     Boolean(filters.q.trim());
 
+  const clearWatchlistFilter = () => {
+    if (!searchParams.has("watchlistId")) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("watchlistId");
+    setSearchParams(next, { replace: true });
+  };
+
   const resetFilters = () => {
     setFilters(DEFAULT_FILTERS);
     setDebouncedQ("");
+    clearWatchlistFilter();
   };
 
   const items = listings.data?.items ?? [];
   const total = listings.data?.total ?? 0;
+  const hasOlx = items.some((i) => i.source === "olx");
   const loadingMore = listings.data != null && listings.data.limit < pagesLoaded * PAGE;
   const showToolbar = isDesktop || !selectedId;
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
@@ -311,6 +359,13 @@ export function FeedView() {
   const onListKeyDown = (e: KeyboardEvent<HTMLElement>) => {
     const target = e.target as HTMLElement | null;
     if (!target || !target.closest(".signals")) return;
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      const current = selectedId ? items.find((i) => i.id === selectedId) : null;
+      if (current && current.source === "olx" && openOlxListing(current.url)) {
+        e.preventDefault();
+      }
+      return;
+    }
     if (e.key === "Escape" && selectedId) {
       e.preventDefault();
       clearSelection();
@@ -357,6 +412,14 @@ export function FeedView() {
         <span className="mono-label">ЛЕНТА · НАЙДЕНО {listings.data ? total : "—"}</span>
         <span className="feed__strip-rule" aria-hidden="true" />
         <span className="mono-label">ПОКАЗАНО {items.length}</span>
+        {hasOlx && (
+          <span
+            className="mono-label feed__strip-hint"
+            title="Двойной клик по строке или Ctrl+Enter открывают объявление на OLX.kz"
+          >
+            2× КЛИК / CTRL+ENTER — ОТКРЫТЬ НА OLX
+          </span>
+        )}
       </div>
 
       {listings.loading && <ListSkeleton />}
@@ -388,12 +451,27 @@ export function FeedView() {
       {listings.data && items.length === 0 && (
         <div className="statebox">
           <RadarGlyph size={96} />
-          <h3>ПО ФИЛЬТРАМ ПУСТО</h3>
-          <p>Ни одно объявление не подошло. Ослабьте фильтры или сбросьте их.</p>
-          {activeFilters && (
-            <button type="button" className="btn btn--sm btn--ink" onClick={resetFilters}>
-              СБРОСИТЬ ФИЛЬТРЫ
-            </button>
+          {watchlistId != null && !otherFiltersActive ? (
+            <>
+              <h3>ПО ЭТОМУ ПОИСКУ ПОКА ПУСТО</h3>
+              <p>
+                Совпадений для «{watchlistLabel ?? `поиск #${watchlistId}`}» пока нет. Пульт проверяет OLX
+                автоматически — новые подходящие лоты появятся здесь.
+              </p>
+              <button type="button" className="btn btn--sm btn--ink" onClick={clearWatchlistFilter}>
+                ПОКАЗАТЬ ВСЮ ЛЕНТУ
+              </button>
+            </>
+          ) : (
+            <>
+              <h3>ПО ФИЛЬТРАМ ПУСТО</h3>
+              <p>Ни одно объявление не подошло. Ослабьте фильтры или сбросьте их.</p>
+              {activeFilters && (
+                <button type="button" className="btn btn--sm btn--ink" onClick={resetFilters}>
+                  СБРОСИТЬ ФИЛЬТРЫ
+                </button>
+              )}
+            </>
           )}
         </div>
       )}
@@ -417,8 +495,16 @@ export function FeedView() {
                 type="button"
                 className="signal__main"
                 onClick={() => select(l.id)}
+                onDoubleClick={(e) => {
+                  if (l.source !== "olx") return;
+                  e.preventDefault();
+                  openOlxListing(l.url);
+                }}
+                title={l.source === "olx" ? "Двойной клик или Ctrl+Enter — открыть на OLX" : undefined}
                 aria-pressed={isSelected}
-                aria-label={`${l.title}, ${formatTenge(l.price)}, ${formatDiscountToMarket(l.discountPct)}`}
+                aria-label={`${l.title}, ${formatTenge(l.price)}, ${
+                  l.verdict === "unknown" ? "без оценки" : formatDiscountToMarket(l.discountPct)
+                }`}
               >
                 <span className="signal__rail" aria-hidden="true" />
                 <span className="signal__body">
@@ -430,6 +516,9 @@ export function FeedView() {
                     </span>
                     <span className="signal__meta-item signal__meta-item--time">{shortAgo(l.caughtAt, now)} назад</span>
                     <span className="signal__meta-item">перехват {toSec(l.latencyMs)} с</span>
+                    {l.category && l.category !== "phones" && (
+                      <span className="signal__cat">{categoryLabel(l.category)}</span>
+                    )}
                     {l.status !== "new" && (
                       <span className={cx("tag", `tag--status-${l.status}`)}>{STATUS_LABEL[l.status]}</span>
                     )}
@@ -443,7 +532,7 @@ export function FeedView() {
                 <span className="signal__price">
                   <span className="signal__price-val">{formatTenge(l.price)}</span>
                   <span className="signal__price-sub">
-                    рынок {l.marketEstimate ? formatTenge(l.marketEstimate) : "—"}
+                    {l.marketEstimate != null ? `рынок ${formatTenge(l.marketEstimate)}` : "без оценки"}
                   </span>
                 </span>
                 <span className="signal__verdict">
@@ -456,7 +545,12 @@ export function FeedView() {
                 className={cx("signal__fav", l.favorite && "is-on")}
                 aria-label={l.favorite ? "Убрать из избранного" : "В избранное"}
                 aria-pressed={l.favorite}
-                onClick={() => void toggleFavorite(l)}
+                title={l.favorite ? "Убрать из избранного" : "В избранное"}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void toggleFavorite(l);
+                }}
+                onDoubleClick={(e) => e.stopPropagation()}
               >
                 <Star size={14} fill={l.favorite ? "currentColor" : "none"} aria-hidden="true" />
               </button>
@@ -515,7 +609,9 @@ export function FeedView() {
       <RadarGlyph size={128} />
       <h3>СИГНАЛ НЕ ВЫБРАН</h3>
       <p>Нажмите на объявление в ленте, чтобы увидеть оценку рынка, риск-флаги и причины.</p>
-      <p className="mono-label inspector__hint">ЛКМ ПО СТРОКЕ · ↑ ↓ ВЫБОР · ESC СБРОС</p>
+      <p className="mono-label inspector__hint">
+        ЛКМ ПО СТРОКЕ · ↑ ↓ ВЫБОР · ESC СБРОС · CTRL+ENTER / 2× КЛИК — ОТКРЫТЬ НА OLX
+      </p>
     </div>
   );
 
@@ -628,6 +724,26 @@ export function FeedView() {
               </button>
             )}
           </div>
+        </div>
+      )}
+
+      {showToolbar && watchlistId != null && (
+        <div className="filterbanner" role="status">
+          <span className="filterbanner__icon" aria-hidden="true">
+            <Bell size={13} />
+          </span>
+          <span className="filterbanner__text">
+            Совпадения поиска <b>«{watchlistLabel ?? `поиск #${watchlistId}`}»</b>
+            {listings.data ? (
+              <>
+                {" "}
+                · сейчас найдено <b>{total}</b>
+              </>
+            ) : null}
+          </span>
+          <button type="button" className="btn btn--sm btn--outline filterbanner__clear" onClick={clearWatchlistFilter}>
+            <X size={13} aria-hidden="true" /> Вся лента
+          </button>
         </div>
       )}
 

@@ -129,6 +129,61 @@ describe("нормализатор запросов", () => {
     expect(iphone13.priceMax).toBe(850000);
   });
 
+  it("сохраняет значимые числа в ключевых словах произвольного поиска", () => {
+    const consoleQuery = parseQuery("playstation 5");
+    expect(consoleQuery.models).toEqual([]);
+    expect(consoleQuery.keywords).toEqual(["playstation", "5"]);
+
+    const laptop = parseQuery("ноутбук ASUS Vivobook 16 до 250к");
+    expect(laptop.models).toEqual([]);
+    expect(laptop.priceMax).toBe(250000);
+    expect(laptop.keywords).toEqual(expect.arrayContaining(["ноутбук", "asus", "vivobook", "16"]));
+    expect(laptop.keywords).not.toContain("250");
+
+    // Числа модели и памяти телефонного поиска не утекают в ключевые слова
+    const phone = parseQuery("айфон 13 128");
+    expect(phone.models).toEqual(["iphone-13"]);
+    expect(phone.storageGb).toBe(128);
+    expect(phone.keywords).toEqual([]);
+  });
+
+  it("не превращает Apple MacBook, iPad, Watch и AirPods в iPhone, но iPhone остаётся", () => {
+    for (const q of [
+      "Apple MacBook Air 13",
+      "MacBook Pro 14 M3",
+      "Apple iPad 13",
+      "iPad Air 11",
+      "Apple Watch 8",
+      "Apple AirPods 2",
+      "Apple TV 4K"
+    ]) {
+      const p = parseQuery(q);
+      expect(p.models, q).toEqual([]);
+      expect(p.meaningful, q).toBe(true);
+      expect(p.tokens.some((t) => t.kind === "keyword"), q).toBe(true);
+    }
+    expect(parseQuery("iPhone 13").models).toEqual(["iphone-13"]);
+    expect(parseQuery("Apple iPhone 13").models).toEqual(["iphone-13"]);
+    expect(parseQuery("айфон 13 про 256").models).toEqual(["iphone-13-pro"]);
+    expect(parseQuery("Apple 13 128").models).toEqual(["iphone-13"]);
+  });
+
+  it("не превращает «ноутбук ASUS Vivobook 16» в iPhone 16, но голый номер iPhone сохраняет", () => {
+    const laptop = parseQuery("ноутбук ASUS Vivobook 16");
+    expect(laptop.models).toEqual([]);
+    expect(laptop.keywords).toEqual(expect.arrayContaining(["ноутбук", "asus", "vivobook"]));
+    expect(laptop.meaningful).toBe(true);
+
+    const laptopGb = parseQuery("ноутбук 16 гб");
+    expect(laptopGb.models).toEqual([]);
+    expect(laptopGb.keywords).toEqual(["ноутбук"]);
+    expect(laptopGb.meaningful).toBe(true);
+
+    expect(parseQuery("13 pro 256").models).toEqual(["iphone-13-pro"]);
+    expect(parseQuery("айфон 16 256").models).toEqual(["iphone-16"]);
+    expect(parseQuery("iphone 16 256").models).toEqual(["iphone-16"]);
+  });
+
   it("не принимает 5G за объём памяти 5 ГБ", () => {
     const p = parseQuery("samsung s23 5g 256");
     expect(p.models).toEqual(["galaxy-s23"]);

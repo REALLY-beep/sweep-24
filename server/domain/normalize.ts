@@ -541,6 +541,25 @@ function groupBelongsToModel(group: readonly string[], model: PhoneModel): boole
   return group.some((syn) => modelTokens.includes(syn));
 }
 
+/**
+ * Слова других товарных категорий: если они есть в запросе, «голое» число
+ * (например, «16» в «ноутбук ASUS Vivobook 16») не должно трактоваться как iPhone.
+ */
+const NON_PHONE_CONTEXT_TOKENS = new Set([
+  "ноутбук", "ноутбуки", "ноут", "нетбук", "macbook", "макбук", "imac", "моноблок",
+  "компьютер", "комп", "пк", "системник", "планшет", "ipad", "айпад",
+  "приставка", "консоль", "playstation", "плейстейшен", "xbox", "телевизор", "телек",
+  "монитор", "клавиатура", "мышь", "мышка", "наушники", "колонка", "камера", "фотоаппарат",
+  "объектив", "роутер", "принтер", "сканер", "часы", "смарт-часы", "watch", "iwatch",
+  "airpods", "tv", "homepod", "ipod", "пылесос", "холодильник", "стиральная", "диван", "стол", "кресло",
+  "mac", "macmini", "macstudio", "macpro",
+  "asus", "vivobook", "zenbook", "lenovo", "ideapad", "thinkpad", "acer", "aspire",
+  "dell", "hp", "msi", "toshiba", "pavilion", "envy", "legion", "nitro", "rog"
+]);
+
+/** Явные обозначения iPhone: общие алиасы Apple (apple/эпл) не спасают модель при не-телефонном контексте. */
+const EXPLICIT_IPHONE_BRAND_SYNONYMS = ["iphone", "айфон", "ифон", "аифон"];
+
 function detectModels(text: string): PhoneModel[] {
   const tokens = expandTokens(text);
   // Активные модификаторы запроса: pro / max / ultra / plus / mini
@@ -549,6 +568,7 @@ function detectModels(text: string): PhoneModel[] {
   const presentFamilies = new Set(
     BRAND_FAMILIES.filter((fam) => fam.groups.some((group) => hasAnySynonym(tokens, group))).map((fam) => fam.id)
   );
+  const nonPhoneContext = tokens.some((t) => NON_PHONE_CONTEXT_TOKENS.has(t));
 
   const matched: { model: PhoneModel; specificity: number }[] = [];
   for (const model of MODELS) {
@@ -557,9 +577,18 @@ function detectModels(text: string): PhoneModel[] {
     const ownBrand = hasAnySynonym(tokens, model.brandGroup);
     const family = modelBrandFamilyId(model);
     const otherFamilyPresent = [...presentFamilies].some((id) => id !== family);
+    const explicitIphoneBrand = tokens.some((t) =>
+      EXPLICIT_IPHONE_BRAND_SYNONYMS.some((s) => fuzzyTokenEquals(t, s))
+    );
     // Бренд обязателен для всех, кроме iPhone; iPhone можно не указывать,
-    // только если в тексте не упомянут другой бренд
-    const brandOk = ownBrand || (model.brandOptional === true && !otherFamilyPresent);
+    // только если в тексте не упомянут другой бренд или другая товарная категория
+    // (иначе «ноутбук ASUS Vivobook 16» ложно становится iPhone 16).
+    // «Apple MacBook/iPad 13» тоже не iPhone: при не-телефонном контексте
+    // общий алиас Apple не заменяет явное слово iPhone/айфон.
+    const brandOk =
+      model.brandOptional === true && nonPhoneContext
+        ? explicitIphoneBrand
+        : ownBrand || (model.brandOptional === true && !otherFamilyPresent && !nonPhoneContext);
     if (!brandOk) continue;
     // В запросе не должно быть модификаторов, которых нет у модели
     const extraModifier = activeModifiers.some((group) => !groupBelongsToModel(group, model));
@@ -583,9 +612,9 @@ function extractKeywords(rest: string, models: PhoneModel[]): string[] {
   const modelTokenList = [...modelTokens];
   const out: string[] = [];
   for (const tok of words(rest)) {
-    if (tok.length <= 1) continue;
+    const numeric = /^\d+$/.test(tok);
+    if (tok.length <= 1 && !numeric) continue;
     if (STOPWORDS.has(tok)) continue;
-    if (/^\d+$/.test(tok)) continue;
     if (modelTokens.has(tok)) continue;
     if (modelTokenList.some((mt) => fuzzyTokenEquals(tok, mt))) continue;
     // Слитные написания модели («iphone13pro», «poco x6» → «pocox6pro»): все части — токены модели

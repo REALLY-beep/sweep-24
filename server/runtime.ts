@@ -17,7 +17,15 @@ import rootPkg from "../package.json";
 import type { AccessStateDTO } from "../shared/capabilities";
 import { getAccessState, type AccessOptions } from "./services/capabilities";
 import { createNotificationDispatcher, type NotificationDispatcher } from "./services/notifications";
+import {
+  QUERY_WATCH_DEFAULT_INTERVAL_MS,
+  checkQueryWatchlists,
+  createQueryWatchLoop,
+  type QueryWatchLoopHandle
+} from "./services/queryWatch";
 import type { FetchLike as UpdateFetchLike } from "./services/updates";
+
+const QUERY_CREATE_CHECK_TIMEOUT_MS = 8_000;
 
 export type IngestMode = "demo" | "olx";
 
@@ -60,6 +68,8 @@ export interface StartRadarOptions {
   tickMs?: number;
   /** Интервал опроса OLX в боевом режиме, мс (по умолчанию OLX_POLL_MS или 25 000) */
   olxPollMs?: number;
+  /** Интервал проверки поисков без модели (произвольные запросы), мс (по умолчанию OLX_QUERY_MS или 5 минут) */
+  olxQueryMs?: number;
   /** Сетевой стек для запросов к OLX (в Electron — net.fetch); по умолчанию fetch Node.js */
   fetchImpl?: FetchLike;
   /** Версия приложения для /api/diagnostics и /api/updates; по умолчанию — из package.json */
@@ -368,6 +378,8 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     }
   }
 
+  const olxAdapter = mode === "olx" ? new OlxKzAdapter({ fetchImpl: opts.fetchImpl }) : null;
+
   const app = buildApp({
     db,
     mode,
@@ -377,7 +389,33 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     accessLevel: access.level,
     startedAt,
     dbPath,
-    updateFetchImpl: opts.updateFetchImpl
+    updateFetchImpl: opts.updateFetchImpl,
+    checkQueryWatchlists: olxAdapter
+      ? async ({ watchlistId }) => {
+          // Немедленная проверка при создании поиска ограничена по времени:
+          // UI ждёт ответ не дольше 12 с, а ошибка/таймаут не должны ломать создание.
+          const controller = new AbortController();
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          const timeout = new Promise<null>((resolve) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              resolve(null);
+            }, QUERY_CREATE_CHECK_TIMEOUT_MS);
+            timer.unref?.();
+          });
+          try {
+            const res = await Promise.race([
+              checkQueryWatchlists(db, olxAdapter, { watchlistId, queue: false, signal: controller.signal }),
+              timeout
+            ]);
+            return { matched: res ? res.matched : 0 };
+          } catch {
+            return { matched: 0 };
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        }
+      : undefined
   });
   const hasDist = Boolean(distDir) && fs.existsSync(path.join(distDir as string, "index.html"));
   if (hasDist && distDir) {
@@ -428,22 +466,32 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
       };
     }
   } else {
-    const adapter = new OlxKzAdapter({ fetchImpl: opts.fetchImpl });
+    const adapter = olxAdapter ?? new OlxKzAdapter({ fetchImpl: opts.fetchImpl });
     const rawPoll = Number(process.env.OLX_POLL_MS ?? "25000");
     const pollMs = Math.max(10_000, opts.olxPollMs ?? (Number.isFinite(rawPoll) && rawPoll > 0 ? rawPoll : 25_000));
+    const rawQueryPoll = Number(process.env.OLX_QUERY_MS ?? "300000");
+    const queryPollMs = Math.max(
+      1000,
+      opts.olxQueryMs ??
+        (Number.isFinite(rawQueryPoll) && rawQueryPoll > 0 ? rawQueryPoll : QUERY_WATCH_DEFAULT_INTERVAL_MS)
+    );
     let loop: OlxLoopHandle | null = null;
+    let queryLoop: QueryWatchLoopHandle | null = null;
     ingestStart = () => {
       loop = createOlxLoop(db, adapter, pollMs, log);
+      queryLoop = createQueryWatchLoop(db, adapter, queryPollMs, log);
       log(
-        `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч`
+        `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч; поиски без модели — каждые ${Math.round(queryPollMs / 1000)} с`
       );
       loop.start();
+      queryLoop.start();
     };
     ingestStop = () => {
       loop?.stop();
+      queryLoop?.stop();
     };
     ingestSettle = async () => {
-      await loop?.whenIdle();
+      await Promise.all([loop?.whenIdle(), queryLoop?.whenIdle()]);
     };
   }
 

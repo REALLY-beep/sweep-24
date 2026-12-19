@@ -86,6 +86,96 @@ describe("матчер поисков", () => {
     expect(matchListing(glued, s23)).toBe(true);
   });
 
+  it("не-телефонное объявление без модели матчится по словам, цене, городу и числу в тексте", () => {
+    const f = parseQuery("ноутбук 16 гб до 200к Алматы не битый");
+    expect(f.models).toEqual([]);
+    expect(f.storageGb).toBe(16);
+    expect(f.keywords).toEqual(["ноутбук"]);
+    const laptop: MatchableListing = {
+      modelKey: null,
+      modelName: null,
+      storageGb: null,
+      price: 180000,
+      city: "Алматы",
+      title: "Ноутбук ASUS Vivobook 16 ГБ ОЗУ 512 ГБ",
+      description: "Состояние хорошее, без дефектов",
+      condition: "good"
+    };
+    expect(matchListing(f, laptop)).toBe(true);
+    expect(matchListing(f, { ...laptop, title: "Ноутбук ASUS Vivobook", description: "Состояние хорошее" })).toBe(false);
+    expect(matchListing(f, { ...laptop, price: 250000 })).toBe(false);
+    expect(matchListing(f, { ...laptop, city: "Шымкент" })).toBe(false);
+    expect(matchListing(f, { ...laptop, description: "Есть трещина на корпусе" })).toBe(false);
+
+    const plain = parseQuery("ноутбук");
+    expect(matchListing(plain, laptop)).toBe(true);
+    expect(matchListing(plain, { ...laptop, title: "Телевизор Samsung 43", description: "Рабочий" })).toBe(false);
+  });
+
+  it("числовые ключевые слова точны, включая слитное написание", () => {
+    const generic = (title: string): MatchableListing => ({
+      modelKey: null,
+      modelName: null,
+      storageGb: null,
+      price: 50000,
+      city: "Алматы",
+      title,
+      description: "Хорошее состояние",
+      condition: "good"
+    });
+    const ps5 = parseQuery("playstation 5");
+    expect(ps5.keywords).toEqual(["playstation", "5"]);
+    expect(matchListing(ps5, generic("Sony PlayStation 5 Slim"))).toBe(true);
+    expect(matchListing(ps5, generic("Sony PlayStation5"))).toBe(true);
+    expect(matchListing(ps5, generic("Sony PlayStation 4"))).toBe(false);
+
+    const glued = parseQuery("playstation5");
+    expect(matchListing(glued, generic("Sony PlayStation 5"))).toBe(true);
+    expect(matchListing(glued, generic("Sony PlayStation 4"))).toBe(false);
+  });
+
+  it("не-телефонному лоту подходят слитные единицы памяти и ТБ без ложных срабатываний", () => {
+    const generic = (title: string): MatchableListing => ({
+      modelKey: null,
+      modelName: null,
+      storageGb: null,
+      price: 100000,
+      city: "Алматы",
+      title,
+      description: "Хорошее состояние",
+      condition: "good"
+    });
+    const f16 = parseQuery("ноутбук 16 гб");
+    expect(f16.storageGb).toBe(16);
+    for (const title of [
+      "Ноутбук ASUS Vivobook 16GB",
+      "Ноутбук ASUS Vivobook 16ГБ",
+      "Ноутбук ASUS Vivobook 16 ГБ",
+      "Ноутбук ASUS Vivobook 16 гиг",
+      "Ноутбук ASUS Vivobook 16 ГБ ОЗУ 512 ГБ"
+    ]) {
+      expect(matchListing(f16, generic(title)), title).toBe(true);
+    }
+    // Явная другая ёмкость не должна перекрываться голым числом модели «16»
+    expect(matchListing(f16, generic("Ноутбук ASUS Vivobook 16 512GB"))).toBe(false);
+    expect(matchListing(f16, generic("Ноутбук ASUS Vivobook 16 ГБ ОЗУ"))).toBe(true);
+
+    const f1tb = parseQuery("ноутбук 1 тб");
+    expect(f1tb.storageGb).toBe(1024);
+    for (const title of [
+      "Ноутбук с накопителем 1TB",
+      "Ноутбук с накопителем 1 ТБ",
+      "Ноутбук с накопителем 1тб",
+      "Ноутбук с накопителем 1024GB",
+      "Ноутбук с накопителем 1024 ГБ"
+    ]) {
+      expect(matchListing(f1tb, generic(title)), title).toBe(true);
+    }
+    expect(matchListing(f1tb, generic("Ноутбук с накопителем 1 ГБ"))).toBe(false);
+    expect(matchListing(f1tb, generic("Ноутбук с накопителем 512GB"))).toBe(false);
+    expect(matchListing(parseQuery("ноутбук 1024 гб"), generic("Ноутбук 1 ТБ"))).toBe(true);
+  });
+
   it("RAM в запросе «pixel 8 8gb/128gb» не считается памятью накопителя", () => {
     const f = parseQuery("pixel 8 8gb/128gb");
     expect(f.models).toEqual(["pixel-8"]);

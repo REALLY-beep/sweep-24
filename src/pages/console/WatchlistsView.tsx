@@ -1,6 +1,16 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { useNavigate } from "react-router-dom";
-import { ArrowUpRight, Bell, Check, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
+import { Link, useNavigate } from "react-router-dom";
+import {
+  ArrowRight,
+  ArrowUpRight,
+  Bell,
+  Check,
+  ChevronDown,
+  RefreshCw,
+  Trash2,
+  TriangleAlert,
+  X
+} from "lucide-react";
 import type { ParsedQuery, WatchlistDTO } from "../../../shared/types";
 import { api } from "../../lib/api";
 import { cx, formatTenge, timeAgo } from "../../lib/format";
@@ -9,13 +19,37 @@ import { useNow } from "../../lib/useNow";
 import { RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
 
 const EXAMPLES = [
-  "айфон 13 pro до 250к Алматы не битый",
-  "pixel 8 8a до 190к",
-  "редми ноут 13 про 256 до 110к чек",
-  "samsung s24 ultra до 370к",
-  "айфон 15 пм 256 до 500к",
-  "oneplus 12 до 240к"
+  "ноутбук ASUS Vivobook 16 до 250к Алматы",
+  "MacBook Air M2",
+  "playstation 5",
+  "айфон 13 pro 256 до 250к Алматы не битый",
+  "pixel 8a до 190к Шымкент"
 ];
+
+const STEPS = [
+  {
+    n: "01",
+    title: "Опишите словами",
+    text: "«Ноутбук ASUS Vivobook 16 до 250к» или «айфон 13 pro 256 Алматы» — без кода и синтаксиса."
+  },
+  {
+    n: "02",
+    title: "Проверьте, как понял пульт",
+    text: "Строка «Понял так:» покажет товар, модель, бюджет, город и условия ещё до сохранения."
+  },
+  {
+    n: "03",
+    title: "Следите за совпадениями",
+    text: "Поиск сразу проверит OLX, а новые подходящие лоты появятся в ленте и журнале."
+  }
+];
+
+interface CreatedSearch {
+  watchlistId: number;
+  query: string;
+  found: number;
+  isQuery: boolean;
+}
 
 function TokenChips({ tokens, small = false }: { tokens: ParsedQuery["tokens"]; small?: boolean }) {
   return (
@@ -41,8 +75,9 @@ export function WatchlistsView() {
   const [parseError, setParseError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [created, setCreated] = useState<CreatedSearch | null>(null);
   const [confirmDel, setConfirmDel] = useState<number | null>(null);
-  // Правила внешних уведомлений нового поиска
+  // Правила внешних уведомлений нового поиска (необязательный блок)
   const [notifyNew, setNotifyNew] = useState(true);
   const [minDiscountNew, setMinDiscountNew] = useState("");
   // Черновики порогов для существующих поисков (id → строка поля)
@@ -51,11 +86,26 @@ export function WatchlistsView() {
 
   const watchlists = usePolling(api.watchlists, 6000, []);
   const alerts = usePolling((signal) => api.alerts(6, signal), 5000, []);
+  const notifications = usePolling(api.notifications, 30000, []);
+
+  const notifSettings = notifications.data?.settings ?? null;
+  const notifStatus = notifications.data?.status ?? null;
+  const globalThreshold = notifSettings?.minDiscountPct ?? null;
+  const notifSummary =
+    notifications.error && !notifications.data
+      ? "Настройки уведомлений недоступны"
+      : !notifSettings || !notifStatus
+        ? "Загружаем настройки уведомлений…"
+        : !notifStatus.configured
+          ? "Telegram не подключён — настройте в «Настройках»"
+          : !notifSettings.enabled
+            ? "Telegram-уведомления выключены в «Настройках»"
+            : `Telegram включён · общий порог скидки: ${globalThreshold == null ? "без порога" : `${globalThreshold}%`}`;
 
   const cleanQuery = query.replace(/\s+/g, " ").trim();
   const previewFresh = parsed != null && previewFor === cleanQuery;
 
-  // Живой разбор запроса: показываем, как пульт понял фразу, до сохранения
+  // Живой разбор запроса: показываем «Понял так:» до сохранения
   useEffect(() => {
     const q = query.replace(/\s+/g, " ").trim();
     if (q.length < 2) {
@@ -92,7 +142,24 @@ export function WatchlistsView() {
     };
   }, [query]);
 
-  const canSubmit = previewFresh && parsed?.meaningful === true && !parsing && !parseError && !submitting;
+  const canSubmit =
+    previewFresh &&
+    parsed?.meaningful === true &&
+    !parsing &&
+    !parseError &&
+    !submitting &&
+    cleanQuery.length >= 3;
+
+  let disabledReason: string | null = null;
+  if (!canSubmit) {
+    if (submitting) disabledReason = "Создаём поиск…";
+    else if (cleanQuery.length < 3) disabledReason = "Введите хотя бы 3 символа — например, «ноутбук» или «айфон 13»";
+    else if (parseError) disabledReason = "Разбор недоступен — проверьте связь с API и попробуйте ещё раз";
+    else if (parsing || !previewFresh) disabledReason = "Проверяем запрос…";
+    else if (parsed && !parsed.meaningful)
+      disabledReason = "Не удалось понять запрос — напишите товар, модель или слово для поиска";
+    else disabledReason = "Проверьте запрос";
+  }
 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -106,13 +173,20 @@ export function WatchlistsView() {
         return;
       }
     }
+    const isQuery = Boolean(parsed && parsed.models.length === 0);
     setSubmitting(true);
     setNotice(null);
+    setCreated(null);
     try {
       const res = await api.createWatchlist(cleanQuery, { notify: notifyNew, minDiscountPct });
-      setNotice({
-        type: "ok",
-        text: `Поиск создан и поставлен на обход. Проверено ${res.checked} объявлений за 24 ч, совпадений: ${res.retroMatched}.`
+      const found = Number.isFinite(res.watchlist.currentMatches)
+        ? res.watchlist.currentMatches
+        : res.retroMatched + res.matched;
+      setCreated({
+        watchlistId: res.watchlist.id,
+        query: res.watchlist.query,
+        found,
+        isQuery
       });
       setQuery("");
       setParsed(null);
@@ -205,16 +279,42 @@ export function WatchlistsView() {
     try {
       await api.deleteWatchlist(id);
       watchlists.setData((prev) => (prev ? { items: prev.items.filter((it) => it.id !== id) } : prev));
+      if (created?.watchlistId === id) setCreated(null);
       alerts.refresh();
     } catch {
       watchlists.refresh();
     }
   };
 
+  const showMatches = (watchlistId: number) => {
+    navigate(`/console?watchlistId=${watchlistId}`);
+  };
+
   const tasks = watchlists.data?.items ?? [];
 
   return (
     <div className="watchlists">
+      <header className="searches-head">
+        <div className="searches-head__title">
+          <span className="mono-label">РАЗДЕЛ 02 / ПОИСКИ</span>
+          <h2>Мои поиски</h2>
+          <p>Опишите словами, что ищете: пульт проверит OLX и будет следить за новыми объявлениями.</p>
+        </div>
+        <ol className="searches-steps" aria-label="Как работает поиск">
+          {STEPS.map((s) => (
+            <li key={s.n} className="searches-step">
+              <span className="searches-step__n mono" aria-hidden="true">
+                {s.n}
+              </span>
+              <div>
+                <strong>{s.title}</strong>
+                <span>{s.text}</span>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </header>
+
       <div className="watchlists__grid">
         <section className="panel composer" aria-labelledby="composer-title">
           <Screw className="panel__screw panel__screw--tl" />
@@ -224,12 +324,12 @@ export function WatchlistsView() {
 
           <div className="panel__head">
             <div>
-              <span className="mono-label">СЕКЦИЯ 02.1 / НОВОЕ ЗАДАНИЕ</span>
+              <span className="mono-label">НОВЫЙ ПОИСК</span>
               <h2 id="composer-title" className="panel__title">
-                Новый поиск
+                Что ищете?
               </h2>
             </div>
-            <span className="badge-outline mono-label">БЕЗ КОДА И СИНТАКСИСА</span>
+            <span className="badge-outline mono-label">ПРОСТЫМИ СЛОВАМИ</span>
           </div>
 
           <form onSubmit={(e) => void submit(e)} className="composer__form">
@@ -246,10 +346,10 @@ export function WatchlistsView() {
                 setQuery(e.target.value);
                 if (notice) setNotice(null);
               }}
-              placeholder="Например: айфон 13 pro до 250к Алматы не битый"
+              placeholder="Например: ноутбук ASUS Vivobook 16 до 250к Алматы"
             />
             <div className="composer__examples">
-              <span className="mono-label">ПРИМЕРЫ:</span>
+              <span className="mono-label">ПРИМЕРЫ — ТЕХНИКА И ТЕЛЕФОНЫ:</span>
               <div className="composer__chips">
                 {EXAMPLES.map((ex) => (
                   <button
@@ -268,28 +368,12 @@ export function WatchlistsView() {
             </div>
 
             <div className="parse" aria-live="polite">
-              <div className="parse__head">
-                <span className="mono-label">РАЗБОР ЗАПРОСА</span>
-                <span
-                  className={cx(
-                    "parse__status mono-label",
-                    previewFresh && parsed?.meaningful && "is-ok",
-                    parseError && "is-err"
-                  )}
-                >
-                  {parsing
-                    ? "ЧИТАЮ…"
-                    : parseError
-                      ? "API НЕДОСТУПЕН"
-                      : previewFresh
-                        ? parsed?.meaningful
-                          ? "РАСПОЗНАНО"
-                          : "НЕ РАСПОЗНАНО"
-                        : "ОЖИДАНИЕ"}
-                </span>
-              </div>
               {previewFresh && parsed && parsed.meaningful ? (
                 <>
+                  <div className="parse__head">
+                    <span className="parse__understood">Понял так:</span>
+                    <span className="parse__status is-ok mono-label">РАСПОЗНАНО</span>
+                  </div>
                   <div className="parse__summary">
                     <span className="parse__arrow" aria-hidden="true">
                       →
@@ -299,58 +383,112 @@ export function WatchlistsView() {
                   <TokenChips tokens={parsed.tokens} />
                 </>
               ) : previewFresh && parsed && !parsed.meaningful && cleanQuery.length >= 2 ? (
-                <p className="parse__empty">
-                  Пока не вижу модель, память или ключевые слова. Добавьте модель: «iphone 13», «pixel 8a»,
-                  «redmi note 13 pro» — или слово вроде «чек».
-                </p>
+                <>
+                  <div className="parse__head">
+                    <span className="parse__understood">Понял так:</span>
+                    <span className="parse__status is-err mono-label">НЕ РАСПОЗНАНО</span>
+                  </div>
+                  <p className="parse__empty">
+                    Пока не понял запрос. Напишите товар словами — например, «ноутбук», «playstation 5» или
+                    «айфон 13», — можно добавить бюджет, город и «не битый».
+                  </p>
+                </>
               ) : (
-                <p className="parse__hint">Начните печатать — пульт покажет, как понял фразу, ещё до сохранения.</p>
+                <>
+                  <div className="parse__head">
+                    <span className="parse__understood">Понял так:</span>
+                    <span
+                      className={cx(
+                        "parse__status mono-label",
+                        parsing && "is-busy",
+                        parseError && "is-err"
+                      )}
+                    >
+                      {parseError ? "API НЕДОСТУПЕН" : parsing ? "ЧИТАЮ…" : "ОЖИДАНИЕ"}
+                    </span>
+                  </div>
+                  <p className="parse__hint">
+                    Начните печатать — здесь появится, как пульт понял запрос, ещё до сохранения.
+                  </p>
+                </>
               )}
             </div>
 
-            <div className="rules">
-              <div className="rules__row">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={notifyNew}
-                  aria-label="Присылать совпадения нового поиска в Telegram"
-                  className={cx("switch", notifyNew && "is-on")}
-                  onClick={() => setNotifyNew((v) => !v)}
-                >
-                  <span className="switch__track">
-                    <span className="switch__knob" />
-                  </span>
-                  <span className="switch__text">{notifyNew ? "В TELEGRAM" : "БЕЗ УВЕДОМЛЕНИЙ"}</span>
-                </button>
-                <label className="rules__field" htmlFor="wl-new-discount">
-                  <span className="mono-label">ПОРОГ СКИДКИ, %</span>
-                  <input
-                    id="wl-new-discount"
-                    className="input input--sm mono"
-                    type="number"
-                    inputMode="decimal"
-                    step="0.5"
-                    min={-100}
-                    max={100}
-                    placeholder="из настроек"
-                    value={minDiscountNew}
-                    onChange={(e) => setMinDiscountNew(e.target.value)}
-                  />
-                </label>
+            <details className="composer__more">
+              <summary>
+                <Bell size={13} aria-hidden="true" />
+                <span className="composer__more-title">Уведомления и порог скидки</span>
+                <span className="composer__more-state">{notifSummary}</span>
+                <ChevronDown size={14} aria-hidden="true" className="composer__more-chev" />
+              </summary>
+              <div className="composer__more-body">
+                {notifStatus && !notifStatus.configured && (
+                  <p className="composer__tg-warn">
+                    <TriangleAlert size={13} aria-hidden="true" />
+                    <span>
+                      Telegram не подключён — уведомления в чат приходить не будут. Подключите бота в{" "}
+                      <Link to="/console/settings">Настройках</Link>.
+                    </span>
+                  </p>
+                )}
+                {notifStatus?.configured && notifSettings && !notifSettings.enabled && (
+                  <p className="composer__tg-warn">
+                    <TriangleAlert size={13} aria-hidden="true" />
+                    <span>
+                      Внешние уведомления выключены в <Link to="/console/settings">Настройках</Link> — включите их,
+                      чтобы получать совпадения в Telegram.
+                    </span>
+                  </p>
+                )}
+                <div className="rules">
+                  <div className="rules__row">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={notifyNew}
+                      aria-label="Присылать совпадения этого поиска в Telegram"
+                      className={cx("switch", notifyNew && "is-on")}
+                      onClick={() => setNotifyNew((v) => !v)}
+                    >
+                      <span className="switch__track">
+                        <span className="switch__knob" />
+                      </span>
+                      <span className="switch__text">{notifyNew ? "ПРИСЫЛАТЬ В TELEGRAM" : "БЕЗ УВЕДОМЛЕНИЙ"}</span>
+                    </button>
+                    <label className="rules__field" htmlFor="wl-new-discount">
+                      <span className="mono-label">ПОРОГ СКИДКИ, %</span>
+                      <input
+                        id="wl-new-discount"
+                        className="input input--sm mono"
+                        type="number"
+                        inputMode="decimal"
+                        step="0.5"
+                        min={-100}
+                        max={100}
+                        placeholder={globalThreshold == null ? "без порога" : `из настроек: ${globalThreshold}%`}
+                        value={minDiscountNew}
+                        onChange={(e) => setMinDiscountNew(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                  <p className="mono-note">
+                    Колокольчик в ленте появляется всегда. Переключатель и порог управляют только Telegram-уведомлениями
+                    этого поиска. Пусто — действует общий порог из «Настроек»
+                    {globalThreshold != null ? ` (${globalThreshold}%)` : " (без порога)"}. Подозрительные лоты порог
+                    обходят.
+                  </p>
+                </div>
               </div>
-              <p className="mono-note">
-                Колокольчик в ленте появляется всегда. Переключатель и порог управляют только внешними уведомлениями
-                этого поиска. Пусто — действует общий порог из раздела «Настройки»; подозрительные лоты порог обходят.
-              </p>
-            </div>
+            </details>
 
             <div className="composer__foot">
-              <button className="btn btn--primary" disabled={!canSubmit} type="submit">
-                {submitting ? "СОЗДАЮ…" : "ПОСТАВИТЬ НА ОБХОД"}
+              <button className="btn btn--primary" disabled={!canSubmit} type="submit" aria-describedby="wl-submit-reason">
+                {submitting ? "СОЗДАЁМ…" : "СОЗДАТЬ ПОИСК"}
               </button>
-              <span className="mono-note">
-                Поиск сразу проверит объявления за последние 24 часа и продолжит следить за новыми.
+              <span id="wl-submit-reason" className="mono-note" role="status">
+                {canSubmit
+                  ? "Сразу проверим OLX и покажем, сколько совпадений нашлось. Дальше поиск будет следить сам."
+                  : disabledReason}
               </span>
             </div>
 
@@ -360,15 +498,47 @@ export function WatchlistsView() {
                 <span>{notice.text}</span>
               </div>
             )}
+
+            {created && (
+              <div className="created" role="status">
+                <span className="created__icon" aria-hidden="true">
+                  <Check size={15} />
+                </span>
+                <div className="created__body">
+                  <strong>Поиск создан · найдено {created.found}</strong>
+                  <span className="created__query">«{created.query}»</span>
+                  <span className="created__hint">
+                    {created.isQuery
+                      ? "Совпадения из проверки OLX уже в ленте; дальше пульт будет следить за новыми объявлениями."
+                      : "Проверены объявления за 24 часа; новые совпадения появятся в ленте автоматически."}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn--sm btn--primary created__go"
+                  onClick={() => showMatches(created.watchlistId)}
+                >
+                  Показать совпадения <ArrowRight size={13} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="created__close"
+                  onClick={() => setCreated(null)}
+                  aria-label="Скрыть сообщение о создании поиска"
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              </div>
+            )}
           </form>
         </section>
 
         <section className="watchlists__tasks" aria-labelledby="tasks-title">
           <div className="panel__head panel__head--bare">
             <div>
-              <span className="mono-label">СЕКЦИЯ 02.2 / АКТИВНЫЕ ЗАДАНИЯ</span>
+              <span className="mono-label">МОИ ПОИСКИ</span>
               <h2 id="tasks-title" className="panel__title">
-                На обходе <span className="panel__count">{tasks.filter((t) => t.active).length}</span>
+                Сейчас следят <span className="panel__count">{tasks.filter((t) => t.active).length}</span>
               </h2>
             </div>
             <span className="mono-label">ВСЕГО {tasks.length} · ПАУЗА СОХРАНЯЕТСЯ</span>
@@ -389,7 +559,7 @@ export function WatchlistsView() {
           {watchlists.loading && (
             <div className="statebox statebox--inline">
               <span className="spinner" aria-hidden="true" />
-              <p className="mono-label">ЗАГРУЗКА ЗАДАНИЙ…</p>
+              <p className="mono-label">ЗАГРУЗКА ПОИСКОВ…</p>
             </div>
           )}
           {watchlists.error && !watchlists.data && (
@@ -404,8 +574,8 @@ export function WatchlistsView() {
           {watchlists.data && tasks.length === 0 && (
             <div className="statebox statebox--inline">
               <RadarGlyph size={88} />
-              <h3>ЗАДАНИЙ ПОКА НЕТ</h3>
-              <p>Опишите первый поиск слева — например, «айфон 13 pro до 250к не битый».</p>
+              <h3>ПОИСКОВ ПОКА НЕТ</h3>
+              <p>Опишите первый поиск слева — например, «ноутбук ASUS Vivobook 16 до 250к» или «айфон 13 pro 256 Алматы».</p>
             </div>
           )}
 
@@ -416,92 +586,124 @@ export function WatchlistsView() {
             </div>
           )}
           <div className="tasks">
-            {tasks.map((w, idx) => (
-              <article key={w.id} className={cx("task", !w.active && "task--paused")}>
-                <div className="task__head">
-                  <span className="mono-label">
-                    ЗАДАНИЕ {String(idx + 1).padStart(2, "0")} · ID {w.id}
-                  </span>
-                  <div className="task__controls">
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={w.active}
-                      aria-label={w.active ? "Поставить поиск на паузу" : "Возобновить поиск"}
-                      className={cx("switch", w.active && "is-on")}
-                      onClick={() => void toggle(w)}
-                    >
-                      <span className="switch__track">
-                        <span className="switch__knob" />
-                      </span>
-                      <span className="switch__text">{w.active ? "В ОБХОДЕ" : "ПАУЗА"}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className={cx("delbtn", confirmDel === w.id && "is-confirm")}
-                      onClick={() => void remove(w.id)}
-                      aria-label={confirmDel === w.id ? "Подтвердить удаление поиска" : "Удалить поиск"}
-                    >
-                      {confirmDel === w.id ? "УДАЛИТЬ?" : <Trash2 size={14} aria-hidden="true" />}
-                    </button>
+            {tasks.map((w) => {
+              const isCreated = created?.watchlistId === w.id;
+              return (
+                <article
+                  key={w.id}
+                  className={cx("task", !w.active && "task--paused", isCreated && "task--created")}
+                >
+                  {isCreated && <span className="task__new mono-label">НОВЫЙ ПОИСК</span>}
+                  <div className="task__head">
+                    <div className="task__query">«{w.query}»</div>
+                    <div className="task__controls">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={w.active}
+                        aria-label={w.active ? "Поставить поиск на паузу" : "Возобновить поиск"}
+                        className={cx("switch", w.active && "is-on")}
+                        onClick={() => void toggle(w)}
+                      >
+                        <span className="switch__track">
+                          <span className="switch__knob" />
+                        </span>
+                        <span className="switch__text">{w.active ? "СЛЕДИТ" : "ПАУЗА"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={cx("delbtn", confirmDel === w.id && "is-confirm")}
+                        onClick={() => void remove(w.id)}
+                        aria-label={confirmDel === w.id ? "Подтвердить удаление поиска" : "Удалить поиск"}
+                      >
+                        {confirmDel === w.id ? "УДАЛИТЬ?" : <Trash2 size={14} aria-hidden="true" />}
+                      </button>
+                    </div>
                   </div>
-                </div>
-                <div className="task__query">«{w.query}»</div>
-                <TokenChips tokens={w.parsed.tokens.filter((t) => t.kind !== "unrecognized")} small />
-                <div className="task__foot">
-                  <span className="task__stat">
-                    <b>{w.matchesTotal}</b> совпадений
-                  </span>
-                  <span className="task__stat">
-                    последнее: {w.lastMatchAt ? timeAgo(w.lastMatchAt, now) : "ещё не было"}
-                  </span>
-                  <span className="task__stat">создан {new Date(w.createdAt).toLocaleDateString("ru-RU")}</span>
-                </div>
-                <div className="task__rules">
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={w.notify}
-                    aria-label={w.notify ? "Отключить внешние уведомления по этому поиску" : "Включить внешние уведомления по этому поиску"}
-                    className={cx("rule-toggle", w.notify && "is-on")}
-                    onClick={() => void toggleNotify(w)}
-                  >
-                    <Bell size={12} aria-hidden="true" />
-                    {w.notify ? "УВЕДОМЛЯТЬ" : "БЕЗ УВЕДОМЛЕНИЙ"}
-                  </button>
-                  <label className="task__threshold" htmlFor={`wl-discount-${w.id}`}>
-                    <span className="mono-label">ПОРОГ СКИДКИ, %</span>
-                    <input
-                      id={`wl-discount-${w.id}`}
-                      className="input input--sm mono"
-                      type="number"
-                      inputMode="decimal"
-                      step="0.5"
-                      min={-100}
-                      max={100}
-                      placeholder="из настроек"
-                      value={discountDrafts[w.id] ?? (w.minDiscountPct == null ? "" : String(w.minDiscountPct))}
-                      onChange={(e) =>
-                        setDiscountDrafts((prev) => ({ ...prev, [w.id]: e.target.value }))
-                      }
-                      onBlur={() => void commitDiscount(w)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          e.currentTarget.blur();
-                        } else if (e.key === "Escape") {
-                          setDiscountDrafts((prev) => {
-                            const copy = { ...prev };
-                            delete copy[w.id];
-                            return copy;
-                          });
+                  <p className="task__meaning">Понял так: {w.parsed.summary}</p>
+                  <div className="task__foot">
+                    <button
+                      type="button"
+                      className="task__found"
+                      onClick={() => showMatches(w.id)}
+                      title="Показать совпадения этого поиска в ленте"
+                      aria-label={`Показать в ленте совпадения поиска «${w.query}»: сейчас найдено ${w.currentMatches}`}
+                    >
+                      Сейчас найдено: <b>{w.currentMatches}</b>
+                      <ArrowRight size={12} aria-hidden="true" />
+                    </button>
+                    <span className="task__stat">
+                      последнее: {w.lastMatchAt ? timeAgo(w.lastMatchAt, now) : "ещё не было"}
+                    </span>
+                    <span className="task__stat">создан {new Date(w.createdAt).toLocaleDateString("ru-RU")}</span>
+                  </div>
+                  <details className="task__rules-details">
+                    <summary>
+                      <Bell size={12} aria-hidden="true" />
+                      <span className="task__rules-title">Правила уведомлений</span>
+                      <span className="task__rules-state">
+                        {w.notify ? "Telegram вкл" : "Telegram выкл"}
+                        {w.minDiscountPct != null ? ` · порог ${w.minDiscountPct}%` : " · порог из настроек"}
+                      </span>
+                      <ChevronDown size={13} aria-hidden="true" className="task__rules-chev" />
+                    </summary>
+                    <div className="task__rules">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={w.notify}
+                        aria-label={
+                          w.notify
+                            ? "Отключить внешние уведомления по этому поиску"
+                            : "Включить внешние уведомления по этому поиску"
                         }
-                      }}
-                    />
-                  </label>
-                </div>
-              </article>
-            ))}
+                        className={cx("rule-toggle", w.notify && "is-on")}
+                        onClick={() => void toggleNotify(w)}
+                      >
+                        <Bell size={12} aria-hidden="true" />
+                        {w.notify ? "УВЕДОМЛЯТЬ" : "БЕЗ УВЕДОМЛЕНИЙ"}
+                      </button>
+                      <label className="task__threshold" htmlFor={`wl-discount-${w.id}`}>
+                        <span className="mono-label">ПОРОГ СКИДКИ, %</span>
+                        <input
+                          id={`wl-discount-${w.id}`}
+                          className="input input--sm mono"
+                          type="number"
+                          inputMode="decimal"
+                          step="0.5"
+                          min={-100}
+                          max={100}
+                          placeholder={globalThreshold == null ? "без порога" : `из настроек: ${globalThreshold}%`}
+                          value={discountDrafts[w.id] ?? (w.minDiscountPct == null ? "" : String(w.minDiscountPct))}
+                          onChange={(e) =>
+                            setDiscountDrafts((prev) => ({ ...prev, [w.id]: e.target.value }))
+                          }
+                          onBlur={() => void commitDiscount(w)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              e.currentTarget.blur();
+                            } else if (e.key === "Escape") {
+                              setDiscountDrafts((prev) => {
+                                const copy = { ...prev };
+                                delete copy[w.id];
+                                return copy;
+                              });
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+                    <p className="task__rules-note mono-note">
+                      Колокольчик в ленте появляется всегда. Переключатель и порог управляют только Telegram; пусто —
+                      общий порог из «Настроек»
+                      {globalThreshold != null ? ` (${globalThreshold}%)` : " (без порога)"}. Подозрительные лоты порог
+                      обходят.
+                    </p>
+                  </details>
+                </article>
+              );
+            })}
           </div>
         </section>
       </div>
@@ -509,9 +711,9 @@ export function WatchlistsView() {
       <section className="panel alerts-panel" aria-labelledby="alerts-title">
         <div className="panel__head panel__head--bare">
           <div>
-            <span className="mono-label">СЕКЦИЯ 02.3 / ЖУРНАЛ СРАБАТЫВАНИЙ</span>
+            <span className="mono-label">ЖУРНАЛ СОВПАДЕНИЙ</span>
             <h2 id="alerts-title" className="panel__title">
-              Последние сигналы по поискам
+              Последние совпадения
             </h2>
           </div>
           <span className="mono-label">ПОКАЗАНЫ ПОСЛЕДНИЕ 6</span>
@@ -520,7 +722,7 @@ export function WatchlistsView() {
           <div className="notice notice--err feed__stale" role="status">
             <TriangleAlert size={15} aria-hidden="true" />
             <span>
-              Журнал сигналов не обновляется — показаны данные
+              Журнал совпадений не обновляется — показаны данные
               {alerts.lastSuccessAt ? ` ${timeAgo(alerts.lastSuccessAt, now)}` : ""}. {alerts.error}
             </span>
             <button type="button" className="btn btn--sm btn--ink" onClick={alerts.refresh}>
@@ -567,7 +769,8 @@ export function WatchlistsView() {
           </div>
         ) : alerts.data ? (
           <p className="mono-note alerts-panel__empty">
-            Пока ни одно объявление не совпало с поисками. Как только совпадёт — появится здесь и в ленте с колокольчиком.
+            Пока ни одно объявление не совпало с поисками. Как только совпадёт — появится здесь и в ленте с
+            колокольчиком.
           </p>
         ) : null}
       </section>

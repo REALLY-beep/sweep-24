@@ -31,6 +31,8 @@ export interface ListingDTO {
   currency: string;
   city: string;
   district: string | null;
+  /** Категория OLX (например, phones / electronics / other); у демо-лотов — phones. */
+  category: string;
   modelKey: string | null;
   modelName: string | null;
   brand: string | null;
@@ -78,6 +80,8 @@ export interface ListingQuery {
   sort?: "caught" | "discount" | "score" | "price_asc" | "price_desc";
   favorite?: boolean;
   alerted?: boolean;
+  /** Показать объявления, по которым сработал конкретный поиск (алерт этого watchlist). */
+  watchlistId?: number;
   status?: ListingStatus;
   limit?: number;
   offset?: number;
@@ -134,7 +138,10 @@ export interface WatchlistDTO {
    */
   minDiscountPct: number | null;
   createdAt: number;
+  /** Пожизненный счётчик совпадений (включая удалённые ретеншном алерты). */
   matchesTotal: number;
+  /** Сколько совпадений поиска доступно в ленте сейчас (по сохранённым алертам). */
+  currentMatches: number;
   lastMatchAt: number | null;
 }
 
@@ -142,6 +149,8 @@ export interface CreateWatchlistResponse {
   watchlist: WatchlistDTO;
   retroMatched: number;
   checked: number;
+  /** Сколько совпадений дала немедленная проверка запроса (для обычных телефонных поисков — 0). */
+  matched: number;
 }
 
 export interface AlertDTO {

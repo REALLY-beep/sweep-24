@@ -15,7 +15,7 @@ export interface DesktopUpdatesBridge {
 }
 
 export interface DesktopPreferences {
-  /** Оставаться в трее после закрытия окна и продолжать опрос/уведомления. */
+  /** Оставаться в трее после закрытия/сворачивания окна и продолжать опрос/уведомления (по умолчанию включено с v0.7.1). */
   background: boolean;
   /** Запускать приложение при входе в систему (только собранная версия). */
   autostart: boolean;
@@ -27,7 +27,7 @@ export interface DesktopPreferences {
 export interface SweepDesktopBridge {
   isDesktop: true;
   updates: DesktopUpdatesBridge;
-  /** Настройки фоновой работы и автозапуска (есть в настольной сборке v0.7+). */
+  /** Настройки фоновой работы и автозапуска (есть в настольной сборке v0.7.0+). */
   preferences?: {
     get: () => Promise<DesktopPreferences>;
     update: (patch: Partial<Pick<DesktopPreferences, "background" | "autostart">>) => Promise<DesktopPreferences>;

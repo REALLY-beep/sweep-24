@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { openDb, type Db } from "../db";
+import { parseQuery } from "../domain/normalize";
+import { checkQueryWatchlists } from "../services/queryWatch";
 import {
   OlxBlockedError,
   OlxKzAdapter,
@@ -389,6 +391,143 @@ describe("OlxKzAdapter.fetchListings: сеть, таймаут и отмена",
   });
 });
 
+describe("произвольный query-поиск OLX (не телефоны)", () => {
+  it("buildQueryUrl содержит query/offset/limit и не содержит category_id", () => {
+    const adapter = new OlxKzAdapter({ apiUrl: API, limit: 50, categoryId: 85 });
+    const url = new URL(adapter.buildQueryUrl("ноутбук ASUS", 0));
+    expect(url.searchParams.get("offset")).toBe("0");
+    expect(url.searchParams.get("limit")).toBe("50");
+    expect(url.searchParams.get("query")).toBe("ноутбук ASUS");
+    expect(url.searchParams.has("category_id")).toBe(false);
+  });
+
+  it("старое объявление допускается в query-режиме, модель/бренд/память пустые, категория из OLX", () => {
+    const old = makeOffer({
+      id: 901,
+      title: "Ноутбук ASUS Vivobook 16 512GB",
+      description: "<p>Состояние отличное, как новый, без дефектов</p>",
+      created_time: new Date(NOW - 400 * 24 * 3600 * 1000).toISOString(),
+      category: { id: 80, type: "electronics" },
+      params: [{ key: "price", value: { value: 250000, currency: "KZT", label: "250 000 тг.", negotiable: true } }]
+    });
+    const payload = { data: [old], metadata: { source: { organic: [0], promoted: [] } } };
+
+    // В телефонной ленте это же объявление отбрасывается как старое
+    expect(parseOlxApiBatch(payload, NOW).offers).toEqual([]);
+
+    const batch = parseOlxApiBatch(payload, NOW, { queryMode: true, maxAgeHours: null });
+    expect(batch.offers).toHaveLength(1);
+    expect(batch.skipped.stale).toBe(0);
+    const l = batch.offers[0];
+    expect(l).toMatchObject({
+      externalId: "901",
+      price: 250000,
+      city: "Алматы",
+      category: "electronics",
+      modelKey: null,
+      modelName: null,
+      brand: null,
+      storageGb: null,
+      ramGb: null,
+      condition: "like_new",
+      hasPhoto: true,
+      priceNegotiable: true
+    });
+    expect(l.description).toBe("Состояние отличное, как новый, без дефектов");
+  });
+
+  it("query-режим требует явный status active и валюту KZT, а телефонная лента сохраняет совместимость", () => {
+    const oldCreated = new Date(NOW - 100 * 24 * 3600 * 1000).toISOString();
+    const kztPrice = { key: "price", value: { value: 50000, currency: "KZT" } };
+    const accepted = makeOffer({
+      id: 915,
+      title: "Ноутбук Lenovo IdeaPad 3",
+      created_time: oldCreated,
+      params: [{ key: "price", value: { value: 50000, currency: "kzt" } }]
+    });
+    const noStatus = makeOffer({ id: 916, status: undefined, created_time: oldCreated, params: [kztPrice] });
+    const nullStatus = makeOffer({ id: 917, status: null, created_time: oldCreated, params: [kztPrice] });
+    const blankStatus = makeOffer({ id: 918, status: "  ", created_time: oldCreated, params: [kztPrice] });
+    const noCurrency = makeOffer({
+      id: 919,
+      created_time: oldCreated,
+      params: [{ key: "price", value: { value: 50000 } }]
+    });
+    const blankCurrency = makeOffer({
+      id: 920,
+      created_time: oldCreated,
+      params: [{ key: "price", value: { value: 50000, currency: "   " } }]
+    });
+    const batch = parseOlxApiBatch(
+      { data: [accepted, noStatus, nullStatus, blankStatus, noCurrency, blankCurrency], metadata: { source: { organic: [0, 1, 2, 3, 4, 5] } } },
+      NOW,
+      { queryMode: true, maxAgeHours: null }
+    );
+    expect(batch.offers.map((o) => o.externalId)).toEqual(["915"]);
+    expect(batch.skipped).toEqual({ stale: 0, noPrice: 0, invalid: 0, inactive: 3, currency: 2 });
+
+    // В телефонной ленте отсутствие статуса/валюты по-прежнему трактуется совместимо (KZT).
+    const compat = parseOlxApiBatch(
+      {
+        data: [
+          makeOffer({
+            id: 921,
+            created_time: new Date(NOW - 60_000).toISOString(),
+            status: undefined,
+            params: [{ key: "price", value: { value: 50000 } }]
+          })
+        ],
+        metadata: { source: { organic: [0] } }
+      },
+      NOW
+    );
+    expect(compat.offers).toHaveLength(1);
+    expect(compat.offers[0].currency).toBe("KZT");
+  });
+
+  it("query-режим всё ещё отбрасывает неактивные, без цены и в чужой валюте; категория по умолчанию other", () => {
+    const base = {
+      created_time: new Date(NOW - 100 * 24 * 3600 * 1000).toISOString(),
+      category: undefined
+    };
+    const ok = makeOffer({ id: 911, title: "Велосипед горный", params: [{ key: "price", value: { value: 50000, currency: "KZT" } }], ...base });
+    const inactive = makeOffer({ id: 912, status: "removed", ...base });
+    const noPrice = makeOffer({ id: 913, params: [{ key: "price", value: { value: 0, currency: "KZT", label: "0" } }], ...base });
+    const usd = makeOffer({ id: 914, params: [{ key: "price", value: { value: 100, currency: "USD" } }], ...base });
+    const batch = parseOlxApiBatch(
+      { data: [ok, inactive, noPrice, usd], metadata: { source: { organic: [0, 1, 2, 3] } } },
+      NOW,
+      { queryMode: true, maxAgeHours: null }
+    );
+    expect(batch.offers).toHaveLength(1);
+    expect(batch.offers[0].category).toBe("other");
+    expect(batch.skipped).toEqual({ stale: 0, noPrice: 1, invalid: 0, inactive: 1, currency: 1 });
+  });
+
+  it("fetchQueryListings снимает category_id из настроенного OLX_API_URL и разбирает старые лоты", async () => {
+    const old = makeOffer({
+      id: 921,
+      title: "Ноутбук Lenovo IdeaPad 3",
+      created_time: new Date(NOW - 90 * 24 * 3600 * 1000).toISOString(),
+      category: { type: "electronics" }
+    });
+    const fetchMock = vi.fn(async () => jsonResponse(singleOrganic(old)));
+    const adapter = new OlxKzAdapter({
+      apiUrl: `${API}?category_id=85&custom=1`,
+      limit: 50,
+      categoryId: 85,
+      fetchImpl: fetchMock
+    });
+    const batch = await adapter.fetchQueryListings("ноутбук", NOW);
+    expect(batch.offers).toHaveLength(1);
+    const [url] = fetchMock.mock.calls[0] as unknown as [string];
+    const parsedUrl = new URL(url);
+    expect(parsedUrl.searchParams.get("query")).toBe("ноутбук");
+    expect(parsedUrl.searchParams.has("category_id")).toBe(false);
+    expect(parsedUrl.searchParams.get("custom")).toBe("1");
+  });
+});
+
 describe("pollOlxOnce: частичные обходы и журнал", () => {
   function memoryDb(): Db {
     return openDb(":memory:");
@@ -473,6 +612,203 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
     const count = Number((db.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n);
     expect(count).toBe(2);
     db.close();
+  });
+
+  it("перенесённый из истории лот не воскрешается телефонной лентой", async () => {
+    const db = memoryDb();
+    const offer = makeOffer({ id: 308 });
+    const { fetchImpl } = plannedFetch(() => jsonResponse(singleOrganic(offer)));
+    const adapter = makeAdapter(fetchImpl);
+    const first = await pollOlxOnce(db, adapter, { now: NOW, pages: 1, silent: true });
+    expect(first.inserted).toBe(1);
+    db.exec("DELETE FROM alerts; DELETE FROM notifications; DELETE FROM listings;");
+    const second = await pollOlxOnce(db, adapter, { now: NOW + 1000, pages: 1, silent: true });
+    expect(second.inserted).toBe(0);
+    const n = Number((db.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n);
+    expect(n).toBe(0);
+    db.close();
+  });
+
+  it("телефонная лента дополняет generic-лот из query-поиска: id/избранное/статус/алерты сохранены, уведомление объединено", async () => {
+    const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+    const prevChat = process.env.TELEGRAM_CHAT_ID;
+    process.env.TELEGRAM_BOT_TOKEN = "test-token";
+    process.env.TELEGRAM_CHAT_ID = "test-chat";
+    const db = memoryDb();
+    try {
+      // Произвольный поиск «iphone» (без модели) сохраняет телефон как generic-лот и ставит уведомление.
+      db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)").run(
+        "iphone",
+        JSON.stringify(parseQuery("iphone")),
+        NOW
+      );
+      const genericOffer = makeOffer({
+        id: 951,
+        title: "Телефон iPhone 13 128GB",
+        description: "<p>Состояние хорошее, всё работает</p>",
+        created_time: new Date(NOW - 120 * 24 * 3600 * 1000).toISOString(),
+        params: [{ key: "price", value: { value: 200000, currency: "KZT" } }]
+      });
+      const queryAdapter = new OlxKzAdapter({
+        apiUrl: API,
+        fetchImpl: async () => jsonResponse(singleOrganic(genericOffer))
+      });
+      const qres = await checkQueryWatchlists(db, queryAdapter, { now: NOW, queue: true });
+      expect(qres).toMatchObject({ status: "ok", inserted: 1, matched: 1 });
+
+      const before = db
+        .prepare("SELECT id, caught_at, favorite, status, model_key, valuation_json FROM listings")
+        .get() as unknown as {
+        id: string;
+        caught_at: number;
+        favorite: number;
+        status: string;
+        model_key: string | null;
+        valuation_json: string;
+      };
+      expect(before.model_key).toBeNull();
+      expect((JSON.parse(before.valuation_json) as { method: string }).method).toBe("none");
+      db.prepare("UPDATE listings SET favorite = 1, status = 'contacted' WHERE id = ?").run(before.id);
+      const alertBefore = db
+        .prepare("SELECT id, listing_id, watchlist_id, created_at FROM alerts ORDER BY id")
+        .all() as unknown as { id: number; listing_id: string; watchlist_id: number; created_at: number }[];
+      expect(alertBefore).toHaveLength(1);
+
+      db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)").run(
+        "iphone 13 128",
+        JSON.stringify(parseQuery("iphone 13 128")),
+        NOW
+      );
+      const phoneOffer = makeOffer({
+        id: 951,
+        title: "iPhone 13 128GB",
+        description: "<p>Состояние хорошее, без дефектов</p>",
+        created_time: new Date(NOW - 60_000).toISOString()
+      });
+      const phoneAdapter = new OlxKzAdapter({
+        apiUrl: API,
+        fetchImpl: async () => jsonResponse(singleOrganic(phoneOffer))
+      });
+      const res = await pollOlxOnce(db, phoneAdapter, { now: NOW + 1000, pages: 1 });
+      expect(res).toMatchObject({ status: "ok", inserted: 0, alerts: 1 });
+
+      expect(Number((db.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n)).toBe(1);
+      const after = db
+        .prepare(
+          "SELECT id, caught_at, favorite, status, model_key, model_name, brand, storage_gb, ram_gb, valuation_json, phone_processed_at FROM listings"
+        )
+        .get() as unknown as {
+        id: string;
+        caught_at: number;
+        favorite: number;
+        status: string;
+        model_key: string | null;
+        model_name: string | null;
+        brand: string | null;
+        storage_gb: number | null;
+        ram_gb: number | null;
+        valuation_json: string;
+        phone_processed_at: number | null;
+      };
+      expect(after.id).toBe(before.id);
+      expect(after.caught_at).toBe(before.caught_at);
+      expect(after.favorite).toBe(1);
+      expect(after.status).toBe("contacted");
+      expect(after.model_key).toBe("iphone-13");
+      expect(after.model_name).toBe("iPhone 13");
+      expect(after.brand).toBe("Apple");
+      expect(after.storage_gb).toBe(128);
+      expect(after.ram_gb).toBeNull();
+      const valuation = JSON.parse(after.valuation_json) as { method: string; verdict: string; marketEstimate: number | null };
+      expect(valuation.method).not.toBe("none");
+      expect(valuation.verdict).not.toBe("unknown");
+      expect(valuation.marketEstimate).not.toBeNull();
+      expect(after.phone_processed_at).not.toBeNull();
+
+      const alertsAfter = db
+        .prepare("SELECT id, listing_id, watchlist_id, created_at FROM alerts ORDER BY id")
+        .all() as unknown as { id: number; listing_id: string; watchlist_id: number; created_at: number }[];
+      expect(alertsAfter).toHaveLength(2);
+      expect(alertsAfter[0]).toEqual(alertBefore[0]);
+      expect(alertsAfter[1]).toMatchObject({ listing_id: before.id, watchlist_id: 2, created_at: NOW + 1000 });
+
+      const notifs = db
+        .prepare("SELECT dedupe_key, listing_id, status, watchlist_ids FROM notifications")
+        .all() as unknown as { dedupe_key: string; listing_id: string; status: string; watchlist_ids: string }[];
+      expect(notifs).toHaveLength(1);
+      expect(notifs[0]).toMatchObject({ dedupe_key: before.id, listing_id: before.id, status: "pending" });
+      expect(JSON.parse(notifs[0].watchlist_ids)).toEqual([1, 2]);
+
+      // Повторный опрос идемпотентен: дублей лота, алертов и уведомлений нет.
+      const again = await pollOlxOnce(db, phoneAdapter, { now: NOW + 2000, pages: 1 });
+      expect(again).toMatchObject({ status: "ok", inserted: 0, alerts: 0 });
+      expect(Number((db.prepare("SELECT COUNT(*) AS n FROM alerts").get() as { n: number }).n)).toBe(2);
+      expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(1);
+    } finally {
+      if (prevToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      if (prevChat === undefined) delete process.env.TELEGRAM_CHAT_ID;
+      else process.env.TELEGRAM_CHAT_ID = prevChat;
+      db.close();
+    }
+  });
+
+  it("обогащение generic-лота не дублирует уже отправленное уведомление, но алерт новому телефонному поиску создаёт", async () => {
+    const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+    const prevChat = process.env.TELEGRAM_CHAT_ID;
+    process.env.TELEGRAM_BOT_TOKEN = "test-token";
+    process.env.TELEGRAM_CHAT_ID = "test-chat";
+    const db = memoryDb();
+    try {
+      db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)").run(
+        "iphone",
+        JSON.stringify(parseQuery("iphone")),
+        NOW
+      );
+      const genericOffer = makeOffer({
+        id: 952,
+        title: "Телефон iPhone 13 128GB",
+        description: "<p>Состояние хорошее, всё работает</p>",
+        created_time: new Date(NOW - 120 * 24 * 3600 * 1000).toISOString(),
+        params: [{ key: "price", value: { value: 200000, currency: "KZT" } }]
+      });
+      const queryAdapter = new OlxKzAdapter({
+        apiUrl: API,
+        fetchImpl: async () => jsonResponse(singleOrganic(genericOffer))
+      });
+      await checkQueryWatchlists(db, queryAdapter, { now: NOW, queue: true });
+      db.prepare("UPDATE notifications SET status = 'sent', sent_at = ?").run(NOW);
+      db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)").run(
+        "iphone 13 128",
+        JSON.stringify(parseQuery("iphone 13 128")),
+        NOW
+      );
+      const phoneOffer = makeOffer({ id: 952, created_time: new Date(NOW - 60_000).toISOString() });
+      const phoneAdapter = new OlxKzAdapter({
+        apiUrl: API,
+        fetchImpl: async () => jsonResponse(singleOrganic(phoneOffer))
+      });
+      const res = await pollOlxOnce(db, phoneAdapter, { now: NOW + 1000, pages: 1 });
+      expect(res).toMatchObject({ status: "ok", inserted: 0, alerts: 1 });
+      const notifs = db
+        .prepare("SELECT listing_id, status, watchlist_ids FROM notifications")
+        .all() as unknown as { listing_id: string; status: string; watchlist_ids: string }[];
+      expect(notifs).toHaveLength(1);
+      expect(notifs[0].status).toBe("sent");
+      expect(JSON.parse(notifs[0].watchlist_ids)).toEqual([1]);
+      const alerts = db
+        .prepare("SELECT watchlist_id FROM alerts ORDER BY watchlist_id")
+        .all() as unknown as { watchlist_id: number }[];
+      expect(alerts.map((a) => a.watchlist_id)).toEqual([1, 2]);
+      const row = db.prepare("SELECT model_key FROM listings").get() as unknown as { model_key: string | null };
+      expect(row.model_key).toBe("iphone-13");
+    } finally {
+      if (prevToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      if (prevChat === undefined) delete process.env.TELEGRAM_CHAT_ID;
+      else process.env.TELEGRAM_CHAT_ID = prevChat;
+      db.close();
+    }
   });
 
   it("повторный опрос не дублирует уже сохранённые объявления", async () => {

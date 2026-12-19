@@ -12,7 +12,8 @@ import {
   timeAgo,
   toSec
 } from "../lib/format";
-import { CONFIDENCE_LABEL, SEVERITY_LABEL, STATUS_LABEL, conditionLabel } from "../lib/labels";
+import { CONFIDENCE_LABEL, SEVERITY_LABEL, STATUS_LABEL, categoryLabel, conditionLabel } from "../lib/labels";
+import { openOlxListing } from "../lib/olx";
 import { VerdictBadge } from "./ui";
 
 const STATUSES: ListingStatus[] = ["new", "contacted", "bought", "declined"];
@@ -90,6 +91,9 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
               {l.storageGb ? ` · ${l.storageGb} ГБ` : ""}
             </span>
           )}
+          {l.category && l.category !== "phones" && (
+            <span className="chip chip--cat">{categoryLabel(l.category)}</span>
+          )}
           <span className="chip">{conditionLabel(l.condition)}</span>
           {v?.signals.batteryPct != null && <span className="chip">АКБ {v.signals.batteryPct}%</span>}
           <span className="chip chip--time">
@@ -105,14 +109,31 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
         </div>
         <div className="insp__verdict">
           <VerdictBadge verdict={l.verdict} discountPct={l.discountPct} />
-          {l.discountPct != null && (
+          {l.discountPct != null ? (
             <span className="insp__delta">
               {formatDiscountToMarket(l.discountPct)}
               {l.discountAbs != null && l.discountAbs > 0 ? ` · выгода ${formatTenge(l.discountAbs)}` : ""}
             </span>
-          )}
+          ) : l.verdict === "unknown" ? (
+            <span className="insp__delta">Без рыночной оценки</span>
+          ) : null}
         </div>
       </div>
+
+      {l.source === "olx" && (
+        <div className="insp__open">
+          <button
+            type="button"
+            className="btn btn--primary insp__olx"
+            onClick={() => {
+              openOlxListing(l.url);
+            }}
+          >
+            <ExternalLink size={14} aria-hidden="true" /> Открыть на OLX
+          </button>
+          <span className="mono-note">Откроется в браузере · 2× клик по строке ленты или Ctrl+Enter</span>
+        </div>
+      )}
 
       {hasMarket ? (
         <div className="range">
@@ -140,7 +161,11 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
           </div>
         </div>
       ) : (
-        <div className="range range--empty mono">Оценка рынка недоступна: модель не распознана или нет данных</div>
+        <div className="range range--empty mono">
+          {l.category !== "phones"
+            ? "Оценка рынка недоступна: пульт сравнивает с рынком только телефоны из каталога, этот лот показан по вашему поиску."
+            : "Оценка рынка недоступна: модель не распознана или нет данных"}
+        </div>
       )}
 
       <div className="insp__strip screen">
@@ -243,8 +268,9 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
             </dl>
             {v.method === "none" && (
               <p className="tech__note">
-                Модель не распознана, поэтому рыночная оценка, диапазон и уверенность не рассчитываются. Проверьте лот
-                вручную.
+                {l.category !== "phones"
+                  ? "Товар не из каталога телефонов: пульт не сравнивает его с рынком, поэтому оценка, диапазон и уверенность не рассчитываются. Лот показан по вашему поиску — проверьте его вручную."
+                  : "Модель не распознана, поэтому рыночная оценка, диапазон и уверенность не рассчитываются. Проверьте лот вручную."}
               </p>
             )}
             {v.method === "prior" && (
@@ -281,9 +307,13 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
             </dd>
           </div>
           <div>
+            <dt>Категория</dt>
+            <dd>{categoryLabel(l.category)}</dd>
+          </div>
+          <div>
             <dt>Модель</dt>
             <dd>
-              {l.modelName ?? "не распознана"}
+              {l.modelName ?? (l.category !== "phones" ? "не применимо — не телефон" : "не распознана")}
               {l.storageGb ? ` · ${l.storageGb} ГБ` : ""}
               {l.ramGb ? ` · ${l.ramGb}/${l.storageGb} ГБ` : ""}
               {l.color ? ` · ${l.color}` : ""}
