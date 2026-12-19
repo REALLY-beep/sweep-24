@@ -293,9 +293,9 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
   const watchlistsActive = Number((db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE active = 1").get() as { n: number }).n);
 
   // В статистику перехвата попадают только пригодные замеры: обычный категорийный опрос
-  // с валидным refreshed_at. Backfill, query-лоты и legacy-записи (null) исключаются.
+  // с валидным refreshed_at. Backfill, query-лоты, legacy-записи и неизвестные виды исключаются.
   const latencies = rows
-    .filter((r) => r.discovery_kind !== "backfill" && isUsableLatency(r.discovery_latency_ms))
+    .filter((r) => r.discovery_kind === "category" && isUsableLatency(r.discovery_latency_ms))
     .map((r) => r.discovery_latency_ms as number)
     .sort((a, b) => a - b);
   const avgLatencySec = latencies.length ? latencies.reduce((s, v) => s + v, 0) / latencies.length / 1000 : null;
@@ -406,18 +406,25 @@ export const MAX_WATCHLISTS = 40;
 export const MAX_WATCHLIST_QUERY_LENGTH = 240;
 export const MAX_WATCHLIST_NAME_LENGTH = 80;
 
+/** Нормализация названия поиска: схлопнуть пробелы и обрезать края; пустое → null. */
+export function normalizeWatchlistName(raw: string): string | null {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  return clean.length > 0 ? clean : null;
+}
+
 /** Проверка названия поиска: пустая строка/null — без названия (показывается query). */
 export function validateWatchlistName(
   raw: unknown
 ): { ok: true; clean: string | null } | { ok: false; error: string } {
   if (raw === null || raw === undefined) return { ok: true, clean: null };
   if (typeof raw !== "string") return { ok: false, error: "Поле name должно быть строкой" };
-  if (raw.length > MAX_WATCHLIST_NAME_LENGTH) {
+  // Лимит проверяем после схлопывания пробелов: «  имя  » с лишними пробелами не должно отклоняться
+  const clean = normalizeWatchlistName(raw);
+  if (clean != null && clean.length > MAX_WATCHLIST_NAME_LENGTH) {
     return { ok: false, error: `Название длиннее ${MAX_WATCHLIST_NAME_LENGTH} символов` };
   }
-  const clean = raw.replace(/\s+/g, " ").trim();
-  if (/^\[object [a-z]+\]$/i.test(clean)) return { ok: false, error: "Некорректное название поиска" };
-  return { ok: true, clean: clean.length > 0 ? clean : null };
+  if (clean != null && /^\[object [a-z]+\]$/i.test(clean)) return { ok: false, error: "Некорректное название поиска" };
+  return { ok: true, clean };
 }
 
 /** Общая проверка текста поиска для предпросмотра (/api/parse) и создания (/api/watchlists). */
@@ -543,7 +550,9 @@ export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch): bool
   const sets: string[] = [];
   const args: (number | string | null)[] = [];
   if (patch.name !== undefined) {
-    const cleanName = patch.name == null ? null : patch.name.replace(/\s+/g, " ").trim() || null;
+    // Верхнеуровневая валидация длины и типа выполняется в validateWatchlistName (app.ts);
+    // здесь достаточно нормализации, общей с createWatchlist.
+    const cleanName = patch.name == null ? null : normalizeWatchlistName(patch.name);
     sets.push("name = ?");
     args.push(cleanName);
   }
@@ -632,7 +641,7 @@ export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Da
       city.deals++;
       deals24h++;
     }
-    if (r.discovery_kind !== "backfill" && isUsableLatency(r.discovery_latency_ms)) {
+    if (r.discovery_kind === "category" && isUsableLatency(r.discovery_latency_ms)) {
       const latency = r.discovery_latency_ms as number;
       city.latSum += latency;
       city.latCount++;

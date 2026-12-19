@@ -4,9 +4,9 @@ export function normalizePriceInput(value: string): string {
   return value.replace(/\D/g, "").slice(0, 15);
 }
 
-/** Число для query-параметра minPrice/maxPrice: пустая строка — фильтр выключен. */
+/** Число для query-параметра minPrice/maxPrice: пустая строка и не цифры — фильтр выключен. */
 export function priceParam(value: string): number | undefined {
-  if (value === "") return undefined;
+  if (!/^\d+$/.test(value)) return undefined;
   const n = Number(value);
   return Number.isFinite(n) ? n : undefined;
 }

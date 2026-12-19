@@ -5,12 +5,27 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4] — 2026-12-19
+
+### Fixed
+
+- **Discovery-latency statistics only count ordinary category polls:** `/api/stats` and `/api/coverage` now require `discovery_kind === "category"` before accepting a `discovery_latency_ms` sample, so `query`, `backfill`, legacy or unknown rows cannot leak into `avgLatencySec`/`p95LatencySec`/`latencySampleCount` even if they carry a non-null measurement.
+- **Search-name validation:** the 80-character limit is checked after whitespace collapsing and trimming, so a valid name padded with spaces is accepted; `updateWatchlist` reuses the shared `normalizeWatchlistName` helper.
+- **Consistent per-page detection time:** for second and later feed pages, `phone_processed_at`, alert timestamps (`alerts.created_at`) and comparable selection use that page's response time (`detectedAt`) instead of the sweep start; generic-lot enrichment by the phone feed also stamps processing and alerts with the phone page's response time while keeping the first `caught_at`, latency and diagnostics intact.
+- **Frontend helpers:** `priceParam` ignores whitespace-only, negative and non-digit strings instead of coercing whitespace to `0`, and `formatDurationMs` rounds to tenths before choosing the unit, so `59 950 ms` is shown as «1 мин 0 с» rather than «60.0 с».
+- **Docs corrections for 0.7.3:** the release notes now state that renaming is available through `PATCH /api/watchlists/:id`, that keywords are shown on search cards and as an inspector tooltip when they differ from the name, and that price filters participate in reset and the «СБРОС» button visibility (not a numeric counter).
+- **Tests:** extended existing regressions for category-only latency samples (a `query` row with a numeric measurement is excluded), padded valid names, second-page `phone_processed_at`, whitespace-only `priceParam` input and 59.95-second rounding. The suite remains **305 tests in 24 files**.
+
+### Changed
+
+- Version bumped to 0.7.4 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.7.4-win32-x64.zip`.
+
 ## [0.7.3] — 2026-12-19
 
 ### Added
 
-- **Search names (watchlists):** the «Мои поиски» create form now has an optional «НАЗВАНИЕ ПОИСКА» field above the «КЛЮЧЕВЫЕ СЛОВА» field. `watchlists.name` is a nullable, auto-migrated column; `POST /api/watchlists` and `PATCH /api/watchlists/:id` accept `name` (trimmed and whitespace-collapsed, up to 80 characters; blank/`null` resets to the keywords), and `WatchlistDTO.name`, `ListingDetailDTO.matchedWatchlists[].name` and `AlertDTO.watchlistName` expose the display name with a fallback to `query`. Search cards, alerts, inspector match chips and the feed search label show the name, and the keywords are shown additionally when they differ.
-- **Minimum price filter in the feed:** `GET /api/listings` accepts `minPrice` (0…1e15, combinable with `maxPrice`; invalid, duplicate or negative values return `400`), and the feed toolbar has «ЦЕНА ОТ» / «ДО» numeric inputs (digits only, up to 15 digits) that take part in reset and the active-filter counter.
+- **Search names (watchlists):** the «Мои поиски» create form now has an optional «НАЗВАНИЕ ПОИСКА» field above the «КЛЮЧЕВЫЕ СЛОВА» field. `watchlists.name` is a nullable, auto-migrated column; `POST /api/watchlists` and `PATCH /api/watchlists/:id` accept `name` (trimmed and whitespace-collapsed, up to 80 characters; blank/`null` resets to the keywords), and `WatchlistDTO.name`, `ListingDetailDTO.matchedWatchlists[].name` and `AlertDTO.watchlistName` expose the display name with a fallback to `query`. Search cards, alerts, inspector match chips and the feed search label show the name; search cards also list the keywords when they differ from the name, and inspector chips show them as a tooltip.
+- **Minimum price filter in the feed:** `GET /api/listings` accepts `minPrice` (0…1e15, combinable with `maxPrice`; invalid, duplicate or negative values return `400`), and the feed toolbar has «ЦЕНА ОТ» / «ДО» numeric inputs (digits only, up to 15 digits) that take part in reset and make the «СБРОС» button appear when filters are active.
 - **Discovery latency diagnostics:** nullable `listings.refreshed_at`, `discovery_latency_ms` and `discovery_kind` (`category` | `query` | `backfill`) columns (auto-migrated for existing databases) and matching `refreshedAt`, `discoveryLatencyMs`, `discoveryKind` fields in listing DTOs, plus `StatsDTO.latencySampleCount`. Ordinary category polls store OLX `last_refresh_time` and measure the delay from the listing refresh on OLX to detection (`caught_at − refreshedAt`); future, zero or invalid refresh times give `null` instead of a false measurement. The startup two-page sweep is tagged `backfill`, and generic lots from arbitrary text queries are tagged `query` with no discovery measurement.
 
 ### Changed

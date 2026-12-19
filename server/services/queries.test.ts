@@ -11,6 +11,7 @@ import {
   getListingDetail,
   getStats,
   getWatchlists,
+  normalizeWatchlistName,
   searchListings,
   setWatchlistActive,
   updateWatchlist,
@@ -471,7 +472,15 @@ describe("поиск по ленте", () => {
       ok: true,
       clean: "а".repeat(MAX_WATCHLIST_NAME_LENGTH)
     });
+    // Лимит считается после схлопывания пробелов: валидные 80 символов с запасом пробелов проходят
+    expect(validateWatchlistName(`  ${"а".repeat(MAX_WATCHLIST_NAME_LENGTH)}  `)).toEqual({
+      ok: true,
+      clean: "а".repeat(MAX_WATCHLIST_NAME_LENGTH)
+    });
     expect(validateWatchlistName("а".repeat(MAX_WATCHLIST_NAME_LENGTH + 1))).toMatchObject({ ok: false });
+    expect(validateWatchlistName("а".repeat(MAX_WATCHLIST_NAME_LENGTH) + " б")).toMatchObject({ ok: false });
+    expect(normalizeWatchlistName("  Мой   поиск ")).toBe("Мой поиск");
+    expect(normalizeWatchlistName("   ")).toBeNull();
     for (const bad of [42, true, ["x"], { toString: "x" }, "[object Object]"]) {
       expect(validateWatchlistName(bad), JSON.stringify(bad)).toMatchObject({ ok: false });
     }
@@ -594,8 +603,8 @@ describe("перехват после обновления OLX: статисти
     // category с валидным замером: 4 с и 0 с
     insertCustomListing(db, { ...created, id: "cat-1", city: "Алматы", refreshedAt: caught - 4000, discoveryLatencyMs: 4000, discoveryKind: "category" });
     insertCustomListing(db, { ...created, id: "cat-2", city: "Алматы", refreshedAt: caught, discoveryLatencyMs: 0, discoveryKind: "category" });
-    // query-лот: перехват после обновления не измеряется
-    insertCustomListing(db, { ...created, id: "query-lot", city: "Шымкент", refreshedAt: caught - 60_000, discoveryLatencyMs: null, discoveryKind: "query", latencyMs: 1000 });
+    // query-лот: даже с числом в discovery_latency_ms не попадает в статистику перехвата
+    insertCustomListing(db, { ...created, id: "query-lot", city: "Шымкент", refreshedAt: caught - 60_000, discoveryLatencyMs: 1000, discoveryKind: "query", latencyMs: 1000 });
     // backfill: даже с числом не попадает в статистику
     insertCustomListing(db, { ...created, id: "backfill-lot", city: "Астана", refreshedAt: caught - 2000, discoveryLatencyMs: 2000, discoveryKind: "backfill" });
     // legacy-запись: discovery-поля null, старый latency_ms не используется

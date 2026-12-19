@@ -1037,7 +1037,7 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
     }
     const rows = db
       .prepare(
-        "SELECT external_id, caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind FROM listings ORDER BY external_id"
+        "SELECT external_id, caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind, phone_processed_at FROM listings ORDER BY external_id"
       )
       .all() as unknown as {
       external_id: string;
@@ -1046,6 +1046,7 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
       refreshed_at: number | null;
       discovery_latency_ms: number | null;
       discovery_kind: string | null;
+      phone_processed_at: number | null;
     }[];
     expect(rows).toEqual([
       {
@@ -1054,7 +1055,8 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
         latency_ms: 123_000,
         refreshed_at: NOW - 50_000,
         discovery_latency_ms: 53_000,
-        discovery_kind: "category"
+        discovery_kind: "category",
+        phone_processed_at: NOW + 3000
       },
       {
         external_id: "406",
@@ -1062,7 +1064,8 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
         latency_ms: 67_000,
         refreshed_at: NOW - 40_000,
         discovery_latency_ms: 47_000,
-        discovery_kind: "category"
+        discovery_kind: "category",
+        phone_processed_at: NOW + 7000
       }
     ]);
     db.close();

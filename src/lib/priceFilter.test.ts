@@ -13,6 +13,9 @@ describe("ценовые фильтры ленты", () => {
 
   it("пустая строка выключает фильтр, цифры превращаются в число", () => {
     expect(priceParam("")).toBeUndefined();
+    expect(priceParam("   ")).toBeUndefined();
+    expect(priceParam("12abc")).toBeUndefined();
+    expect(priceParam("-5")).toBeUndefined();
     expect(priceParam("0")).toBe(0);
     expect(priceParam("150000")).toBe(150000);
     expect(priceParam("999999999999999")).toBe(999999999999999);

@@ -5,7 +5,7 @@
 [![CI](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Node](https://img.shields.io/badge/node-%3E%3D24-black)
-![Version](https://img.shields.io/badge/version-0.7.3-black)
+![Version](https://img.shields.io/badge/version-0.7.4-black)
 
 **Русская версия:** [README.ru.md](README.ru.md)
 
@@ -29,7 +29,7 @@ SWEEP (24) is an open-source listing monitor for OLX.kz: a Windows desktop app a
 | **Soft auto-update** | Desktop only: checks the latest stable GitHub release, downloads the portable ZIP with progress and cancel, verifies SHA-256, extracts to a staging folder, switches the app folder on restart and confirms startup; rolls back the previous version and database snapshot automatically on failure. The web version only shows update availability and a GitHub link. | «Статус работы» → Updates |
 | **Valuation** | Phone market estimate from a model/storage/condition prior blended with the median of comparable lots, adjusted for battery health and completeness. The inspector explains every step, the range and confidence. Non-phone query lots get an honest «БЕЗ ОЦЕНКИ» verdict without a numeric market estimate. | Lot inspector |
 | **Risk flags** | Six flags (`too_cheap`, `prepay`, `no_photo`, `new_seller`, `damage_text`, `no_model`) separate real deals from bait; a high-severity flag forces the "CHECK" verdict even for a huge discount. | Lot inspector |
-| **Natural-language searches** | Plain phrases like "айфон 13 pro до 270к не битый" or "pixel 8a Шымкент" become structured phone filters: model, storage, budget, city, conditions. Each search can have its own name (field above the keywords, up to 80 characters; without a name the keywords are shown) and can be renamed. Queries without a recognized phone model — "ноутбук ASUS Vivobook 16 до 250к", "playstation 5" — run as OLX text queries across arbitrary goods (no category restriction, older offers allowed), are matched locally and saved as generic lots with category metadata. The parse preview is shown before saving; creating a search checks OLX immediately and reports `matched`. Each search can mute external notifications and set its own discount threshold. | `/console/watchlists` |
+| **Natural-language searches** | Plain phrases like "айфон 13 pro до 270к не битый" or "pixel 8a Шымкент" become structured phone filters: model, storage, budget, city, conditions. Each search can have its own name (field above the keywords, up to 80 characters; without a name the keywords are shown) and can be renamed via `PATCH /api/watchlists/:id`. Queries without a recognized phone model — "ноутбук ASUS Vivobook 16 до 250к", "playstation 5" — run as OLX text queries across arbitrary goods (no category restriction, older offers allowed), are matched locally and saved as generic lots with category metadata. The parse preview is shown before saving; creating a search checks OLX immediately and reports `matched`. Each search can mute external notifications and set its own discount threshold. | `/console/watchlists` |
 | **Alerts** | Matches with active searches always go to the in-app alert log and feed; when Telegram is configured, notifications for genuinely new lots go through the queue. Discovery backfill/creation checks and alerts for an existing lot newly matching a search stay in-app only. | `/console/watchlists`, `/console` |
 | **Notifications** | Telegram queue in SQLite: "instant" and "digest" modes (15–1440 min, up to 10 signals per message), priorities 1–3, quiet hours crossing midnight, global and per-search discount thresholds, up to 5 attempts with 1 / 5 / 15 / 60 min pauses and `Retry-After` support, test delivery at most once per 30 s, channel/queue/last-error status. | `/console/settings` |
 | **Background & autostart** | Desktop app on Windows: background mode is on by default (missing/invalid settings still default to on; an explicit `background: false` is respected). `×` (close) and `—` (minimize) hide the console to the system tray while the core, OLX.kz polling, query searches and notifications keep running; the first hide shows a one-time hint. The tray icon reopens the window and has an "Exit" item that fully quits; explicit exit and updates bypass hiding. Autostart at sign-in starts hidden in the tray when background mode is on. Settings live in `%APPDATA%\SWEEP 24\desktop-settings.json` (including the internal one-time hint flag). | `/console/settings` (desktop app) |
@@ -44,18 +44,18 @@ Catalog: **40 models × 10 brands** (Apple, Samsung, Xiaomi/Redmi/Poco, Google P
 
 Download the latest archive from [GitHub Releases](https://github.com/REALLY-beep/sweep-24/releases):
 
-- `SWEEP-24-0.7.3-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
-- `SWEEP-24-0.7.3-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
+- `SWEEP-24-0.7.4-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
+- `SWEEP-24-0.7.4-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
 
-The ZIP is built and checked by the Release workflow on Windows (tag push `v0.7.3`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
+The ZIP is built and checked by the Release workflow on Windows (tag push `v0.7.4`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
 
 Verify and run on Windows (PowerShell):
 
 ```powershell
-((Get-Content .\SWEEP-24-0.7.3-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
-  if ((Get-FileHash .\SWEEP-24-0.7.3-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
+((Get-Content .\SWEEP-24-0.7.4-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
+  if ((Get-FileHash .\SWEEP-24-0.7.4-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
 }
-Expand-Archive .\SWEEP-24-0.7.3-win32-x64.zip -DestinationPath .\SWEEP-24
+Expand-Archive .\SWEEP-24-0.7.4-win32-x64.zip -DestinationPath .\SWEEP-24
 .\SWEEP-24\SWEEP-24.exe
 ```
 

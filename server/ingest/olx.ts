@@ -928,21 +928,21 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
 
     for (const r of merged) {
       const existing = existsStmt.get(r.externalId) as ListingRow | undefined;
+      const detectedAt = detectedAtByExternal.get(r.externalId) ?? now;
       if (existing) {
         // Раньше этот лот мог попасть в базу через произвольный поиск как generic:
         // телефонная лента дополняет его атрибутами и оценкой, не создавая дубль.
         if (needsPhoneEnrichment(existing)) {
-          alerts += enrichGenericPhoneListing(db, existing, r, now, !opts.silent);
+          alerts += enrichGenericPhoneListing(db, existing, r, detectedAt, !opts.silent);
         }
         continue;
       }
       // История переживает ретеншн: старый удалённый лот не воскрешаем как новый.
       if (seenStmt.get(r.externalId)) continue;
-      const detectedAt = detectedAtByExternal.get(r.externalId) ?? now;
       const latencyMs = Math.max(0, detectedAt - r.postedAt);
       const refreshedAt = validRefreshedAt(r.refreshedAt, detectedAt);
       const discoveryLatencyMs = computeDiscoveryLatencyMs(refreshedAt, detectedAt);
-      const comps = r.modelKey ? getComps(db, r.modelKey, "", now - COMPS_RETRO_MS, "olx") : [];
+      const comps = r.modelKey ? getComps(db, r.modelKey, "", detectedAt - COMPS_RETRO_MS, "olx") : [];
       const valuation = buildValuation(
         {
           modelKey: r.modelKey,
@@ -991,7 +991,7 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         discoveryLatencyMs,
         discoveryKind,
         isRepost: false,
-        phoneProcessedAt: now,
+        phoneProcessedAt: detectedAt,
         valuation
       };
       // Вставка лота, in-app алерты и запись в очередь уведомлений — одной
@@ -1013,7 +1013,7 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
             description: r.description,
             condition: r.condition
           },
-          now,
+          detectedAt,
           { queue: !opts.silent }
         );
       });

@@ -86,8 +86,10 @@ export function toSec(ms: number): string {
 /** Длительность человекочитаемо: «8.4 с», «13 мин 21 с», «2 ч 05 мин», «3 дн 4 ч» */
 export function formatDurationMs(ms: number | null | undefined): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
-  const totalSec = Math.floor(ms / 1000);
-  if (totalSec < 60) return `${(ms / 1000).toFixed(1)}${NBSP}с`;
+  // Округляем до десятых до выбора ветки, чтобы 59.95 с не превращались в «60.0 с»
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}${NBSP}с`;
+  const totalSec = Math.round(ms / 1000);
   const totalMin = Math.floor(totalSec / 60);
   if (totalMin < 60) return `${totalMin}${NBSP}мин ${totalSec % 60}${NBSP}с`;
   const h = Math.floor(totalMin / 60);
