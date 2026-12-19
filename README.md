@@ -5,7 +5,7 @@
 [![CI](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Node](https://img.shields.io/badge/node-%3E%3D24-black)
-![Version](https://img.shields.io/badge/version-0.7.1-black)
+![Version](https://img.shields.io/badge/version-0.7.2-black)
 
 **Русская версия:** [README.ru.md](README.ru.md)
 
@@ -44,18 +44,18 @@ Catalog: **40 models × 10 brands** (Apple, Samsung, Xiaomi/Redmi/Poco, Google P
 
 Download the latest archive from [GitHub Releases](https://github.com/REALLY-beep/sweep-24/releases):
 
-- `SWEEP-24-0.7.1-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
-- `SWEEP-24-0.7.1-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
+- `SWEEP-24-0.7.2-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
+- `SWEEP-24-0.7.2-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
 
-The ZIP is built and checked by the Release workflow on Windows (tag push `v0.7.1`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
+The ZIP is built and checked by the Release workflow on Windows (tag push `v0.7.2`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
 
 Verify and run on Windows (PowerShell):
 
 ```powershell
-((Get-Content .\SWEEP-24-0.7.1-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
-  if ((Get-FileHash .\SWEEP-24-0.7.1-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
+((Get-Content .\SWEEP-24-0.7.2-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
+  if ((Get-FileHash .\SWEEP-24-0.7.2-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
 }
-Expand-Archive .\SWEEP-24-0.7.1-win32-x64.zip -DestinationPath .\SWEEP-24
+Expand-Archive .\SWEEP-24-0.7.2-win32-x64.zip -DestinationPath .\SWEEP-24
 .\SWEEP-24\SWEEP-24.exe
 ```
 
@@ -125,7 +125,7 @@ npm run dev
 Starts the API/simulator on `127.0.0.1:8790` and Vite on `http://localhost:5173` with an `/api` proxy to `8790`.
 
 ```bash
-npm test        # 285 tests in 22 files (domain, ingest, API, query watch, runtime, notifications, scripts, capabilities/diagnostics/updates, desktop updater and PowerShell helper)
+npm test        # 287 tests in 22 files (domain, ingest, API, query watch, runtime, notifications, scripts, capabilities/diagnostics/updates, desktop updater and PowerShell helper)
 npm run inspect # summary of the demo database (SWEEP_DEMO_DB or data/sweep-demo.db); add -- --db <path> for another file
 ```
 
@@ -303,7 +303,7 @@ Copy `.env.example` to `.env`; the core reads the file on start and variables al
 
 ## Testing
 
-`npm test` runs **285 tests in 22 files** with Vitest (no network access, no live OLX):
+`npm test` runs **287 tests in 22 files** with Vitest (no network access, no live OLX):
 
 - `shared/notifications.test.ts` (7) — defaults and limits of notification settings, validation of partial patches (including a `null` threshold, digest range, `HH:MM`, rejection of equal quiet-hour start and end), resilient parsing of corrupted settings, quiet hours and midnight crossing, `nextQuietEnd`, the discount threshold with the `suspicious` bypass, priorities 1–3.
 - `server/domain/normalize.test.ts` (20) — typos, slang, "пм" = Pro Max, storage, price ranges (including mixed grouped/plain formats with an explicit currency and recognized model numbers), RAM/storage pairs (`8gb/128gb`, `8/256`), exclusion of model spans (`Samsung S24+ 256GB`, `iPhone 16/256`) and RAM-labelled capacities (`16 ГБ ОЗУ 256 ГБ`), multiple models, keywords, attribute extraction, `5G` vs GB, damage-text edge cases, Damerau–Levenshtein distance, preserved meaningful numbers for model-less queries (`playstation 5`, `Vivobook 16`), and non-phone context/Apple-brand checks preventing notebook numbers and MacBook/iPad/Watch/AirPods phrases from being parsed as iPhone models.
@@ -325,8 +325,8 @@ Copy `.env.example` to `.env`; the core reads the file on start and variables al
 - `server/services/updates.test.ts` (18) — strict stable `vX.Y.Z` version parsing and comparison, release asset URL allowlist, normalization of drafts/prereleases/foreign assets/invalid digests, HTTP 404/403/429/5xx and timeout errors, web update checker caching (30 min TTL, 10 s forced refresh gap, error TTL, request coalescing); web status never allows installation.
 - `server/app.status.test.ts` (8) — `GET /api/diagnostics`, `GET /api/access` and `GET /api/updates` integration tests: payload, default public beta access state (12 enabled capabilities out of 16) and explicit access/channel/version overrides, caching, `refresh` validation (`400` on invalid values), GitHub error handling without `500`, and absence of any install/download/apply HTTP endpoints (including `/api/access`).
 - `server/app.notifications.test.ts` (5) — Fastify integration tests: `GET /api/notifications` (defaults and status without Telegram), `PATCH /api/notifications/settings` (validation and persistence), `POST /api/notifications/test` (`409` without Telegram, `200` with delivery, `429` on a repeat within 30 s), `POST`/`PATCH /api/watchlists` with `notify` and `minDiscountPct` (including validation and an empty patch), and the shared channel status in `/api/stats`, `/api/coverage` and `/api/diagnostics`.
-- `desktop/updater.test.ts` (20) — pure updater helpers (versions, `.sha256` parsing, release normalization, prepared-app validation, user-file detection, support checks), update check/caching, download progress/cancel/size/checksum failures, transaction recovery (`ready`, `applying`, rolled-back and failed results) and, on Windows, a full check → download → prepare → apply → confirm cycle with the real PowerShell helper.
-- `desktop/apply-update.test.ts` (6, Windows only) — `Prepare` safely extracts a valid ZIP and rejects zip-slip, duplicate and ADS/colon entries and entry-count/ZIP-missing errors; `Switch` swaps folders, launches the new version, confirms startup, rolls back without confirmation while restoring the database snapshot and removing stale `-wal`/`-shm`, and refuses to run when the backup folder already exists.
+- `desktop/updater.test.ts` (21) — pure updater helpers (versions, `.sha256` parsing, release normalization, prepared-app validation, user-file detection, support checks, switch-launcher working directory), update check/caching, download progress/cancel/size/checksum failures, transaction recovery (`ready`, `applying`, rolled-back and failed results) and, on Windows, a full check → download → prepare → apply → confirm cycle with the real PowerShell helper, asserting both helper spawns use the updates folder as their working directory.
+- `desktop/apply-update.test.ts` (7, Windows only) — `Prepare` safely extracts a valid ZIP and rejects zip-slip, duplicate and ADS/colon entries and entry-count/ZIP-missing errors; `Switch` swaps folders, launches the new version, confirms startup (including when the helper starts with its working directory inside the install folder), rolls back without confirmation while restoring the database snapshot and removing stale `-wal`/`-shm`, and refuses to run when the backup folder already exists.
 
 CI runs typecheck, tests and production build on Ubuntu and Windows with Node 24 (the PowerShell helper tests run on Windows only). The Release workflow additionally validates that the tag matches the manifests and verifies the ZIP contents before publishing.
 
@@ -371,7 +371,7 @@ desktop/
   apply-update.ps1      PowerShell helper: safe ZIP extraction (Prepare) and folder switch/rollback (Switch)
   package.json          desktop app metadata (main: main.cjs)
   icon.ico              app icon (generated by scripts/make-icon.py)
-  *.test.ts             updater and PowerShell helper tests (26; helper tests run on Windows only)
+  *.test.ts             updater and PowerShell helper tests (28; helper tests run on Windows only)
   build/, dist/         generated by npm run desktop:build (ignored)
 scripts/
   build-desktop.mjs     esbuild bundle of the core into desktop/build/server.cjs + dist/ copy

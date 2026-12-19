@@ -28,16 +28,17 @@ afterEach(() => {
   }
 });
 
-function runPowerShellFile(scriptPath: string, args: string[], env?: NodeJS.ProcessEnv) {
+function runPowerShellFile(scriptPath: string, args: string[], env?: NodeJS.ProcessEnv, cwd?: string) {
   return spawnSync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath, ...args], {
     encoding: "utf8",
     timeout: 90_000,
-    env: env ?? process.env
+    env: env ?? process.env,
+    ...(cwd ? { cwd } : {})
   });
 }
 
-function runHelper(action: "Prepare" | "Switch", manifestPath: string, env?: NodeJS.ProcessEnv) {
-  return runPowerShellFile(HELPER, ["-Action", action, "-Manifest", manifestPath], env);
+function runHelper(action: "Prepare" | "Switch", manifestPath: string, env?: NodeJS.ProcessEnv, cwd?: string) {
+  return runPowerShellFile(HELPER, ["-Action", action, "-Manifest", manifestPath], env, cwd);
 }
 
 function readJson(file: string): any {
@@ -349,6 +350,19 @@ describe.runIf(process.platform === "win32")("apply-update.ps1: Switch", () => {
       expect(log).toContain("STAGE switched");
       expect(log).toContain("STAGE launched");
       expect(log).toContain("STAGE confirmed");
+    }
+  );
+
+  it(
+    "переключается, даже если помощник запущен с рабочим каталогом внутри папки установки",
+    { timeout: 45_000 },
+    () => {
+      const s = setupSwitch("confirm");
+      const res = runHelper("Switch", s.manifest, s.env, s.installDir);
+      expect(res.status, `stdout: ${res.stdout}\nstderr: ${res.stderr}`).toBe(0);
+      expect(readJson(s.resultFile)).toMatchObject({ id: "switch1", stage: "confirmed", ok: true });
+      expect(fs.readFileSync(path.join(s.installDir, "marker.txt"), "utf8")).toBe("new-version");
+      expect(fs.readFileSync(path.join(s.backupDir, "marker.txt"), "utf8")).toBe("old-version");
     }
   );
 

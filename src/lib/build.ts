@@ -6,7 +6,7 @@ export const APP_SLUG = "sweep-24";
 export const APP_SLOGAN = "Один обход — все лоты";
 export const REPO_URL = "https://github.com/REALLY-beep/sweep-24";
 
-export const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.7.1";
+export const APP_VERSION = typeof __APP_VERSION__ === "string" ? __APP_VERSION__ : "0.7.2";
 export const APP_CHANNEL = typeof __APP_CHANNEL__ === "string" ? __APP_CHANNEL__ : "public";
 
 /** Публичная сборка; метка personal используется только в личной версии разработчика. */

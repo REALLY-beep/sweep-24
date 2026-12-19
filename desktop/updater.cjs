@@ -265,12 +265,13 @@ function psSingleQuote(value) {
  * поднимает независимый скрытый помощник, который переживает выход приложения и
  * получает собственный рабочий каталог и окружение.
  */
-function buildSwitchLauncher(helperPath, manifestPath) {
+function buildSwitchLauncher(helperPath, manifestPath, workingDir) {
   const script = [
     `$helper = ${psSingleQuote(helperPath)}`,
     `$manifest = ${psSingleQuote(manifestPath)}`,
+    `$workDir = ${psSingleQuote(workingDir)}`,
     "$argList = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File', ('\"' + $helper + '\"'), '-Action', 'Switch', '-Manifest', ('\"' + $manifest + '\"'))",
-    "Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden | Out-Null"
+    "Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WorkingDirectory $workDir -WindowStyle Hidden | Out-Null"
   ].join("; ");
   return Buffer.from(script, "utf16le").toString("base64");
 }
@@ -577,6 +578,7 @@ function createUpdater(options) {
   const oldProcessTimeoutSec = options.oldProcessTimeoutSec ?? DEFAULT_OLD_PROCESS_TIMEOUT_SEC;
   const helperConfirmTimeoutMs = options.helperConfirmTimeoutMs ?? DEFAULT_HELPER_CONFIRM_TIMEOUT_MS;
   const confirmCleanupDelayMs = options.confirmCleanupDelayMs ?? DEFAULT_CONFIRM_CLEANUP_DELAY_MS;
+  const spawnImpl = options.spawnImpl ?? spawn;
 
   const updatesDir = path.join(userData, "updates");
   fs.mkdirSync(updatesDir, { recursive: true });
@@ -1023,7 +1025,13 @@ function createUpdater(options) {
         "-Manifest",
         manifestPath
       ];
-      const child = spawn(powershellPath, args, { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      // Не наследуем рабочий каталог приложения: если оно запущено из папки установки,
+      // унаследованный cwd не даст помощнику переименовать эту папку при переключении.
+      const child = spawnImpl(powershellPath, args, {
+        cwd: updatesDir,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
       activeChild = child;
       let stderr = "";
       child.stdout.on("data", () => {});
@@ -1478,10 +1486,17 @@ function createUpdater(options) {
         confirmTimeoutSec: confirmTimeoutSec,
         oldProcessTimeoutSec: oldProcessTimeoutSec
       });
-      const child = spawn(
+      const child = spawnImpl(
         powershellPath,
-        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", buildSwitchLauncher(helperCopyPath, switchManifestPath)],
-        { windowsHide: true, stdio: ["ignore", "ignore", "pipe"] }
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-ExecutionPolicy",
+          "Bypass",
+          "-EncodedCommand",
+          buildSwitchLauncher(helperCopyPath, switchManifestPath, updatesDir)
+        ],
+        { cwd: updatesDir, windowsHide: true, stdio: ["ignore", "ignore", "pipe"] }
       );
       await new Promise((resolve, reject) => {
         let stderr = "";

@@ -5,7 +5,7 @@
 [![CI](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Node](https://img.shields.io/badge/node-%3E%3D24-black)
-![Version](https://img.shields.io/badge/version-0.7.1-black)
+![Version](https://img.shields.io/badge/version-0.7.2-black)
 
 **English version:** [README.md](README.md)
 
@@ -44,18 +44,18 @@
 
 Скачайте свежий архив из [GitHub Releases](https://github.com/REALLY-beep/sweep-24/releases):
 
-- `SWEEP-24-0.7.1-win32-x64.zip` — portable-папка с `SWEEP-24.exe`; браузер, отдельная установка Node.js и сервера не нужны.
-- `SWEEP-24-0.7.1-win32-x64.zip.sha256` — контрольная сумма SHA-256, которую считает Release workflow и прикладывает рядом с ZIP.
+- `SWEEP-24-0.7.2-win32-x64.zip` — portable-папка с `SWEEP-24.exe`; браузер, отдельная установка Node.js и сервера не нужны.
+- `SWEEP-24-0.7.2-win32-x64.zip.sha256` — контрольная сумма SHA-256, которую считает Release workflow и прикладывает рядом с ZIP.
 
-ZIP собирается и проверяется Release workflow на Windows (при пуше тега `v0.7.1`); внутри архива в `resources\app` лежат `LICENSE` и `THIRD-PARTY-NOTICES.txt`.
+ZIP собирается и проверяется Release workflow на Windows (при пуше тега `v0.7.2`); внутри архива в `resources\app` лежат `LICENSE` и `THIRD-PARTY-NOTICES.txt`.
 
 Проверка и запуск в Windows (PowerShell):
 
 ```powershell
-((Get-Content .\SWEEP-24-0.7.1-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
-  if ((Get-FileHash .\SWEEP-24-0.7.1-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
+((Get-Content .\SWEEP-24-0.7.2-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
+  if ((Get-FileHash .\SWEEP-24-0.7.2-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
 }
-Expand-Archive .\SWEEP-24-0.7.1-win32-x64.zip -DestinationPath .\SWEEP-24
+Expand-Archive .\SWEEP-24-0.7.2-win32-x64.zip -DestinationPath .\SWEEP-24
 .\SWEEP-24\SWEEP-24.exe
 ```
 
@@ -125,7 +125,7 @@ npm run dev
 Параллельно поднимаются API/симулятор на `127.0.0.1:8790` и Vite на `http://localhost:5173` с прокси `/api` → `8790`.
 
 ```bash
-npm test        # 285 проверок в 22 файлах (домен, ingest, API, query-watch, runtime, уведомления, скрипты, возможности/диагностика/обновления, обновлятор и PowerShell-помощник)
+npm test        # 287 проверок в 22 файлах (домен, ingest, API, query-watch, runtime, уведомления, скрипты, возможности/диагностика/обновления, обновлятор и PowerShell-помощник)
 npm run inspect # сводка по демо-базе (SWEEP_DEMO_DB или data/sweep-demo.db); для другой базы: -- --db <путь>
 ```
 
@@ -303,7 +303,7 @@ TELEGRAM_CHAT_ID=123456789
 
 ## Тесты
 
-`npm test` запускает **285 проверок в 22 файлах** через Vitest (без сети и без обращений к живому OLX):
+`npm test` запускает **287 проверок в 22 файлах** через Vitest (без сети и без обращений к живому OLX):
 
 - `shared/notifications.test.ts` (7) — дефолты и лимиты настроек уведомлений, валидация частичных изменений (включая `null`-порог, диапазон дайджеста, `HH:MM`, запрет совпадения начала и конца тихих часов), устойчивый разбор повреждённых настроек, тихие часы и переход через полночь, `nextQuietEnd`, порог скидки с обходом для `suspicious`, приоритеты 1–3.
 
@@ -326,8 +326,8 @@ TELEGRAM_CHAT_ID=123456789
 - `server/services/updates.test.ts` (18) — строгий разбор и сравнение стабильных версий `vX.Y.Z`, allowlist ссылок на вложения релиза, нормализация черновиков/пререлизов/чужих вложений/неверных digest, ошибки HTTP 404/403/429/5xx и таймаута, кэширование проверки для веб-версии (TTL 30 мин, интервал принудительного обновления 10 с, TTL ошибки, объединение одновременных запросов); веб-статус никогда не разрешает установку.
 - `server/app.status.test.ts` (8) — интеграционные тесты `GET /api/diagnostics`, `GET /api/access` и `GET /api/updates`: состав ответа, состояние публичной беты по умолчанию (12 включённых возможностей из 16) и явные переопределения доступа/канала/версии, кэширование, валидация `refresh` (`400` на некорректных значениях), ошибки GitHub без `500` и отсутствие HTTP-маршрутов установки/скачивания/применения (включая `/api/access`).
 - `server/app.notifications.test.ts` (5) — интеграционные тесты Fastify: `GET /api/notifications` (дефолты и статус без Telegram), `PATCH /api/notifications/settings` (валидация и сохранение), `POST /api/notifications/test` (`409` без Telegram, `200` с отправкой, `429` на повтор раньше 30 с), `POST`/`PATCH /api/watchlists` с `notify` и `minDiscountPct` (включая валидацию и пустой патч), а также единый статус канала в `/api/stats`, `/api/coverage` и `/api/diagnostics`.
-- `desktop/updater.test.ts` (20) — чистые функции обновлятора (версии, разбор `.sha256`, нормализация релиза, проверка подготовленной сборки, определение пользовательских файлов, проверка поддержки), проверка обновлений и кэш, прогресс/отмена/размер/контрольная сумма загрузки, восстановление транзакции (`ready`, `applying`, откат и ошибка) и, на Windows, полный цикл check → download → prepare → apply → confirm с настоящим PowerShell-помощником.
-- `desktop/apply-update.test.ts` (6, только Windows) — `Prepare` безопасно распаковывает корректный ZIP и отклоняет zip-slip, дубликаты и ADS/двоеточия, превышение числа записей и отсутствие ZIP; `Switch` меняет папки, запускает новую версию, подтверждает запуск, откатывается без подтверждения с восстановлением снимка базы и удалением устаревших `-wal`/`-shm`, и не запускается при уже существующей резервной папке.
+- `desktop/updater.test.ts` (21) — чистые функции обновлятора (версии, разбор `.sha256`, нормализация релиза, проверка подготовленной сборки, определение пользовательских файлов, проверка поддержки, рабочий каталог лаунчера переключения), проверка обновлений и кэш, прогресс/отмена/размер/контрольная сумма загрузки, восстановление транзакции (`ready`, `applying`, откат и ошибка) и, на Windows, полный цикл check → download → prepare → apply → confirm с настоящим PowerShell-помощником и проверкой, что оба запуска помощника получают папку обновлений как рабочий каталог.
+- `desktop/apply-update.test.ts` (7, только Windows) — `Prepare` безопасно распаковывает корректный ZIP и отклоняет zip-slip, дубликаты и ADS/двоеточия, превышение числа записей и отсутствие ZIP; `Switch` меняет папки, запускает новую версию, подтверждает запуск (в том числе когда помощник стартует с рабочим каталогом внутри папки установки), откатывается без подтверждения с восстановлением снимка базы и удалением устаревших `-wal`/`-shm`, и не запускается при уже существующей резервной папке.
 
 CI запускает typecheck, тесты и production-сборку на Ubuntu и Windows с Node 24 (тесты PowerShell-помощника выполняются только на Windows). Release workflow дополнительно проверяет, что тег совпадает с манифестами, и проверяет содержимое ZIP перед публикацией.
 
@@ -372,7 +372,7 @@ desktop/
   apply-update.ps1      PowerShell-помощник: безопасная распаковка ZIP (Prepare) и переключение/откат папок (Switch)
   package.json          метаданные настольного приложения (main: main.cjs)
   icon.ico              иконка приложения (генерируется scripts/make-icon.py)
-  *.test.ts             тесты обновлятора и PowerShell-помощника (26; тесты помощника только на Windows)
+  *.test.ts             тесты обновлятора и PowerShell-помощника (28; тесты помощника только на Windows)
   build/, dist/         генерируются npm run desktop:build (в .gitignore)
 scripts/
   build-desktop.mjs     esbuild-бандл ядра в desktop/build/server.cjs + копия dist/

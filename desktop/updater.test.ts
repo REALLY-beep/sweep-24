@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import crypto from "node:crypto";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +22,7 @@ const updaterLib = require("./updater.cjs") as {
   validatePreparedApp: (stagingDir: string, expectedVersion: string) => boolean;
   hasUserExtras: (installDir: string) => boolean;
   isAllowedAssetUrl: (url: unknown) => boolean;
+  buildSwitchLauncher: (helperPath: string, manifestPath: string, workingDir: string) => string;
   REPO: string;
   RELEASES_PAGE: string;
 };
@@ -38,6 +39,7 @@ const {
   validatePreparedApp,
   hasUserExtras,
   isAllowedAssetUrl,
+  buildSwitchLauncher,
   REPO,
   RELEASES_PAGE
 } = updaterLib;
@@ -191,6 +193,17 @@ describe("чистые функции обновлятора", () => {
     for (const url of [...lookalike, "https://evil.test/a.zip", "", null, 42]) {
       expect(isAllowedAssetUrl(url), String(url)).toBe(false);
     }
+  });
+
+  it("buildSwitchLauncher передаёт помощнику безопасный рабочий каталог", () => {
+    const encoded = buildSwitchLauncher(
+      "C:\\Users\\O'Brien\\AppData\\updates\\apply-update.ps1",
+      "C:\\Users\\O'Brien\\AppData\\updates\\switch-manifest.json",
+      "C:\\Users\\O'Brien\\AppData\\updates"
+    );
+    const script = Buffer.from(encoded, "base64").toString("utf16le");
+    expect(script).toContain("$workDir = 'C:\\Users\\O''Brien\\AppData\\updates'");
+    expect(script).toContain("-WorkingDirectory $workDir");
   });
 
   it("parseChecksumFile разбирает sha256sum-формат и отклоняет мусор", () => {
@@ -829,6 +842,7 @@ describe.runIf(process.platform === "win32")("createUpdater: полный цик
 
       try {
         const logs: string[] = [];
+        const spawnCalls: Array<{ command: string; args: string[]; options: any }> = [];
         const old = makeUpdater(envOf(root, userData, installDir, REAL_HELPER), fetchImpl, {
           currentVersion: "0.5.0",
           log: (line: string) => logs.push(line),
@@ -836,6 +850,10 @@ describe.runIf(process.platform === "win32")("createUpdater: полный цик
           oldProcessTimeoutSec: 1,
           confirmTimeoutSec: 25,
           confirmCleanupDelayMs: 100,
+          spawnImpl: (command: string, args: string[], spawnOptions: any) => {
+            spawnCalls.push({ command, args, options: spawnOptions });
+            return spawn(command, args, spawnOptions);
+          },
           prepareDbBackup: async (tx: any) => {
             fs.mkdirSync(tx.dbBackupDir, { recursive: true });
             fs.writeFileSync(path.join(tx.dbBackupDir, "sweep.db"), "DB-SNAPSHOT", "utf8");
@@ -851,10 +869,18 @@ describe.runIf(process.platform === "win32")("createUpdater: полный цик
         expect(tx).toMatchObject({ phase: "prepared", oldVersion: "0.5.0", newVersion: "0.6.0", keepBackup: false });
         expect(fs.existsSync(tx.stagingDir)).toBe(true);
         expect(fs.existsSync(path.join(userData, "updates", expectedZipName("0.6.0")))).toBe(false);
+        const updatesDir = path.join(userData, "updates");
+        const prepareCall = spawnCalls.find((call) => call.args.includes("Prepare"));
+        expect(prepareCall?.options.cwd).toBe(updatesDir);
 
         const applying = await old.updater.apply();
         expect(applying.phase).toBe("applying");
         expect(applying.canCheck).toBe(false);
+        const switchCall = spawnCalls.find((call) => call.args.includes("-EncodedCommand"));
+        expect(switchCall?.options.cwd).toBe(updatesDir);
+        const launcherScript = Buffer.from(switchCall!.args[switchCall!.args.length - 1], "base64").toString("utf16le");
+        expect(launcherScript).toContain(`$workDir = '${updatesDir.replace(/'/g, "''")}'`);
+        expect(launcherScript).toContain("-WorkingDirectory $workDir");
 
         // Помощник ждёт выхода «старого процесса» (фиктивный PID), меняет папки и запускает новую версию
         const switched = await waitUntil(

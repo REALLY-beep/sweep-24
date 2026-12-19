@@ -5,6 +5,18 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] — 2026-12-19
+
+### Fixed
+
+- **Portable auto-update switch when the app is launched from its install folder (desktop):** the PowerShell helpers inherited the application's Win32 working directory, which for portable builds launched from Explorer is the install folder itself. Windows refuses to rename a folder that is any process's current directory, so `Move-DirectoryWithRetry` retried for 25 seconds and rolled back with «The process cannot access the file because it is being used by another process.» `desktop/updater.cjs` now spawns both helpers (`Prepare` and `Switch`) with `cwd` set to `%APPDATA%\SWEEP 24\updates` and passes `-WorkingDirectory` to the independent switch helper; `desktop/apply-update.ps1` additionally calls `[System.IO.Directory]::SetCurrentDirectory()` to move its Win32 current directory to the manifest/updates folder (with the temp folder as fallback) before switching (PowerShell `Set-Location` alone does not release the folder lock).
+- Existing 0.7.0/0.7.1 installs still execute the updater bundled with them once, so if the in-app update from those versions fails, either unpack the 0.7.2 ZIP manually one time (user data in `%APPDATA%\SWEEP 24` is preserved) or fully close the old app and restart it from a working directory outside the install folder (for example `Start-Process -FilePath '<path>\SWEEP-24.exe' -WorkingDirectory $env:TEMP`) before retrying the in-app update. Updates from 0.7.2 onward use the fixed working directory.
+- **Tests:** added regressions for switching when the helper starts with its working directory inside the install folder, and for the helper/launcher working directory in both spawns. The suite is now **287 tests in 22 files**.
+
+### Changed
+
+- Version bumped to 0.7.2 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.7.2-win32-x64.zip`.
+
 ## [0.7.1] — 2026-12-19
 
 ### Added

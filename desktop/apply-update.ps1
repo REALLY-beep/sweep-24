@@ -14,6 +14,43 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# The updater may inherit the application's current directory (often the install folder).
+# A process whose current directory is inside the install folder prevents renaming it,
+# so move the helper's working directory outside the install path before switching.
+# The manifest lives in the updates folder next to the log/result files (outside the app),
+# so its own directory is a safe working directory and never depends on %TEMP% overrides.
+# Note: PowerShell Set-Location does not change the Win32 current directory; only
+# Directory.SetCurrentDirectory releases the folder lock.
+# Resolve the manifest path first so a relative -Manifest keeps working.
+$manifestFull = $Manifest
+try {
+  $manifestFull = [System.IO.Path]::GetFullPath($Manifest)
+} catch {
+  # keep the original value; the file check below reports the real error
+}
+$safeWorkDir = ''
+try {
+  $safeWorkDir = [System.IO.Path]::GetDirectoryName($manifestFull)
+} catch {
+  $safeWorkDir = ''
+}
+if ([string]::IsNullOrWhiteSpace($safeWorkDir) -or -not [System.IO.Directory]::Exists($safeWorkDir)) {
+  try {
+    $safeWorkDir = [System.IO.Path]::GetTempPath()
+  } catch {
+    $safeWorkDir = ''
+  }
+}
+if (-not [string]::IsNullOrWhiteSpace($safeWorkDir)) {
+  try {
+    [System.IO.Directory]::SetCurrentDirectory($safeWorkDir)
+  } catch {
+    # best effort: the spawner also passes a safe working directory
+  }
+}
+$Manifest = $manifestFull
+
 $script:Id = ''
 $script:LogPath = ''
 $script:ResultFile = ''
