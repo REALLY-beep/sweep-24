@@ -3422,6 +3422,303 @@
   }
 }
 
+/* ─────────── Правила поисков ─────────── */
+
+.rules {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--line-faint);
+  border-radius: var(--radius);
+  background: var(--paper);
+}
+.rules__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: flex-end;
+}
+.rules__field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1 1 150px;
+  min-width: 140px;
+}
+.rules .mono-note {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+.input--sm {
+  height: 34px;
+  min-height: 0;
+  padding: 6px 9px;
+  font-size: 13px;
+}
+.task__rules {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line-faint);
+}
+.rule-toggle {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius);
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+  transition:
+    color 0.12s,
+    border-color 0.12s,
+    background 0.12s;
+}
+.rule-toggle:hover {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+.rule-toggle.is-on {
+  border-color: var(--ink);
+  background: var(--tint-1);
+  color: var(--ink);
+}
+.task__threshold {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto;
+}
+.task__threshold .mono-label {
+  font-size: 8px;
+  white-space: nowrap;
+  color: var(--muted);
+}
+.task__threshold .input {
+  width: 106px;
+}
+
+/* ─────────── Настройки ─────────── */
+
+.settings {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.settings__grid {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  gap: 16px;
+  align-items: start;
+}
+.setpanel {
+  padding: 20px 22px 20px;
+}
+.setstatus {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 11px 12px;
+  border: 1px solid var(--ink);
+  border-radius: var(--radius);
+  background: var(--panel-hi);
+}
+.setstatus__text {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 15px;
+}
+.setstatus__err {
+  flex: 1 1 100%;
+  padding-left: 20px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--error-text);
+  overflow-wrap: anywhere;
+}
+.setlist dd {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  text-align: right;
+}
+.setlink {
+  margin-left: 4px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--red);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.setactions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 14px;
+}
+.setactions .mono-note {
+  flex: 1 1 200px;
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+.setfields {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.setfield {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.setfield--grow {
+  flex: 1 1 160px;
+}
+.setfield__hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+}
+.setseg {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid var(--ink);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.setseg__btn {
+  appearance: none;
+  padding: 9px 8px;
+  border: none;
+  border-left: 1px solid var(--ink);
+  background: var(--panel);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--ink-soft);
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+.setseg__btn:first-child {
+  border-left: none;
+}
+.setseg__btn:hover {
+  background: var(--paper);
+  color: var(--ink);
+}
+.setseg__btn.is-active {
+  background: var(--ink);
+  color: var(--paper);
+}
+.setrow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 16px;
+  align-items: flex-start;
+}
+.setquiet {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--line-faint);
+  border-radius: var(--radius);
+  background: var(--paper);
+}
+.setquiet__head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+.setquiet__head > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.setfields .input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.setdesktop-note p {
+  margin: 0;
+  max-width: 760px;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-soft);
+}
+.setdesktop-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--ink-soft);
+}
+.setprefs {
+  display: flex;
+  flex-direction: column;
+}
+.setpref {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 24px;
+  padding: 13px 0;
+  border-bottom: 1px dashed var(--line-faint);
+}
+.setpref:first-child {
+  padding-top: 0;
+}
+.setpref:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.setpref > div {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  max-width: 700px;
+}
+.setpref__title {
+  font-family: var(--font-display);
+  font-weight: 700;
+  font-size: 14.5px;
+}
+.setpref .switch {
+  flex: none;
+  padding-top: 2px;
+}
+.switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.spinner--sm {
+  width: 12px;
+  height: 12px;
+  border-width: 1.5px;
+}
+
 /* ─────────── Адаптив пульта ─────────── */
 
 @media (max-width: 1180px) {
@@ -3460,7 +3757,8 @@
 }
 
 @media (max-width: 1020px) {
-  .watchlists__grid {
+  .watchlists__grid,
+  .settings__grid {
     grid-template-columns: 1fr;
   }
   .doc__hero {
@@ -3542,6 +3840,9 @@
   }
   .alerts-panel {
     padding: 16px 14px 12px;
+  }
+  .setpanel {
+    padding: 18px 16px 16px;
   }
 }
 
@@ -3676,6 +3977,18 @@
   .alertrow > svg,
   .alertrow > .verdict {
     display: none;
+  }
+  .task__threshold {
+    margin-left: 0;
+    flex: 1 1 100%;
+    justify-content: space-between;
+  }
+  .setpref {
+    flex-direction: column;
+    gap: 10px;
+  }
+  .setquiet__head {
+    flex-direction: column;
   }
   .covstats {
     grid-template-columns: 1fr 1fr;

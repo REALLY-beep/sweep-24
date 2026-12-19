@@ -11,7 +11,7 @@
  * внешние ссылки открываются только по allowlist (см. isAllowedExternalUrl).
  */
 
-const { app, BrowserWindow, Menu, dialog, shell, screen, net: electronNet, ipcMain } = require("electron");
+const { app, BrowserWindow, Menu, Tray, nativeImage, dialog, shell, screen, net: electronNet, ipcMain } = require("electron");
 const fs = require("node:fs");
 const http = require("node:http");
 const nodeNet = require("node:net");
@@ -144,16 +144,143 @@ function loadEnvFile(file) {
 }
 
 let mainWindow = null;
+let tray = null;
+/** Создать значок трея не удалось (например, в среде без системного трея). */
+let trayUnavailable = false;
 let radar = null;
 let radarUrl = null;
 let logFile = null;
 let quitting = false;
+/** Явный выход (трей, обновление): закрытие окна не прячет его в трей. */
+let forceExit = false;
+/** Первое окно при запуске через автозапуск может стартовать скрытым в трей. */
+let windowCreatedOnce = false;
 let saveStateTimer = null;
 let logWritesSinceCheck = 0;
 let updater = null;
 let updateConfirmInProgress = false;
 const CONFIRM_UPDATE_TIMEOUT_SEC = 75;
 const startupStartedAt = Date.now();
+
+/** Настройки настольного приложения. Хранятся в userData и не входят в файлы сборки. */
+const DEFAULT_DESKTOP_SETTINGS = Object.freeze({ background: false, autostart: false });
+let desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS };
+
+function desktopSettingsPath() {
+  return path.join(app.getPath("userData"), "desktop-settings.json");
+}
+
+function loadDesktopSettings() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(desktopSettingsPath(), "utf8").replace(/^\uFEFF/, ""));
+    desktopSettings = {
+      background: raw && raw.background === true,
+      autostart: raw && raw.autostart === true
+    };
+  } catch {
+    desktopSettings = { ...DEFAULT_DESKTOP_SETTINGS };
+  }
+}
+
+function saveDesktopSettings() {
+  try {
+    const file = desktopSettingsPath();
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(desktopSettings, null, 2), "utf8");
+  } catch (err) {
+    writeLog(`[desktop] не удалось сохранить настройки: ${err && err.message ? err.message : err}`);
+  }
+}
+
+function isAutostartSupported() {
+  return app.isPackaged && (process.platform === "win32" || process.platform === "darwin");
+}
+
+function isAutostartLaunch() {
+  return process.argv.includes("--autostart");
+}
+
+/** Регистрирует или снимает автозапуск при входе в систему. */
+function applyAutostart(enabled) {
+  if (!isAutostartSupported()) {
+    if (enabled) throw new Error("Автозапуск доступен только в собранной настольной версии");
+    return;
+  }
+  if (process.platform === "win32") {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      path: process.execPath,
+      args: ["--autostart"]
+    });
+  } else {
+    app.setLoginItemSettings({ openAtLogin: enabled });
+  }
+}
+
+function preferencesState() {
+  return {
+    background: desktopSettings.background,
+    autostart: desktopSettings.autostart,
+    autostartSupported: isAutostartSupported(),
+    trayAvailable: !trayUnavailable,
+    platform: process.platform
+  };
+}
+
+/** Показывает главное окно из трея или с панели задач. */
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (radar) createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.setSkipTaskbar(false);
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function destroyTray() {
+  if (!tray) return;
+  try {
+    tray.destroy();
+  } catch {
+    // трей уже уничтожен
+  }
+  tray = null;
+}
+
+function ensureTray() {
+  if (tray) return true;
+  if (!desktopSettings.background) return false;
+  try {
+    const iconPath = path.join(__dirname, "icon.ico");
+    const image = nativeImage.createFromPath(iconPath);
+    tray = new Tray(image);
+    tray.setToolTip("SWEEP (24) — пульт перехвата объявлений");
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: "Открыть пульт", click: () => showMainWindow() },
+        { type: "separator" },
+        { label: "Выход", click: () => requestAppQuit() }
+      ])
+    );
+    tray.on("click", () => showMainWindow());
+    tray.on("double-click", () => showMainWindow());
+    trayUnavailable = false;
+    return true;
+  } catch (err) {
+    tray = null;
+    trayUnavailable = true;
+    writeLog(`[desktop] не удалось создать значок трея: ${err && err.message ? err.message : err}`);
+    return false;
+  }
+}
+
+/** Явный выход из приложения в обход «закрытие прячет в трей». */
+function requestAppQuit() {
+  forceExit = true;
+  app.quit();
+}
 
 /** Ротация лога: main.log → main.log.1 → main.log.2, чтобы файл не рос бесконечно. */
 function rotateLogIfNeeded(incomingBytes) {
@@ -426,6 +553,37 @@ function registerUpdateIpc() {
       return { ok: false, error: err && err.message ? err.message : "не удалось открыть папку логов" };
     }
   });
+
+  handle("preferences:get", (arg) => {
+    if (arg !== undefined) throw new Error("Некорректный запрос");
+    return preferencesState();
+  });
+
+  handle("preferences:update", (arg) => {
+    if (typeof arg !== "object" || arg === null || Array.isArray(arg)) throw new Error("Некорректный запрос");
+    const keys = Object.keys(arg);
+    if (keys.length === 0) throw new Error("Некорректный запрос");
+    for (const key of keys) {
+      if (key !== "background" && key !== "autostart") throw new Error("Некорректный запрос");
+      if (typeof arg[key] !== "boolean") throw new Error("Некорректный запрос");
+    }
+    const next = { ...desktopSettings };
+    if ("background" in arg) next.background = arg.background === true;
+    if ("autostart" in arg) {
+      if (arg.autostart !== desktopSettings.autostart) applyAutostart(arg.autostart === true);
+      next.autostart = arg.autostart === true;
+    }
+    desktopSettings = next;
+    saveDesktopSettings();
+    if (desktopSettings.background) ensureTray();
+    else {
+      destroyTray();
+      // Если окно было спрятано в трей, выключение фона возвращает его на экран.
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) showMainWindow();
+    }
+    writeLog(`[desktop] настройки: фон=${desktopSettings.background ? "вкл" : "выкл"}, автозапуск=${desktopSettings.autostart ? "вкл" : "выкл"}`);
+    return preferencesState();
+  });
 }
 
 /** Согласованная резервная копия баз перед заменой версии. */
@@ -535,6 +693,10 @@ async function maybeConfirmUpdate() {
 function createWindow() {
   const saved = loadWindowState();
   const iconPath = path.join(__dirname, "icon.ico");
+  // Автозапуск при включённом фоне не открывает окно поверх входа в систему: пульт ждёт в трее.
+  // Скрытый старт применяется только к первому окну: повторно открытое из трея окно видно.
+  const startHidden = !windowCreatedOnce && isAutostartLaunch() && desktopSettings.background;
+  windowCreatedOnce = true;
 
   mainWindow = new BrowserWindow({
     width: saved.width ?? 1440,
@@ -561,14 +723,28 @@ function createWindow() {
   mainWindow.once("ready-to-show", () => {
     if (!mainWindow) return;
     if (saved.maximized) mainWindow.maximize();
-    mainWindow.show();
-    mainWindow.focus();
+    // Если трей недоступен, окно всё равно показываем — иначе пульт оказался бы невидимым.
+    if (startHidden && ensureTray()) {
+      mainWindow.setSkipTaskbar(true);
+    } else {
+      mainWindow.show();
+      mainWindow.focus();
+    }
     saveWindowState();
   });
 
   mainWindow.on("resize", scheduleSaveWindowState);
   mainWindow.on("move", scheduleSaveWindowState);
-  mainWindow.on("close", saveWindowState);
+  mainWindow.on("close", (event) => {
+    saveWindowState();
+    // В фоновом режиме закрытие окна прячет его в трей; ядро и опрос OLX продолжают работу.
+    // Если трей создать не удалось, закрытие проходит как обычно — без «зависшего» процесса.
+    if (!forceExit && !quitting && desktopSettings.background && ensureTray()) {
+      event.preventDefault();
+      mainWindow.setSkipTaskbar(true);
+      mainWindow.hide();
+    }
+  });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAppUrl(url)) {
@@ -631,6 +807,7 @@ function createWindow() {
 }
 
 async function startDesktop() {
+  loadDesktopSettings();
   const userData = app.getPath("userData");
   // .env читаем до построения allowlist внешних ссылок и определения канала сборки, чтобы
   // SWEEP_ALLOWED_EXTERNAL_HOSTS и SWEEP_CHANNEL из %APPDATA%/SWEEP 24/.env тоже действовали
@@ -643,6 +820,15 @@ async function startDesktop() {
   logFile = path.join(logsDir, "main.log");
   rotateLogIfNeeded(0);
   logWritesSinceCheck = 0;
+
+  // Приложение могли перенести в другую папку — обновляем путь в записи автозапуска.
+  if (desktopSettings.autostart && isAutostartSupported()) {
+    try {
+      applyAutostart(true);
+    } catch (err) {
+      writeLog(`[desktop] не удалось обновить запись автозапуска: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
 
   // В упакованном приложении рядом лежат build/server.cjs и dist/; в режиме разработки — в desktop/.
   const serverEntry = path.join(__dirname, "build", "server.cjs");
@@ -695,21 +881,22 @@ async function startDesktop() {
     processId: process.pid,
     log: writeLog,
     onState: broadcastUpdateState,
-    requestQuit: () => app.quit(),
+    requestQuit: () => requestAppQuit(),
     prepareDbBackup: snapshotDatabases,
     confirmTimeoutSec: CONFIRM_UPDATE_TIMEOUT_SEC
   });
   if (updater.pendingConfirmId) {
     writeLog(`[updater] версия ${app.getVersion()} запущена после обновления, ждём загрузки пульта для подтверждения`);
   }
+  if (desktopSettings.background) ensureTray();
   createWindow();
 }
 
 /**
  * Останавливает ядро (ingest + HTTP API + база), не завершая процесс.
- * Жизненный цикл ядра отделён от жизненного цикла окна: сейчас закрытие окна
- * на Windows завершает приложение, а в будущем фоновом режиме ядро сможет
- * продолжать работу после закрытия окна. Повторный вызов безопасен.
+ * Жизненный цикл ядра отделён от жизненного цикла окна: при включённом фоновом
+ * режиме закрытие окна прячет его в трей, а ядро продолжает опрос OLX и отправку
+ * уведомлений. Повторный вызов безопасен.
  */
 function stopCore() {
   if (!radar) return Promise.resolve();
@@ -731,11 +918,7 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showMainWindow();
   });
 
   app.whenReady().then(async () => {
@@ -761,15 +944,20 @@ if (!gotLock) {
   });
 
   app.on("activate", () => {
-    // Окно можно открыть заново, пока ядро запущено (актуально для macOS).
-    if (BrowserWindow.getAllWindows().length === 0 && radar) createWindow();
+    // Окно можно открыть заново, пока ядро запущено (актуально для macOS и фонового режима).
+    if (mainWindow) showMainWindow();
+    else if (radar) createWindow();
   });
 
   app.on("window-all-closed", () => {
-    // Текущее поведение Windows сохранено: закрытие последнего окна завершает приложение
-    // вместе с ядром. Разделение (stopCore/createWindow) оставляет место для будущего
-    // фонового режима, но в v0.6 трея и фоновой работы после закрытия окна нет.
-    if (process.platform !== "darwin") app.quit();
+    // Без фонового режима (или если трей недоступен) закрытие последнего окна завершает
+    // приложение вместе с ядром, как и раньше. В фоновом режиме приложение остаётся в трее
+    // до явного «Выход».
+    if (process.platform !== "darwin" && (!desktopSettings.background || !tray)) app.quit();
+  });
+
+  app.on("will-quit", () => {
+    destroyTray();
   });
 
   app.on("before-quit", (event) => {

@@ -2,8 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type { DiagnosticCheckDTO, DiagnosticsDTO } from "../../shared/types";
 import type { Db } from "../db";
-import { telegramConfigured } from "../domain/telegram";
 import { getAccessState, type AccessOptions } from "./capabilities";
+import { getNotificationStatus } from "./notifications";
 import { getCoverage } from "./queries";
 
 export interface DiagnosticsOptions {
@@ -245,17 +245,37 @@ export function getDiagnostics(db: Db, opts: DiagnosticsOptions): DiagnosticsDTO
     }
   }
 
-  // 5. Telegram — необязательный канал.
-  const tg = telegramConfigured(mode);
-  checks.push({
-    id: "telegram",
-    title: "Telegram-уведомления",
-    status: tg ? "ok" : "info",
-    summary: tg ? "Бот подключён" : "Не подключён — сигналы только в пульте",
-    detail: tg
-      ? "Совпадения с активными поисками дублируются в Telegram."
-      : "Это необязательно: уведомления включаются переменными TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env."
-  });
+  // 5. Telegram — необязательный канал; статус единый с /api/stats и /api/coverage.
+  const ns = getNotificationStatus(db, mode, now);
+  if (!ns.configured) {
+    checks.push({
+      id: "telegram",
+      title: "Telegram-уведомления",
+      status: "info",
+      summary: "Не подключён — сигналы только в пульте",
+      detail: "Это необязательно: уведомления включаются переменными TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env."
+    });
+  } else if (!ns.enabled) {
+    checks.push({
+      id: "telegram",
+      title: "Telegram-уведомления",
+      status: "info",
+      summary: "Настроен, но внешние уведомления выключены",
+      detail: `Бот настроен, однако выключатель в настройках уведомлений снят. В очереди: ${ns.pending}. Включите уведомления в разделе «Настройки» пульта.`
+    });
+  } else {
+    const modeNote = ns.mode === "digest" ? "дайджестом" : "сразу";
+    const quietNote = ns.quietNow ? "; сейчас действуют тихие часы" : "";
+    checks.push({
+      id: "telegram",
+      title: "Telegram-уведомления",
+      status: "ok",
+      summary: "Бот подключён",
+      detail:
+        `Совпадения с активными поисками отправляются ${modeNote}${quietNote}. ` +
+        `В очереди: ${ns.pending}, отправлено за 24 ч: ${ns.sent24h}, ошибок за 24 ч: ${ns.failed24h}.`
+    });
+  }
 
   // 6. Режим работы — информационная строка, чтобы отчёт не путал демо и боевой запуск.
   checks.push({

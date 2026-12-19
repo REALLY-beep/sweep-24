@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Link } from "react-router-dom";
 import { Info, MapPin, Plus, RefreshCw, TriangleAlert } from "lucide-react";
 import { api } from "../../lib/api";
 import { cx, formatClock, formatNumber, formatTime, formatTimeSec, timeAgo } from "../../lib/format";
@@ -191,7 +192,14 @@ export function CoverageView() {
               <dt>Телеграм-алерты</dt>
               <dd>
                 <Led tone={cov.telegram ? "ink" : "dim"} />
-                {cov.telegram ? "Бот подключён" : "Не настроены (см. .env)"}
+                {cov.telegram
+                  ? `Бот подключён${cov.notificationsPending > 0 ? ` · в очереди ${cov.notificationsPending}` : ""}`
+                  : cov.telegramConfigured
+                    ? "Настроен, уведомления выключены"
+                    : "Не настроены (см. .env)"}
+                <Link to="/console/settings" className="setlink">
+                  Настроить
+                </Link>
               </dd>
             </div>
             <div>

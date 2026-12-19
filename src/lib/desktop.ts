@@ -14,9 +14,24 @@ export interface DesktopUpdatesBridge {
   onChanged: (callback: (state: DesktopUpdateState) => void) => () => void;
 }
 
+export interface DesktopPreferences {
+  /** Оставаться в трее после закрытия окна и продолжать опрос/уведомления. */
+  background: boolean;
+  /** Запускать приложение при входе в систему (только собранная версия). */
+  autostart: boolean;
+  autostartSupported: boolean;
+  trayAvailable: boolean;
+  platform: string;
+}
+
 export interface SweepDesktopBridge {
   isDesktop: true;
   updates: DesktopUpdatesBridge;
+  /** Настройки фоновой работы и автозапуска (есть в настольной сборке v0.7+). */
+  preferences?: {
+    get: () => Promise<DesktopPreferences>;
+    update: (patch: Partial<Pick<DesktopPreferences, "background" | "autostart">>) => Promise<DesktopPreferences>;
+  };
   /** Открывает папку логов в системном проводнике (путь фиксирован в главном процессе). */
   openLogs?: () => Promise<{ ok: boolean; error?: string | null }>;
 }

@@ -95,7 +95,7 @@ describe("getDiagnostics", () => {
       expect(access.status).toBe("info");
       expect(access.summary).toBe("БЕТА · ПУБЛИЧНАЯ СБОРКА");
       expect(access.detail).toContain("Версия 0.6.0, канал public");
-      expect(access.detail).toContain("Включено возможностей: 11 из 16 (запланировано: 5)");
+      expect(access.detail).toContain("Включено возможностей: 12 из 16 (запланировано: 4)");
 
       expect(dto.report).toContain("SWEEP (24) — статус работы");
       expect(dto.report).toContain("Версия: 0.6.0");
@@ -127,13 +127,13 @@ describe("getDiagnostics", () => {
       expect(dto.access.label).toBe("PRO");
       expect(dto.access.channelLabel).toBe("ЛИЧНАЯ СБОРКА");
       expect(dto.access.version).toBe("0.6.0");
-      expect(dto.access.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+      expect(dto.access.capabilities.filter((c) => c.enabled)).toHaveLength(12);
 
       const access = check(dto, "access");
       expect(access.summary).toBe("PRO · ЛИЧНАЯ СБОРКА");
       expect(access.detail).toContain("Расширенный доступ");
       expect(access.detail).toContain("Версия 0.6.0, канал personal");
-      expect(access.detail).toContain("Включено возможностей: 11 из 16 (запланировано: 5)");
+      expect(access.detail).toContain("Включено возможностей: 12 из 16 (запланировано: 4)");
       // Запланированные возможности остаются выключенными даже в PRO.
       expect(dto.access.capabilities.find((c) => c.id === "cloud.monitoring")?.enabled).toBe(false);
 

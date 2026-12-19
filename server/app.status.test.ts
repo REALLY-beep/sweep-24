@@ -112,7 +112,7 @@ describe("API статуса работы", () => {
       version: rootPkg.version
     });
     expect(body.capabilities).toHaveLength(16);
-    expect(body.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+    expect(body.capabilities.filter((c) => c.enabled)).toHaveLength(12);
     expect(body.capabilities.filter((c) => c.stage === "planned").every((c) => !c.enabled)).toBe(true);
   });
 
@@ -136,7 +136,7 @@ describe("API статуса работы", () => {
       channelLabel: "ЛИЧНАЯ СБОРКА",
       version: "0.6.0"
     });
-    expect(access.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+    expect(access.capabilities.filter((c) => c.enabled)).toHaveLength(12);
     expect(access.capabilities.find((c) => c.id === "cloud.monitoring")?.enabled).toBe(false);
 
     const diagRes = await app.inject({ method: "GET", url: "/api/diagnostics" });

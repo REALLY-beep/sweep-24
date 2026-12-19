@@ -15,16 +15,15 @@ import {
 import { getAccessState, isCapabilityEnabled, resolveAccessLevel } from "./capabilities";
 
 describe("нейтральная модель возможностей", () => {
-  it("содержит 16 уникальных возможностей: 11 реализованных и 5 запланированных", () => {
+  it("содержит 16 уникальных возможностей: 12 реализованных и 4 запланированных", () => {
     expect(ACCESS_LEVELS).toEqual(["beta", "free", "pro"]);
     expect(CAPABILITIES).toHaveLength(16);
     expect(new Set(CAPABILITIES.map((c) => c.id)).size).toBe(16);
-    expect(IMPLEMENTED_CAPABILITY_IDS).toHaveLength(11);
-    expect(PLANNED_CAPABILITY_IDS).toHaveLength(5);
+    expect(IMPLEMENTED_CAPABILITY_IDS).toHaveLength(12);
+    expect(PLANNED_CAPABILITY_IDS).toHaveLength(4);
     expect(IMPLEMENTED_CAPABILITY_IDS).toHaveLength(CAPABILITIES.filter((c) => c.stage === "implemented").length);
     expect(PLANNED_CAPABILITY_IDS).toHaveLength(CAPABILITIES.filter((c) => c.stage === "planned").length);
     expect(PLANNED_CAPABILITY_IDS).toEqual([
-      "desktop.background",
       "cloud.monitoring",
       "cloud.sync",
       "bot.official",
@@ -69,12 +68,12 @@ describe("нейтральная модель возможностей", () => {
     expect(beta.label).toBe("БЕТА");
     expect(beta.title).toBe("Бета-версия");
     expect(beta.beta).toBe(true);
-    expect(beta.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+    expect(beta.capabilities.filter((c) => c.enabled)).toHaveLength(12);
   });
 
   it("pro разрешает будущие id в политике, но запланированные возможности не включаются до реализации", () => {
     expect(LEVEL_CAPABILITIES.pro).toHaveLength(16);
-    expect(LEVEL_CAPABILITIES.free).toHaveLength(11);
+    expect(LEVEL_CAPABILITIES.free).toHaveLength(12);
     const pro = buildAccessState({ level: "pro", channel: "personal", version: "0.6.0" });
     expect(pro.label).toBe("PRO");
     expect(pro.beta).toBe(false);
@@ -83,8 +82,8 @@ describe("нейтральная модель возможностей", () => {
     for (const cap of pro.capabilities) {
       expect(cap.enabled, cap.id).toBe(cap.stage === "implemented");
     }
-    expect(pro.capabilities.filter((c) => c.enabled)).toHaveLength(11);
-    expect(isCapabilityEnabled(pro, "desktop.background")).toBe(false);
+    expect(pro.capabilities.filter((c) => c.enabled)).toHaveLength(12);
+    expect(isCapabilityEnabled(pro, "desktop.background")).toBe(true);
     expect(isCapabilityEnabled(pro, "desktop.window")).toBe(true);
   });
 
@@ -95,7 +94,7 @@ describe("нейтральная модель возможностей", () => {
     expect(state.channel).toBe(rootPkg.channel ?? "public");
     expect(state.version).toBe(rootPkg.version);
     expect(state.beta).toBe(true);
-    expect(state.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+    expect(state.capabilities.filter((c) => c.enabled)).toHaveLength(12);
     expect(isCapabilityEnabled(state, "core.live-monitor")).toBe(true);
     expect(isCapabilityEnabled(state, "cloud.monitoring")).toBe(false);
   });

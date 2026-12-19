@@ -1,0 +1,691 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { getMeta, insertListing, openDb, type Db } from "../db";
+import { matchAndAlert } from "../domain/alerts";
+import { parseQuery } from "../domain/normalize";
+import { buildValuation } from "../domain/valuation";
+import { seededRnd } from "../domain/demo";
+import { seedDemo } from "../domain/seed";
+import {
+  NOTIFICATION_LAST_DIGEST_META_KEY,
+  NOTIFICATION_LIMITS,
+  NOTIFICATION_SETTINGS_META_KEY
+} from "../../shared/notifications";
+import {
+  createNotificationDispatcher,
+  enqueueListingNotification,
+  getNotificationSettings,
+  getNotificationState,
+  getNotificationStatus,
+  patchNotificationSettings,
+  sendTestNotification
+} from "./notifications";
+
+const NOW = 1_800_000_000_000;
+const ENV_KEYS = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALLOW_DEMO"] as const;
+let savedEnv: Record<string, string | undefined> = {};
+
+function setTelegramEnv(): void {
+  process.env.TELEGRAM_BOT_TOKEN = "test-token";
+  process.env.TELEGRAM_CHAT_ID = "test-chat";
+  delete process.env.TELEGRAM_ALLOW_DEMO;
+}
+
+function insertWatchlist(
+  db: Db,
+  opts: { query?: string; active?: boolean; notify?: boolean; minDiscountPct?: number | null } = {}
+): number {
+  const query = opts.query ?? "iphone 13 pro до 250к Алматы";
+  const res = db
+    .prepare(
+      `INSERT INTO watchlists(query, parsed_json, active, notify, min_discount_pct, created_at, matches_total)
+       VALUES (?, ?, ?, ?, ?, ?, 0)`
+    )
+    .run(
+      query,
+      JSON.stringify(parseQuery(query)),
+      opts.active === false ? 0 : 1,
+      opts.notify === false ? 0 : 1,
+      opts.minDiscountPct ?? null,
+      NOW
+    );
+  return Number(res.lastInsertRowid);
+}
+
+function insertLot(
+  db: Db,
+  opts: {
+    id?: string;
+    source?: "olx" | "demo";
+    price?: number;
+    title?: string;
+    description?: string;
+    city?: string;
+    modelKey?: string;
+    caughtAt?: number;
+  } = {}
+): string {
+  const id = opts.id ?? "lot-1";
+  const source = opts.source ?? "olx";
+  const price = opts.price ?? 150_000;
+  const title = opts.title ?? "iPhone 13 Pro 128GB";
+  const description = opts.description ?? "Состояние хорошее, без дефектов";
+  const city = opts.city ?? "Алматы";
+  const valuation = buildValuation(
+    {
+      modelKey: opts.modelKey ?? "iphone-13-pro",
+      storageGb: 128,
+      price,
+      city,
+      condition: "good",
+      title,
+      description,
+      hasPhoto: true,
+      sellerNew: false,
+      sellerRating: 4.8,
+      sellerListings: 4,
+      latencyMs: 5000
+    },
+    []
+  );
+  insertListing(db, {
+    id,
+    source,
+    externalId: id,
+    url: `https://www.olx.kz/d/obyavlenie/${id}.html`,
+    title,
+    description,
+    price,
+    city,
+    modelKey: opts.modelKey ?? "iphone-13-pro",
+    modelName: "iPhone 13 Pro",
+    brand: "Apple",
+    storageGb: 128,
+    ramGb: null,
+    condition: "good",
+    sellerName: "Продавец",
+    sellerRating: 4.8,
+    sellerListings: 4,
+    sellerNew: false,
+    hasPhoto: true,
+    postedAt: (opts.caughtAt ?? NOW) - 3000,
+    caughtAt: opts.caughtAt ?? NOW,
+    latencyMs: 5000,
+    valuation
+  });
+  return id;
+}
+
+function snapshot(id: string, overrides: Partial<Parameters<typeof enqueueListingNotification>[1]> = {}) {
+  return {
+    id,
+    title: "iPhone 13 Pro 128GB",
+    price: 150_000,
+    city: "Алматы",
+    discountPct: 25,
+    verdict: "deal",
+    score: 85,
+    url: `https://www.olx.kz/d/obyavlenie/${id}.html`,
+    source: "olx",
+    ...overrides
+  };
+}
+
+beforeEach(() => {
+  savedEnv = {};
+  for (const key of ENV_KEYS) {
+    savedEnv[key] = process.env[key];
+    delete process.env[key];
+  }
+});
+
+afterEach(() => {
+  for (const key of ENV_KEYS) {
+    if (savedEnv[key] === undefined) delete process.env[key];
+    else process.env[key] = savedEnv[key];
+  }
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("миграция схемы уведомлений", () => {
+  it("добавляет колонки правил поиска в старую базу и идемпотентна", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-migrate-"));
+    const file = path.join(dir, "old.db");
+    const legacy = new DatabaseSync(file);
+    legacy.exec(`
+      CREATE TABLE watchlists (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        query TEXT NOT NULL,
+        parsed_json TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL,
+        matches_total INTEGER NOT NULL DEFAULT 0
+      );
+      INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total)
+      VALUES ('iphone 13', '{"meaningful":true}', 1, 1, 0);
+    `);
+    legacy.close();
+
+    const db = openDb(file);
+    const cols = (db.prepare("PRAGMA table_info(watchlists)").all() as unknown as { name: string }[]).map((c) => c.name);
+    expect(cols).toEqual(expect.arrayContaining(["notify", "min_discount_pct"]));
+    const row = db.prepare("SELECT notify, min_discount_pct FROM watchlists").get() as {
+      notify: number;
+      min_discount_pct: number | null;
+    };
+    expect(row.notify).toBe(1);
+    expect(row.min_discount_pct).toBeNull();
+    const notifCols = (db.prepare("PRAGMA table_info(notifications)").all() as unknown as { name: string }[]).map(
+      (c) => c.name
+    );
+    expect(notifCols).toEqual(
+      expect.arrayContaining([
+        "dedupe_key",
+        "listing_id",
+        "priority",
+        "status",
+        "attempts",
+        "next_attempt_at",
+        "sent_at",
+        "watchlist_ids",
+        "discount_pct",
+        "source"
+      ])
+    );
+    db.close();
+
+    // Повторное открытие не падает и сохраняет данные
+    const again = openDb(file);
+    expect(Number((again.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n)).toBe(1);
+    again.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("служебные ключи уведомлений не мешают считать пустую базу пустой, а seedDemo чистит очередь", () => {
+    const db = openDb(":memory:");
+    setTelegramEnv();
+    insertWatchlist(db);
+    insertLot(db, { id: "old-demo" });
+    expect(enqueueListingNotification(db, snapshot("old-demo"), [1], NOW)).toBe(true);
+    expect(getMeta(db, NOTIFICATION_SETTINGS_META_KEY)).toBeNull();
+    patchNotificationSettings(db, { mode: "digest" });
+    expect(getMeta(db, NOTIFICATION_SETTINGS_META_KEY)).toContain("digest");
+
+    seedDemo(db, NOW, seededRnd(24), { allowDestroyLive: true });
+    // Настройки пользователя пережили пересборку демо, очередь — нет
+    expect(getNotificationSettings(db).mode).toBe("digest");
+    expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(0);
+    db.close();
+  });
+});
+
+describe("настройки и статус уведомлений", () => {
+  it("патч настроек сохраняется, валидация возвращает ошибки", () => {
+    const db = openDb(":memory:");
+    expect(getNotificationSettings(db)).toMatchObject({ enabled: true, mode: "instant", digestMinutes: 60 });
+    const ok = patchNotificationSettings(db, {
+      enabled: false,
+      mode: "digest",
+      digestMinutes: 30,
+      quietHours: { enabled: true, start: "23:00", end: "07:00" },
+      minDiscountPct: 12.5
+    });
+    expect(ok.ok).toBe(true);
+    expect(getNotificationSettings(db)).toEqual({
+      enabled: false,
+      mode: "digest",
+      digestMinutes: 30,
+      quietHours: { enabled: true, start: "23:00", end: "07:00" },
+      minDiscountPct: 12.5
+    });
+    const bad = patchNotificationSettings(db, { digestMinutes: 5 });
+    expect(bad.ok).toBe(false);
+    if (!bad.ok) expect(bad.error).toMatch(/digestMinutes/);
+    expect(getNotificationSettings(db).digestMinutes).toBe(30);
+    db.close();
+  });
+
+  it("статус учитывает настройку канала, тихие часы и счётчики", () => {
+    const db = openDb(":memory:");
+    setTelegramEnv();
+    const status0 = getNotificationStatus(db, "olx", NOW);
+    expect(status0).toMatchObject({
+      configured: true,
+      enabled: true,
+      mode: "instant",
+      quietNow: false,
+      pending: 0,
+      sent24h: 0,
+      failed24h: 0,
+      lastSentAt: null,
+      nextAttemptAt: null,
+      lastError: null
+    });
+    expect(getNotificationStatus(db, "demo", NOW)).toMatchObject({ configured: false, enabled: false });
+
+    insertWatchlist(db);
+    enqueueListingNotification(db, snapshot("n-1"), [1], NOW);
+    expect(getNotificationStatus(db, "olx", NOW).pending).toBe(1);
+    expect(getNotificationStatus(db, "olx", NOW).nextAttemptAt).toBe(NOW);
+
+    patchNotificationSettings(db, { enabled: false, quietHours: { enabled: true, start: "23:00", end: "08:00" } });
+    const night = new Date(2026, 0, 10, 23, 30).getTime();
+    expect(getNotificationStatus(db, "olx", night)).toMatchObject({ configured: true, enabled: false, quietNow: true });
+
+    const state = getNotificationState(db, "olx", night);
+    expect(state.settings.enabled).toBe(false);
+    expect(state.status.pending).toBe(1);
+    db.close();
+  });
+});
+
+describe("постановка в очередь", () => {
+  let db: Db;
+
+  beforeEach(() => {
+    db = openDb(":memory:");
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it("без настроенного Telegram или при выключенном канале очередь не растёт", () => {
+    insertWatchlist(db);
+    expect(enqueueListingNotification(db, snapshot("a"), [1], NOW)).toBe(false);
+    setTelegramEnv();
+    patchNotificationSettings(db, { enabled: false });
+    expect(enqueueListingNotification(db, snapshot("a"), [1], NOW)).toBe(false);
+    expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(0);
+  });
+
+  it("одно объявление — одна запись; повторный поиск дополняет watchlist_ids и повышает приоритет", () => {
+    setTelegramEnv();
+    const w1 = insertWatchlist(db, { query: "iphone 13 pro до 250к Алматы" });
+    const w2 = insertWatchlist(db, { query: "iphone 13 pro 128gb Алматы" });
+    expect(enqueueListingNotification(db, snapshot("lot-x", { discountPct: 12, score: 50, verdict: "fair" }), [w1], NOW)).toBe(
+      true
+    );
+    // Второй поиск по тому же лоту: дубликата нет, список поисков объединён
+    expect(enqueueListingNotification(db, snapshot("lot-x", { discountPct: 12, score: 50, verdict: "fair" }), [w2], NOW)).toBe(
+      false
+    );
+    const rows = db.prepare("SELECT * FROM notifications").all() as unknown as {
+      priority: number;
+      status: string;
+      watchlist_ids: string;
+      discount_pct: number | null;
+      source: string;
+    }[];
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0].watchlist_ids)).toEqual([w1, w2].sort((a, b) => a - b));
+    expect(rows[0].priority).toBe(2);
+    expect(rows[0].status).toBe("pending");
+    expect(rows[0].source).toBe("olx");
+  });
+
+  it("учитывает notify=false и пороги скидки поиска и глобальный; suspicious обходит порог", () => {
+    setTelegramEnv();
+    const silent = insertWatchlist(db, { notify: false });
+    expect(enqueueListingNotification(db, snapshot("l1"), [silent], NOW)).toBe(false);
+
+    const strict = insertWatchlist(db, { minDiscountPct: 20 });
+    expect(enqueueListingNotification(db, snapshot("l2", { discountPct: 15 }), [strict], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("l3", { discountPct: 20 }), [strict], NOW)).toBe(true);
+    expect(enqueueListingNotification(db, snapshot("l4", { discountPct: -30, verdict: "suspicious" }), [strict], NOW)).toBe(
+      true
+    );
+    // Если один из поисков не проходит порог, в уведомлении остаётся только прошедший
+    const normal = insertWatchlist(db, { minDiscountPct: 5 });
+    const w2 = insertWatchlist(db, { minDiscountPct: null });
+    expect(enqueueListingNotification(db, snapshot("l5", { discountPct: 7 }), [normal, w2], NOW)).toBe(true);
+    const row = db.prepare("SELECT watchlist_ids FROM notifications WHERE listing_id = 'l5'").get() as {
+      watchlist_ids: string;
+    };
+    expect(JSON.parse(row.watchlist_ids)).toEqual([normal, w2].sort((a, b) => a - b));
+
+    patchNotificationSettings(db, { minDiscountPct: 50 });
+    expect(enqueueListingNotification(db, snapshot("l6", { discountPct: 47, verdict: "deal" }), [w2], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("l7", { discountPct: null, verdict: "suspicious" }), [w2], NOW)).toBe(
+      true
+    );
+  });
+
+  it("matchAndAlert ставит в очередь только с queue: true; in-app алерты создаются всегда", () => {
+    setTelegramEnv();
+    const w = insertWatchlist(db, { query: "iphone 13 pro до 250к Алматы" });
+    const lotId = insertLot(db, { id: "match-1", price: 150_000 });
+    const listing = {
+      id: lotId,
+      modelKey: "iphone-13-pro",
+      modelName: "iPhone 13 Pro",
+      storageGb: 128,
+      price: 150_000,
+      city: "Алматы",
+      title: "iPhone 13 Pro 128GB",
+      description: "Состояние хорошее, без дефектов",
+      condition: "good"
+    };
+    // Как при ретро-матчинге: без queue — алерт есть, уведомления нет
+    expect(matchAndAlert(db, listing, NOW, { watchlistId: w })).toEqual([w]);
+    expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(0);
+
+    const lot2 = insertLot(db, { id: "match-2", price: 160_000 });
+    const hits = matchAndAlert(db, { ...listing, id: lot2, price: 160_000 }, NOW, { queue: true });
+    expect(hits).toEqual([w]);
+    const rows = db.prepare("SELECT * FROM notifications").all() as unknown as {
+      listing_id: string;
+      priority: number;
+      watchlist_ids: string;
+    }[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0].listing_id).toBe("match-2");
+    expect(JSON.parse(rows[0].watchlist_ids)).toEqual([w]);
+    expect([1, 2, 3]).toContain(rows[0].priority);
+    // Повторный ingest того же лота не плодит уведомления и алерты
+    expect(matchAndAlert(db, { ...listing, id: lot2, price: 160_000 }, NOW + 1000, { queue: true })).toEqual([]);
+    expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(1);
+  });
+});
+
+describe("диспетчер очереди", () => {
+  let db: Db;
+
+  beforeEach(() => {
+    db = openDb(":memory:");
+    setTelegramEnv();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function addPending(
+    id: string,
+    priority: number,
+    opts: { createdAt?: number; dueAt?: number; discount?: number } = {}
+  ): void {
+    db.prepare(
+      `INSERT INTO notifications(dedupe_key, listing_id, kind, priority, status, attempts, next_attempt_at, created_at,
+        sent_at, text, digest_line, error, watchlist_ids, discount_pct, source)
+       VALUES (?, ?, 'alert', ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, '[1]', ?, 'olx')`
+    ).run(
+      id,
+      id,
+      priority,
+      opts.dueAt ?? NOW,
+      opts.createdAt ?? NOW,
+      `<b>${id}</b>`,
+      id,
+      opts.discount ?? null
+    );
+  }
+
+  it("мгновенный режим: отправляет по приоритету, помечает sent и соблюдает лимит 3 за тик", async () => {
+    addPending("low", 3, { createdAt: NOW - 4000 });
+    addPending("high", 1, { createdAt: NOW - 3000 });
+    addPending("mid", 2, { createdAt: NOW - 2000 });
+    addPending("extra", 3, { createdAt: NOW - 1000 });
+    const sent: string[] = [];
+    const dispatcher = createNotificationDispatcher(db, {
+      mode: "olx",
+      now: () => NOW,
+      send: async (html) => {
+        sent.push(html);
+        return { ok: true, retryable: false, status: 200, error: null, retryAfterMs: null };
+      }
+    });
+    await dispatcher.pumpNow();
+    expect(sent).toEqual(["<b>high</b>", "<b>mid</b>", "<b>low</b>"]);
+    expect(getNotificationStatus(db, "olx", NOW)).toMatchObject({ pending: 1, sent24h: 3, lastSentAt: NOW });
+    await dispatcher.pumpNow();
+    expect(sent).toEqual(["<b>high</b>", "<b>mid</b>", "<b>low</b>", "<b>extra</b>"]);
+    expect(getNotificationStatus(db, "olx", NOW)).toMatchObject({ pending: 0, sent24h: 4 });
+    dispatcher.stop();
+    dispatcher.stop();
+    await dispatcher.pumpNow();
+    expect(sent).toHaveLength(4);
+  });
+
+  it("временная ошибка планирует повтор с задержкой, постоянная — сразу failed; после 5 попыток failed", async () => {
+    addPending("retry", 1);
+    let clock = NOW;
+    const calls: number[] = [];
+    let result = { ok: false, retryable: true, status: 500, error: "HTTP 500", retryAfterMs: null as number | null };
+    const dispatcher = createNotificationDispatcher(db, {
+      mode: "olx",
+      now: () => clock,
+      send: async () => {
+        calls.push(clock);
+        return result;
+      }
+    });
+    await dispatcher.pumpNow();
+    let row = db.prepare("SELECT * FROM notifications WHERE listing_id = 'retry'").get() as unknown as {
+      status: string;
+      attempts: number;
+      next_attempt_at: number;
+      error: string | null;
+    };
+    expect(row).toMatchObject({ status: "pending", attempts: 1, error: "HTTP 500" });
+    expect(row.next_attempt_at).toBe(NOW + 60_000);
+    // До наступления срока повтора не отправляем
+    clock = NOW + 59_999;
+    await dispatcher.pumpNow();
+    expect(calls).toHaveLength(1);
+    // Retry-After больше базовой задержки — ждём его
+    clock = NOW + 60_000;
+    result = { ok: false, retryable: true, status: 429, error: "Too Many Requests", retryAfterMs: 600_000 };
+    await dispatcher.pumpNow();
+    row = db.prepare("SELECT * FROM notifications WHERE listing_id = 'retry'").get() as unknown as typeof row;
+    expect(row.next_attempt_at).toBe(clock + 600_000);
+    expect(row.attempts).toBe(2);
+    // Дальше без ожидания — до 5 попыток
+    clock += 600_000;
+    result = { ok: false, retryable: true, status: 502, error: "Bad Gateway", retryAfterMs: null };
+    await dispatcher.pumpNow();
+    clock = (db.prepare("SELECT next_attempt_at FROM notifications").get() as { next_attempt_at: number }).next_attempt_at;
+    await dispatcher.pumpNow();
+    clock = (db.prepare("SELECT next_attempt_at FROM notifications").get() as { next_attempt_at: number }).next_attempt_at;
+    await dispatcher.pumpNow();
+    row = db.prepare("SELECT * FROM notifications WHERE listing_id = 'retry'").get() as unknown as typeof row;
+    expect(row.attempts).toBe(5);
+    expect(row.status).toBe("failed");
+    // failed больше не отправляется и не повторяется
+    clock += 10_000_000;
+    await dispatcher.pumpNow();
+    expect(calls).toHaveLength(5);
+
+    addPending("perm", 1);
+    result = { ok: false, retryable: false, status: 400, error: "Bad Request: chat not found", retryAfterMs: null };
+    await dispatcher.pumpNow();
+    const perm = db.prepare("SELECT * FROM notifications WHERE listing_id = 'perm'").get() as unknown as {
+      status: string;
+      attempts: number;
+      error: string | null;
+    };
+    expect(perm).toMatchObject({ status: "failed", attempts: 1, error: "Bad Request: chat not found" });
+    expect(getNotificationStatus(db, "olx", clock).lastError).toBe("Bad Request: chat not found");
+    dispatcher.stop();
+  });
+
+  it("тихие часы и выключенный канал задерживают отправку; после окончания — отправляет", async () => {
+    let clock = new Date(2026, 0, 10, 23, 30).getTime();
+    addPending("night", 1, { createdAt: clock - 1000, dueAt: clock - 1000 });
+    patchNotificationSettings(db, { quietHours: { enabled: true, start: "23:00", end: "08:00" } });
+    const sent: string[] = [];
+    const dispatcher = createNotificationDispatcher(db, {
+      mode: "olx",
+      now: () => clock,
+      send: async (html) => {
+        sent.push(html);
+        return { ok: true, retryable: false, status: 200, error: null, retryAfterMs: null };
+      }
+    });
+    await dispatcher.pumpNow();
+    expect(sent).toEqual([]);
+    clock = new Date(2026, 0, 11, 8, 0).getTime();
+    await dispatcher.pumpNow();
+    expect(sent).toEqual(["<b>night</b>"]);
+
+    addPending("off", 1, { createdAt: clock - 1000, dueAt: clock - 1000 });
+    patchNotificationSettings(db, { enabled: false, quietHours: { enabled: false } });
+    await dispatcher.pumpNow();
+    expect(sent).toHaveLength(1);
+    expect(getNotificationStatus(db, "olx", clock).pending).toBe(1);
+    dispatcher.stop();
+  });
+
+  it("дайджест: до 10 сигналов одним сообщением, интервал и очередь остатка", async () => {
+    patchNotificationSettings(db, { mode: "digest", digestMinutes: 60 });
+    for (let i = 0; i < 12; i++) addPending(`d-${String(i).padStart(2, "0")}`, i < 2 ? 1 : 2, { createdAt: NOW + i });
+    let clock = NOW;
+    const sent: string[] = [];
+    const dispatcher = createNotificationDispatcher(db, {
+      mode: "olx",
+      now: () => clock,
+      send: async (html) => {
+        sent.push(html);
+        return { ok: true, retryable: false, status: 200, error: null, retryAfterMs: null };
+      }
+    });
+    await dispatcher.pumpNow();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("ДАЙДЖЕСТ");
+    expect(sent[0]).toContain("10 сигналов");
+    expect(sent[0]).toContain("• d-00");
+    expect(sent[0]).toContain("• d-01");
+    expect(sent[0]).toContain("• d-09");
+    expect(sent[0]).not.toContain("• d-10");
+    expect(sent[0]).toContain("Ещё в очереди: 2");
+    expect(Number(getMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY))).toBe(NOW);
+    expect(getNotificationStatus(db, "olx", clock)).toMatchObject({ pending: 2, sent24h: 10 });
+
+    // В пределах интервала второй дайджест не уходит
+    clock = NOW + 59 * 60_000;
+    await dispatcher.pumpNow();
+    expect(sent).toHaveLength(1);
+    // Через час — остаток
+    clock = NOW + 60 * 60_000;
+    await dispatcher.pumpNow();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toContain("2 сигнала");
+    expect(sent[1]).not.toContain("Ещё в очереди");
+    expect(getNotificationStatus(db, "olx", clock).pending).toBe(0);
+    dispatcher.stop();
+  });
+
+  it("ретеншн: устаревшие pending → skipped, sent/failed/skipped чистятся по TTL", async () => {
+    const day = 24 * 3600 * 1000;
+    addPending("stale-pending", 1, { createdAt: NOW - NOTIFICATION_LIMITS.pendingTtlMs - 1, dueAt: NOW });
+    db.prepare(
+      `INSERT INTO notifications(dedupe_key, listing_id, priority, status, attempts, next_attempt_at, created_at, sent_at, text, digest_line, watchlist_ids, source)
+       VALUES ('old-sent', 'old-sent', 1, 'sent', 1, ?, ?, ?, ?, 'x', '[]', 'olx')`
+    ).run(NOW, NOW - 20 * day, NOW - 20 * day, "x");
+    db.prepare(
+      `INSERT INTO notifications(dedupe_key, listing_id, priority, status, attempts, next_attempt_at, created_at, text, digest_line, watchlist_ids, source)
+       VALUES ('old-failed', 'old-failed', 1, 'failed', 5, ?, ?, 'x', 'x', '[]', 'olx')`
+    ).run(NOW, NOW - 31 * day);
+    db.prepare(
+      `INSERT INTO notifications(dedupe_key, listing_id, priority, status, attempts, next_attempt_at, created_at, text, digest_line, watchlist_ids, source)
+       VALUES ('old-skipped', 'old-skipped', 1, 'skipped', 0, ?, ?, 'x', 'x', '[]', 'olx')`
+    ).run(NOW, NOW - 8 * day);
+    // Свежая запись должна остаться
+    addPending("fresh", 1, { createdAt: NOW - 1000 });
+
+    const dispatcher = createNotificationDispatcher(db, {
+      mode: "olx",
+      now: () => NOW,
+      send: async () => ({ ok: true, retryable: false, status: 200, error: null, retryAfterMs: null })
+    });
+    await dispatcher.pumpNow();
+    const statuses = Object.fromEntries(
+      (db.prepare("SELECT listing_id, status FROM notifications").all() as unknown as { listing_id: string; status: string }[]).map(
+        (r) => [r.listing_id, r.status]
+      )
+    );
+    expect(statuses).toEqual({ "stale-pending": "skipped", fresh: "sent" });
+    dispatcher.stop();
+  });
+
+  it("ошибка отправки дайджеста не теряет сигналы и повторяется", async () => {
+    patchNotificationSettings(db, { mode: "digest", digestMinutes: 15 });
+    addPending("dg", 1);
+    let clock = NOW;
+    let fail = true;
+    const sent: string[] = [];
+    const dispatcher = createNotificationDispatcher(db, {
+      mode: "olx",
+      now: () => clock,
+      send: async (html) => {
+        if (fail) return { ok: false, retryable: true, status: 500, error: "HTTP 500", retryAfterMs: null };
+        sent.push(html);
+        return { ok: true, retryable: false, status: 200, error: null, retryAfterMs: null };
+      }
+    });
+    await dispatcher.pumpNow();
+    expect(Number(getMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY) ?? "0")).toBe(0);
+    expect(getNotificationStatus(db, "olx", clock)).toMatchObject({ pending: 1, failed24h: 0 });
+    fail = false;
+    clock = NOW + 60_000;
+    await dispatcher.pumpNow();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain("• dg");
+    expect(getNotificationStatus(db, "olx", clock)).toMatchObject({ pending: 0, sent24h: 1 });
+    dispatcher.stop();
+  });
+});
+
+describe("тестовая отправка", () => {
+  it("возвращает 409 без настроенного Telegram", async () => {
+    const db = openDb(":memory:");
+    const res = await sendTestNotification(db, "olx", NOW);
+    expect(res).toMatchObject({ ok: false, status: 409 });
+    db.close();
+  });
+
+  it("отправляет тестовое сообщение и держит паузу 30 секунд", async () => {
+    setTelegramEnv();
+    const calls: { url: string; body: { text: string; chat_id: string } }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push({ url: String(url), body: JSON.parse(String(init.body)) });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      })
+    );
+    const db = openDb(":memory:");
+    expect(await sendTestNotification(db, "olx", NOW)).toEqual({ ok: true });
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toContain("https://api.telegram.org/bot");
+    expect(calls[0].body.text).toContain("проверка связи");
+    expect(calls[0].body.text).not.toContain("test-token");
+
+    const again = await sendTestNotification(db, "olx", NOW + 10_000);
+    expect(again).toMatchObject({ ok: false, status: 429 });
+    expect(calls).toHaveLength(1);
+    expect(await sendTestNotification(db, "olx", NOW + NOTIFICATION_LIMITS.testCooldownMs)).toEqual({ ok: true });
+    expect(calls).toHaveLength(2);
+    db.close();
+  });
+
+  it("ошибка Telegram возвращается как 502 с текстом без токена", async () => {
+    setTelegramEnv();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify({ ok: false, description: "Bad Request: chat not found" }), { status: 400 }))
+    );
+    const db = openDb(":memory:");
+    const res = await sendTestNotification(db, "olx", NOW);
+    expect(res).toMatchObject({ ok: false, status: 502 });
+    if (!res.ok) {
+      expect(res.error).toContain("chat not found");
+      expect(res.error).not.toContain("test-token");
+    }
+    db.close();
+  });
+});

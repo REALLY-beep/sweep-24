@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # 222 tests in 16 files (domain, ingest, API, runtime, capabilities, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
+npm test           # 252 tests in 20 files (domain, ingest, API, runtime, notifications, capabilities, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
 npm run typecheck
 npm run build
 ```
@@ -35,12 +35,13 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - HTTP API → `server/app.test.ts` using Fastify `inject` with an in-memory database;
    - server lifecycle/static/CSP and ingest start/stop → `server/runtime.test.ts`;
    - capability contract and access state → `shared/capabilities.ts`, `server/services/capabilities.test.ts`;
+   - notification settings, queue, dispatcher and notification API → `shared/notifications.test.ts`, `server/services/notifications.test.ts`, `server/app.notifications.test.ts`, `server/runtime.notifications.test.ts`;
    - diagnostics, access/build endpoint and GitHub release check → `server/services/diagnostics.test.ts`, `server/services/updates.test.ts`, `server/app.status.test.ts`;
    - desktop updater and Windows-only PowerShell helper → `desktop/updater.test.ts`, `desktop/apply-update.test.ts`;
    - CLI scripts → `server/scripts/seed.test.ts`.
 
    Keep tests offline: no real OLX/Telegram requests, use temporary or in-memory databases and clean up environment variables (`SWEEP_DB`, `SWEEP_DEMO_DB`, `TELEGRAM_*`, etc.) in tests.
-5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR.
+5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR. Changes in `desktop/main.cjs` and `desktop/preload.cjs` have no automated tests — smoke-test them in a packaged Windows build (tray, close-to-tray, Exit, autostart, settings persisted in `desktop-settings.json`) and describe what you checked in the PR.
 6. If your change affects test counts, version references or features, update `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx` and `CHANGELOG.md`.
 7. Keep UI changes accessible: keyboard reachable, `aria-label`s on icon-only controls, no horizontal overflow at 390 px, check both light and dark themes.
 

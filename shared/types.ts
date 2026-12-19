@@ -100,7 +100,11 @@ export interface HourBucket {
 export interface StatsDTO {
   now: number;
   ingestMode: "demo" | "olx";
+  /** Канал уведомлений активен: Telegram настроен и внешние уведомления включены. */
   telegram: boolean;
+  /** Telegram настроен для текущего режима (независимо от выключателя в настройках). */
+  telegramConfigured: boolean;
+  notificationsPending: number;
   listingsTotal: number;
   listings24h: number;
   deals24h: number;
@@ -122,6 +126,13 @@ export interface WatchlistDTO {
   query: string;
   parsed: ParsedQuery;
   active: boolean;
+  /** Отправлять ли совпадения этого поиска во внешний канал (in-app алерты остаются всегда). */
+  notify: boolean;
+  /**
+   * Порог скидки для этого поиска; null — без отдельного порога
+   * (применяется только глобальный порог из настроек уведомлений).
+   */
+  minDiscountPct: number | null;
   createdAt: number;
   matchesTotal: number;
   lastMatchAt: number | null;
@@ -181,7 +192,10 @@ export interface CoverageDTO {
   hourly: HourBucket[];
   /** Средний перехват текущего источника за 24 ч; null, если объявлений нет. */
   avgLatencySec: number | null;
+  /** Канал уведомлений активен: Telegram настроен и внешние уведомления включены. */
   telegram: boolean;
+  telegramConfigured: boolean;
+  notificationsPending: number;
   lastSweepAt: number | null;
 }
 

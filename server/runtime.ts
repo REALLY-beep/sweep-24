@@ -16,6 +16,7 @@ import { startSimulator, type SimulatorHandle } from "./ingest/simulator";
 import rootPkg from "../package.json";
 import type { AccessStateDTO } from "../shared/capabilities";
 import { getAccessState, type AccessOptions } from "./services/capabilities";
+import { createNotificationDispatcher, type NotificationDispatcher } from "./services/notifications";
 import type { FetchLike as UpdateFetchLike } from "./services/updates";
 
 export type IngestMode = "demo" | "olx";
@@ -141,6 +142,8 @@ function cleanupLegacyDemo(db: Db): { listings: number; alerts: number; runs: nu
   const listings = Number(db.prepare("DELETE FROM listings WHERE source != 'olx'").run().changes);
   const runs = Number(db.prepare("DELETE FROM crawl_runs WHERE source != 'olx'").run().changes);
   const removedOrphans = Number(db.prepare("DELETE FROM alerts WHERE listing_id NOT IN (SELECT id FROM listings)").run().changes);
+  // Очередь уведомлений прежней демо-версии не должна пережить миграцию на боевую базу.
+  db.prepare("DELETE FROM notifications WHERE listing_id NOT IN (SELECT id FROM listings)").run();
   db.prepare("DELETE FROM meta WHERE key IN ('seeded_at', 'last_tick_at', 'inserted_since_sweep', 'last_sweep_at')").run();
   // Счётчики совпадений пересчитываем по оставшимся боевым алертам только когда в базе
   // действительно были демо-данные (или она помечена как demo): синтетические совпадения
@@ -403,7 +406,9 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   // Жизненный цикл ядра и конвейера сбора разделён: HTTP-ядро и база живут отдельно
   // от ingest. ingest запускается после начала прослушивания порта, останавливается
   // независимо (stopIngest) и может быть запущен снова (startIngest), пока ядро открыто.
-  // Это подготовка к будущему фоновому режиму; сейчас close() останавливает всё.
+  // В настольном приложении на этом разделении держится фоновый режим: закрытие окна
+  // прячет его в трей, ядро и ingest продолжают работать, а close() останавливает всё
+  // при явном выходе.
   let closed = false;
   let ingestRunning = false;
   let ingestStart: (() => void) | null = null;
@@ -462,9 +467,14 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     if (ingestSettle) await ingestSettle();
   };
 
+  let notifications: NotificationDispatcher | null = null;
+
   const close = async () => {
     if (closed) return;
     closed = true;
+    notifications?.stop();
+    await notifications?.whenIdle();
+    notifications = null;
     await stopIngest();
     // Если запуск ingest завершился ошибкой, stopIngest уже вызван в catch — всё равно ждём завершения опроса.
     if (ingestSettle) await ingestSettle();
@@ -494,6 +504,10 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     await close();
     throw err;
   }
+  // Очередь уведомлений живёт отдельно от ingest: она дочитывает накопленные
+  // сигналы даже после остановки сбора, но останавливается до закрытия базы.
+  notifications = createNotificationDispatcher(db, { mode, log });
+  notifications.start();
   log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
 
   return {

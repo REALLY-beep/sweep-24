@@ -1,4 +1,5 @@
 import type { Db } from "../db";
+import { enqueueListingNotification } from "../services/notifications";
 import { matchListing, type MatchableListing } from "./matcher";
 import type { ParsedQuery } from "./normalize";
 
@@ -9,17 +10,21 @@ export interface WatchlistRow {
   active: number;
   created_at: number;
   matches_total: number;
+  notify: number;
+  min_discount_pct: number | null;
 }
 
 /**
  * Проверяет объявление по активным поискам и создаёт алерты.
  * Если передан opts.watchlistId — проверяется только этот поиск (точечная ретро-проверка).
+ * opts.queue включает постановку в очередь Telegram; ретро-матчинг и seed её не включают,
+ * чтобы создание поиска не спамило старыми лотами.
  */
 export function matchAndAlert(
   db: Db,
   listing: MatchableListing & { id: string },
   createdAt: number = Date.now(),
-  opts: { watchlistId?: number } = {}
+  opts: { watchlistId?: number; queue?: boolean } = {}
 ): number[] {
   const rows = (
     opts.watchlistId != null
@@ -43,5 +48,47 @@ export function matchAndAlert(
       hit.push(w.id);
     }
   }
+
+  if (opts.queue && hit.length > 0) {
+    const row = db
+      .prepare("SELECT id, title, price, city, discount_pct, verdict, score, url, source FROM listings WHERE id = ?")
+      .get(listing.id) as
+      | {
+          id: string;
+          title: string;
+          price: number;
+          city: string;
+          discount_pct: number | null;
+          verdict: string | null;
+          score: number | null;
+          url: string;
+          source: string;
+        }
+      | undefined;
+    if (row) {
+      try {
+        enqueueListingNotification(
+          db,
+          {
+            id: row.id,
+            title: row.title,
+            price: row.price,
+            city: row.city,
+            discountPct: row.discount_pct,
+            verdict: row.verdict ?? "unknown",
+            score: row.score,
+            url: row.url,
+            source: row.source
+          },
+          hit,
+          createdAt
+        );
+      } catch (err) {
+        // Сбой очереди не должен отменять уже созданные in-app алерты и запись лота.
+        console.warn(`[notifications] не удалось поставить лот ${listing.id} в очередь:`, err);
+      }
+    }
+  }
+
   return hit;
 }

@@ -4,7 +4,6 @@ import { matchAndAlert } from "../domain/alerts";
 import { generateLiveListing, seededRnd, type Rnd } from "../domain/demo";
 import { CITIES, pickWeighted } from "../domain/ontology";
 import { assertDemoWritable, DemoWriteBlockedError, inspectDatabase } from "../domain/seed";
-import { formatAlertMessage, notifyTelegram } from "../domain/telegram";
 import type { ListingDTO, TickResponse } from "../../shared/types";
 import { toListingDTO } from "../services/queries";
 
@@ -57,7 +56,6 @@ export function tickOnce(
   const now = opts.now ?? Date.now();
   const rnd = opts.rnd ?? Math.random;
   const count = Math.max(1, opts.count ?? 1);
-  const pendingMessages: string[] = [];
 
   // Проверка допустимости демо-записи и сама запись — в одной транзакции:
   // неклассифицированная или боевая база не должна получить синтетические лоты
@@ -88,27 +86,10 @@ export function tickOnce(
           description: listing.description,
           condition: listing.condition
         },
-        caughtAt
+        caughtAt,
+        { queue: !opts.silent }
       );
       alerts += hits.length;
-
-      if (hits.length > 0 && !opts.silent) {
-        // Синтетические лоты: Telegram выключен по умолчанию, при явном включении — с префиксом DEMO и без ссылки
-        pendingMessages.push(
-          formatAlertMessage(
-            {
-              title: dto.title,
-              price: dto.price,
-              city: dto.city,
-              discountPct: dto.discountPct,
-              verdict: dto.verdict,
-              url: dto.url,
-              score: dto.score ?? 0
-            },
-            { demo: true }
-          )
-        );
-      }
     }
 
     const prev = Number(getMeta(db, "inserted_since_sweep") ?? "0");
@@ -117,8 +98,6 @@ export function tickOnce(
     return { created, alerts };
   });
 
-  // Уведомления отправляем только после успешной фиксации транзакции.
-  for (const msg of pendingMessages) void notifyTelegram(msg, { demo: true });
   return result;
 }
 
@@ -129,6 +108,9 @@ export function pruneListings(db: Db, now: number = Date.now()): number {
   return withTransaction(db, () => {
     assertDemoWritable(db);
     const cutoff = now - 48 * 3600 * 1000;
+    db.prepare(
+      "DELETE FROM notifications WHERE status = 'pending' AND listing_id IN (SELECT id FROM listings WHERE source = 'demo' AND caught_at < ? AND favorite = 0 AND status = 'new')"
+    ).run(cutoff);
     db.prepare(
       "DELETE FROM alerts WHERE listing_id IN (SELECT id FROM listings WHERE source = 'demo' AND caught_at < ? AND favorite = 0 AND status = 'new')"
     ).run(cutoff);
@@ -145,6 +127,7 @@ export function pruneListings(db: Db, now: number = Date.now()): number {
         .all(excess) as unknown as { id: string }[];
       for (const { id } of ids) {
         db.prepare("DELETE FROM alerts WHERE listing_id = ?").run(id);
+        db.prepare("DELETE FROM notifications WHERE status = 'pending' AND listing_id = ?").run(id);
         removed += Number(db.prepare("DELETE FROM listings WHERE id = ? AND source = 'demo'").run(id).changes);
       }
     }

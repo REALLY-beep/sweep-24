@@ -49,9 +49,28 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-export async function notifyTelegram(html: string, opts: { demo?: boolean } = {}): Promise<boolean> {
+export interface TelegramSendResult {
+  ok: boolean;
+  /** Имеет ли смысл повторять отправку позже. */
+  retryable: boolean;
+  status: number | null;
+  error: string | null;
+  retryAfterMs: number | null;
+}
+
+/**
+ * Одна отправка в Telegram с классификацией ошибки. Диспетчер уведомлений
+ * вызывает её с maxAttempts=1 и сам планирует повторы; notifyTelegram
+ * сохраняет прежнее поведение с тремя попытками на 429.
+ */
+export async function sendTelegramMessage(
+  html: string,
+  opts: { demo?: boolean; maxAttempts?: number; signal?: AbortSignal } = {}
+): Promise<TelegramSendResult> {
   const demo = Boolean(opts.demo);
-  if (!telegramConfigured(demo ? "demo" : "olx")) return false;
+  if (!telegramConfigured(demo ? "demo" : "olx")) {
+    return { ok: false, retryable: false, status: null, error: "Telegram не настроен", retryAfterMs: null };
+  }
   const token = process.env.TELEGRAM_BOT_TOKEN as string;
   const chat = process.env.TELEGRAM_CHAT_ID as string;
   const body = JSON.stringify({
@@ -60,14 +79,25 @@ export async function notifyTelegram(html: string, opts: { demo?: boolean } = {}
     parse_mode: "HTML",
     disable_web_page_preview: true
   });
+  const maxAttempts = Math.max(1, Math.min(3, Math.floor(opts.maxAttempts ?? 3)));
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    const onAbort = () => controller.abort();
+    if (opts.signal) {
+      if (opts.signal.aborted) {
+        clearTimeout(timer);
+        return { ok: false, retryable: true, status: null, error: "отправка отменена", retryAfterMs: null };
+      }
+      opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
     try {
       const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
-        signal: AbortSignal.timeout(8000)
+        signal: controller.signal
       });
       // Всегда дочитываем тело ответа, чтобы не оставлять соединение висеть
       let raw = "";
@@ -76,7 +106,7 @@ export async function notifyTelegram(html: string, opts: { demo?: boolean } = {}
       } catch {
         // тело недоступно — обработаем статус
       }
-      if (res.ok) return true;
+      if (res.ok) return { ok: true, retryable: false, status: res.status, error: null, retryAfterMs: null };
 
       let description = "";
       if (raw) {
@@ -87,26 +117,42 @@ export async function notifyTelegram(html: string, opts: { demo?: boolean } = {}
           // не JSON
         }
       }
+      const header = res.headers?.get?.("retry-after") ?? null;
+      const seconds = header != null ? Number(header) : Number.NaN;
+      const retryAfterMs =
+        Number.isFinite(seconds) && seconds >= 0 ? Math.min(15 * 60_000, Math.round(seconds * 1000)) : null;
+      const retryable = res.status === 429 || res.status >= 500;
       // 429 — ограниченное число повторов с учётом Retry-After
-      if (res.status === 429 && attempt < 2) {
-        const header = res.headers?.get?.("retry-after") ?? null;
-        const seconds = header != null ? Number(header) : Number.NaN;
-        const waitMs =
-          Number.isFinite(seconds) && seconds >= 0 ? Math.min(10_000, Math.round(seconds * 1000)) : 1000 * (attempt + 1);
+      if (res.status === 429 && attempt < maxAttempts - 1) {
+        const waitMs = retryAfterMs != null ? Math.min(10_000, retryAfterMs) : 1000 * (attempt + 1);
         if (waitMs > 0) await sleep(waitMs);
         continue;
       }
-      console.warn(
-        `[telegram] отправка отклонена: HTTP ${res.status}${description ? ` — ${sanitize(description, token)}` : ""}`
-      );
-      return false;
+      const error = description || `HTTP ${res.status}`;
+      console.warn(`[telegram] отправка отклонена: HTTP ${res.status}${description ? ` — ${sanitize(description, token)}` : ""}`);
+      return { ok: false, retryable, status: res.status, error: sanitize(error, token), retryAfterMs };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      const aborted = controller.signal.aborted && !opts.signal?.aborted;
       console.warn("[telegram] сетевая ошибка:", sanitize(message, token));
-      return false;
+      return {
+        ok: false,
+        retryable: true,
+        status: null,
+        error: sanitize(aborted ? "истёк таймаут отправки" : message, token),
+        retryAfterMs: null
+      };
+    } finally {
+      clearTimeout(timer);
+      opts.signal?.removeEventListener("abort", onAbort);
     }
   }
-  return false;
+  return { ok: false, retryable: true, status: null, error: "не удалось отправить сообщение", retryAfterMs: null };
+}
+
+export async function notifyTelegram(html: string, opts: { demo?: boolean } = {}): Promise<boolean> {
+  const result = await sendTelegramMessage(html, { demo: opts.demo, maxAttempts: 3 });
+  return result.ok;
 }
 
 export function formatAlertMessage(
@@ -139,4 +185,40 @@ export function formatAlertMessage(
     if (url) lines.push(`<a href="${esc(url)}">Открыть объявление</a>`);
   }
   return lines.join("\n");
+}
+
+/** Компактная строка для дайджеста: до 10 сигналов в одном сообщении. */
+export function formatDigestLine(
+  l: {
+    title: string;
+    price: number;
+    city: string;
+    discountPct: number | null;
+    verdict: string;
+    url: string;
+  },
+  opts: { demo?: boolean } = {}
+): string {
+  const price = Math.round(l.price).toLocaleString("ru-RU").replace(/\u00a0/g, " ");
+  const parts: string[] = [];
+  if (l.verdict === "suspicious") parts.push("⚠");
+  parts.push(`<b>${esc(l.title)}</b>`, `${price} ₸`, esc(l.city));
+  if (l.discountPct != null) {
+    const sign = l.discountPct > 0 ? "+" : "";
+    parts.push(`${sign}${l.discountPct.toFixed(1)}%`);
+  }
+  let line = parts.join(" · ");
+  if (!opts.demo) {
+    const url = safeTelegramUrl(l.url);
+    if (url) line += ` · <a href="${esc(url)}">открыть</a>`;
+  }
+  return line;
+}
+
+/** Тестовое сообщение из настроек: не содержит данных объявлений и секретов. */
+export function formatTestMessage(opts: { demo?: boolean } = {}): string {
+  return [
+    `${opts.demo ? "<b>DEMO</b> · " : ""}<b>SWEEP (24) · проверка связи</b>`,
+    "Канал уведомлений настроен. Это тестовое сообщение отправлено из настроек пульта."
+  ].join("\n");
 }

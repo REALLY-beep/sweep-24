@@ -59,6 +59,8 @@ CREATE TABLE IF NOT EXISTS watchlists (
   query TEXT NOT NULL,
   parsed_json TEXT NOT NULL,
   active INTEGER NOT NULL DEFAULT 1,
+  notify INTEGER NOT NULL DEFAULT 1,
+  min_discount_pct REAL,
   created_at INTEGER NOT NULL,
   matches_total INTEGER NOT NULL DEFAULT 0
 );
@@ -72,6 +74,27 @@ CREATE TABLE IF NOT EXISTS alerts (
   UNIQUE(listing_id, watchlist_id)
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS notifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dedupe_key TEXT NOT NULL UNIQUE,
+  listing_id TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'alert',
+  priority INTEGER NOT NULL DEFAULT 3,
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  sent_at INTEGER,
+  text TEXT NOT NULL,
+  digest_line TEXT NOT NULL,
+  error TEXT,
+  watchlist_ids TEXT NOT NULL DEFAULT '[]',
+  discount_pct REAL,
+  source TEXT NOT NULL DEFAULT 'olx'
+);
+CREATE INDEX IF NOT EXISTS idx_notifications_due ON notifications(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS crawl_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,6 +117,21 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 `;
 
+/**
+ * Идемпотентная миграция старых баз: добавляет колонки правил поиска,
+ * не пересоздавая таблицы и не теряя данные. Вызывается после SCHEMA.
+ */
+function migrateSchema(db: Db): void {
+  const watchlistColumns = db.prepare("PRAGMA table_info(watchlists)").all() as unknown as { name: string }[];
+  const names = new Set(watchlistColumns.map((c) => c.name));
+  if (!names.has("notify")) {
+    db.exec("ALTER TABLE watchlists ADD COLUMN notify INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!names.has("min_discount_pct")) {
+    db.exec("ALTER TABLE watchlists ADD COLUMN min_discount_pct REAL");
+  }
+}
+
 export function openDb(dbPath?: string): Db {
   const file = dbPath ?? process.env.SWEEP_DB ?? path.join(process.cwd(), "data", "sweep.db");
   if (file !== ":memory:") {
@@ -104,6 +142,7 @@ export function openDb(dbPath?: string): Db {
   db.function("ru_lower", (s) => String(s ?? "").toLowerCase().replace(/ё/g, "е"));
   db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
   db.exec(SCHEMA);
+  migrateSchema(db);
   return db;
 }
 

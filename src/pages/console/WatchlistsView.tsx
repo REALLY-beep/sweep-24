@@ -42,6 +42,12 @@ export function WatchlistsView() {
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [confirmDel, setConfirmDel] = useState<number | null>(null);
+  // Правила внешних уведомлений нового поиска
+  const [notifyNew, setNotifyNew] = useState(true);
+  const [minDiscountNew, setMinDiscountNew] = useState("");
+  // Черновики порогов для существующих поисков (id → строка поля)
+  const [discountDrafts, setDiscountDrafts] = useState<Record<number, string>>({});
+  const [ruleNotice, setRuleNotice] = useState<string | null>(null);
 
   const watchlists = usePolling(api.watchlists, 6000, []);
   const alerts = usePolling((signal) => api.alerts(6, signal), 5000, []);
@@ -91,10 +97,19 @@ export function WatchlistsView() {
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSubmit) return;
+    let minDiscountPct: number | null = null;
+    const rawDiscount = minDiscountNew.trim().replace(",", ".");
+    if (rawDiscount !== "") {
+      minDiscountPct = Number(rawDiscount);
+      if (!Number.isFinite(minDiscountPct) || minDiscountPct < -100 || minDiscountPct > 100) {
+        setNotice({ type: "err", text: "Порог скидки должен быть числом от −100 до 100 или пустым." });
+        return;
+      }
+    }
     setSubmitting(true);
     setNotice(null);
     try {
-      const res = await api.createWatchlist(cleanQuery);
+      const res = await api.createWatchlist(cleanQuery, { notify: notifyNew, minDiscountPct });
       setNotice({
         type: "ok",
         text: `Поиск создан и поставлен на обход. Проверено ${res.checked} объявлений за 24 ч, совпадений: ${res.retroMatched}.`
@@ -102,6 +117,8 @@ export function WatchlistsView() {
       setQuery("");
       setParsed(null);
       setPreviewFor(null);
+      setNotifyNew(true);
+      setMinDiscountNew("");
       watchlists.refresh();
       alerts.refresh();
     } catch (err) {
@@ -119,6 +136,61 @@ export function WatchlistsView() {
     try {
       await api.toggleWatchlist(w.id, next);
     } catch {
+      watchlists.refresh();
+    }
+  };
+
+  const toggleNotify = async (w: WatchlistDTO) => {
+    const next = !w.notify;
+    setRuleNotice(null);
+    watchlists.setData((prev) =>
+      prev ? { items: prev.items.map((it) => (it.id === w.id ? { ...it, notify: next } : it)) } : prev
+    );
+    try {
+      await api.patchWatchlist(w.id, { notify: next });
+    } catch (err) {
+      setRuleNotice(err instanceof Error ? err.message : "Не удалось изменить правило поиска");
+      watchlists.refresh();
+    }
+  };
+
+  const commitDiscount = async (w: WatchlistDTO) => {
+    if (!(w.id in discountDrafts)) return;
+    const draft = discountDrafts[w.id].trim().replace(",", ".");
+    setRuleNotice(null);
+    let next: number | null = null;
+    if (draft !== "") {
+      next = Number(draft);
+      if (!Number.isFinite(next) || next < -100 || next > 100) {
+        setRuleNotice("Порог скидки должен быть числом от −100 до 100 или пустым.");
+        return;
+      }
+    }
+    if (next === w.minDiscountPct) {
+      setDiscountDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[w.id];
+        return copy;
+      });
+      return;
+    }
+    watchlists.setData((prev) =>
+      prev ? { items: prev.items.map((it) => (it.id === w.id ? { ...it, minDiscountPct: next } : it)) } : prev
+    );
+    try {
+      await api.patchWatchlist(w.id, { minDiscountPct: next });
+      setDiscountDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[w.id];
+        return copy;
+      });
+    } catch (err) {
+      setRuleNotice(err instanceof Error ? err.message : "Не удалось сохранить порог скидки");
+      setDiscountDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[w.id];
+        return copy;
+      });
       watchlists.refresh();
     }
   };
@@ -236,6 +308,43 @@ export function WatchlistsView() {
               )}
             </div>
 
+            <div className="rules">
+              <div className="rules__row">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={notifyNew}
+                  aria-label="Присылать совпадения нового поиска в Telegram"
+                  className={cx("switch", notifyNew && "is-on")}
+                  onClick={() => setNotifyNew((v) => !v)}
+                >
+                  <span className="switch__track">
+                    <span className="switch__knob" />
+                  </span>
+                  <span className="switch__text">{notifyNew ? "В TELEGRAM" : "БЕЗ УВЕДОМЛЕНИЙ"}</span>
+                </button>
+                <label className="rules__field" htmlFor="wl-new-discount">
+                  <span className="mono-label">ПОРОГ СКИДКИ, %</span>
+                  <input
+                    id="wl-new-discount"
+                    className="input input--sm mono"
+                    type="number"
+                    inputMode="decimal"
+                    step="0.5"
+                    min={-100}
+                    max={100}
+                    placeholder="из настроек"
+                    value={minDiscountNew}
+                    onChange={(e) => setMinDiscountNew(e.target.value)}
+                  />
+                </label>
+              </div>
+              <p className="mono-note">
+                Колокольчик в ленте появляется всегда. Переключатель и порог управляют только внешними уведомлениями
+                этого поиска. Пусто — действует общий порог из раздела «Настройки»; подозрительные лоты порог обходят.
+              </p>
+            </div>
+
             <div className="composer__foot">
               <button className="btn btn--primary" disabled={!canSubmit} type="submit">
                 {submitting ? "СОЗДАЮ…" : "ПОСТАВИТЬ НА ОБХОД"}
@@ -300,6 +409,12 @@ export function WatchlistsView() {
             </div>
           )}
 
+          {ruleNotice && (
+            <div className="notice notice--err" role="status">
+              <TriangleAlert size={15} aria-hidden="true" />
+              <span>{ruleNotice}</span>
+            </div>
+          )}
           <div className="tasks">
             {tasks.map((w, idx) => (
               <article key={w.id} className={cx("task", !w.active && "task--paused")}>
@@ -341,6 +456,49 @@ export function WatchlistsView() {
                     последнее: {w.lastMatchAt ? timeAgo(w.lastMatchAt, now) : "ещё не было"}
                   </span>
                   <span className="task__stat">создан {new Date(w.createdAt).toLocaleDateString("ru-RU")}</span>
+                </div>
+                <div className="task__rules">
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={w.notify}
+                    aria-label={w.notify ? "Отключить внешние уведомления по этому поиску" : "Включить внешние уведомления по этому поиску"}
+                    className={cx("rule-toggle", w.notify && "is-on")}
+                    onClick={() => void toggleNotify(w)}
+                  >
+                    <Bell size={12} aria-hidden="true" />
+                    {w.notify ? "УВЕДОМЛЯТЬ" : "БЕЗ УВЕДОМЛЕНИЙ"}
+                  </button>
+                  <label className="task__threshold" htmlFor={`wl-discount-${w.id}`}>
+                    <span className="mono-label">ПОРОГ СКИДКИ, %</span>
+                    <input
+                      id={`wl-discount-${w.id}`}
+                      className="input input--sm mono"
+                      type="number"
+                      inputMode="decimal"
+                      step="0.5"
+                      min={-100}
+                      max={100}
+                      placeholder="из настроек"
+                      value={discountDrafts[w.id] ?? (w.minDiscountPct == null ? "" : String(w.minDiscountPct))}
+                      onChange={(e) =>
+                        setDiscountDrafts((prev) => ({ ...prev, [w.id]: e.target.value }))
+                      }
+                      onBlur={() => void commitDiscount(w)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          e.currentTarget.blur();
+                        } else if (e.key === "Escape") {
+                          setDiscountDrafts((prev) => {
+                            const copy = { ...prev };
+                            delete copy[w.id];
+                            return copy;
+                          });
+                        }
+                      }}
+                    />
+                  </label>
                 </div>
               </article>
             ))}

@@ -18,7 +18,7 @@ import type {
 import { CITIES, SEARCH_SYNONYM_GROUPS, cityByName } from "../domain/ontology";
 import { matchAndAlert } from "../domain/alerts";
 import { parseQuery } from "../domain/normalize";
-import { telegramConfigured } from "../domain/telegram";
+import { getNotificationStatus } from "./notifications";
 import { fuzzyTokenEquals, norm, translit, words } from "../domain/text";
 import type { Valuation } from "../domain/valuation";
 
@@ -302,10 +302,14 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
     .prepare("SELECT city, COUNT(*) AS count FROM listings WHERE caught_at >= ? GROUP BY city ORDER BY count DESC LIMIT 6")
     .all(since) as unknown as { city: string; count: number }[];
 
+  // Единый статус канала: stats, coverage и diagnostics берут его из очереди уведомлений.
+  const notifications = getNotificationStatus(db, ingestMode, now);
   return {
     now,
     ingestMode,
-    telegram: telegramConfigured(ingestMode),
+    telegram: notifications.enabled,
+    telegramConfigured: notifications.configured,
+    notificationsPending: notifications.pending,
     listingsTotal,
     listings24h: rows.length,
     deals24h: verdicts24h.deal ?? 0,
@@ -339,12 +343,16 @@ export function getWatchlists(db: Db): WatchlistDTO[] {
     created_at: number;
     matches_total: number;
     last_match_at: number | null;
+    notify: number;
+    min_discount_pct: number | null;
   }[];
   return rows.map((r) => ({
     id: r.id,
     query: r.query,
     parsed: JSON.parse(r.parsed_json) as ParsedQuery,
     active: Boolean(r.active),
+    notify: Number(r.notify) !== 0,
+    minDiscountPct: r.min_discount_pct == null ? null : Number(r.min_discount_pct),
     createdAt: r.created_at,
     matchesTotal: r.matches_total,
     lastMatchAt: r.last_match_at
@@ -370,10 +378,16 @@ export function validateWatchlistQuery(
   return { ok: true, clean };
 }
 
+export interface WatchlistCreateOptions {
+  notify?: boolean;
+  minDiscountPct?: number | null;
+}
+
 export function createWatchlist(
   db: Db,
   query: string,
-  now: number = Date.now()
+  now: number = Date.now(),
+  opts: WatchlistCreateOptions = {}
 ): { ok: true; data: { watchlist: WatchlistDTO; retroMatched: number; checked: number } } | { ok: false; error: string } {
   const validated = validateWatchlistQuery(query, { minLength: 3 });
   if (!validated.ok) return validated;
@@ -392,8 +406,17 @@ export function createWatchlist(
   // Создание поиска, точечная ретро-проверка только по нему и счётчики — одной транзакцией
   const created = withTransaction(db, () => {
     const res = db
-      .prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)")
-      .run(clean, JSON.stringify(parsed), now);
+      .prepare(
+        `INSERT INTO watchlists(query, parsed_json, active, notify, min_discount_pct, created_at, matches_total)
+         VALUES (?, ?, 1, ?, ?, ?, 0)`
+      )
+      .run(
+        clean,
+        JSON.stringify(parsed),
+        opts.notify === false ? 0 : 1,
+        opts.minDiscountPct == null ? null : opts.minDiscountPct,
+        now
+      );
     const id = Number(res.lastInsertRowid);
 
     const recent = db
@@ -439,6 +462,33 @@ export function createWatchlist(
 
 export function setWatchlistActive(db: Db, id: number, active: boolean): boolean {
   const res = db.prepare("UPDATE watchlists SET active = ? WHERE id = ?").run(active ? 1 : 0, id);
+  return Number(res.changes) > 0;
+}
+
+export interface WatchlistPatch {
+  active?: boolean;
+  notify?: boolean;
+  minDiscountPct?: number | null;
+}
+
+/** Частичное обновление поиска: меняет только переданные поля. */
+export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch): boolean {
+  const sets: string[] = [];
+  const args: (number | null)[] = [];
+  if (patch.active !== undefined) {
+    sets.push("active = ?");
+    args.push(patch.active ? 1 : 0);
+  }
+  if (patch.notify !== undefined) {
+    sets.push("notify = ?");
+    args.push(patch.notify ? 1 : 0);
+  }
+  if (patch.minDiscountPct !== undefined) {
+    sets.push("min_discount_pct = ?");
+    args.push(patch.minDiscountPct);
+  }
+  if (sets.length === 0) return false;
+  const res = db.prepare(`UPDATE watchlists SET ${sets.join(", ")} WHERE id = ?`).run(...args, id);
   return Number(res.changes) > 0;
 }
 
@@ -592,6 +642,7 @@ export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Da
   const lastSweepRow = db
     .prepare("SELECT MAX(started_at) AS t FROM crawl_runs WHERE source = ? AND status = 'ok'")
     .get(ingestMode) as { t: number | null };
+  const ns = getNotificationStatus(db, ingestMode, now);
 
   return {
     mode: ingestMode,
@@ -608,7 +659,9 @@ export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Da
     deals24h,
     hourly,
     avgLatencySec: latCount > 0 ? Math.round((latSum / latCount / 1000) * 10) / 10 : null,
-    telegram: telegramConfigured(ingestMode),
+    telegram: ns.enabled,
+    telegramConfigured: ns.configured,
+    notificationsPending: ns.pending,
     lastSweepAt: lastSweepRow.t ?? null
   };
 }

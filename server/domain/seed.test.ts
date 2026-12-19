@@ -199,7 +199,7 @@ describe("демо-тики и Telegram", () => {
     db.close();
   });
 
-  it("при TELEGRAM_ALLOW_DEMO=1 демо-алерт уходит с префиксом DEMO и без ссылки", async () => {
+  it("при TELEGRAM_ALLOW_DEMO=1 демо-алерт попадает в очередь с префиксом DEMO и без ссылки", () => {
     process.env.TELEGRAM_BOT_TOKEN = "demo-token";
     process.env.TELEGRAM_CHAT_ID = "chat";
     process.env.TELEGRAM_ALLOW_DEMO = "1";
@@ -208,16 +208,16 @@ describe("демо-тики и Telegram", () => {
     const db = openDb(":memory:");
     seedDemo(db, NOW, seededRnd(24));
     const alerts = runUntilAlert(db, seededRnd(9));
-    for (let i = 0; i < 20 && fetchMock.mock.calls.length === 0; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
     expect(alerts).toBeGreaterThan(0);
-    expect(fetchMock).toHaveBeenCalled();
-    for (const call of fetchMock.mock.calls) {
-      const init = (call as unknown as [string, RequestInit])[1];
-      const body = JSON.parse(String(init.body)) as { text: string };
-      expect(body.text).toContain("<b>DEMO</b>");
-      expect(body.text).not.toContain("<a href=");
+    // Сам тик больше не отправляет: сначала запись в очередь, отправкой занимается диспетчер.
+    expect(fetchMock).not.toHaveBeenCalled();
+    const rows = db.prepare("SELECT text FROM notifications WHERE status = 'pending'").all() as unknown as {
+      text: string;
+    }[];
+    expect(rows.length).toBeGreaterThan(0);
+    for (const row of rows) {
+      expect(row.text).toContain("<b>DEMO</b>");
+      expect(row.text).not.toContain("<a href=");
     }
     db.close();
   });

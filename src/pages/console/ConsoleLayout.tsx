@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { Activity, ArrowLeft, CircleHelp, FileText, ListFilter, Map as MapIcon } from "lucide-react";
+import { Activity, ArrowLeft, BellRing, CircleHelp, FileText, ListFilter, Map as MapIcon } from "lucide-react";
 import { api } from "../../lib/api";
 import { APP_VERSION, BUILD_CHANNEL_LABEL, IS_PERSONAL_BUILD } from "../../lib/build";
 import { hasSeenOnboarding } from "../../lib/onboarding";
@@ -18,7 +18,8 @@ const NAV = [
   { to: "/console", end: true, index: "01", label: "Сигнал", icon: Activity, key: "feed" },
   { to: "/console/watchlists", end: false, index: "02", label: "Поиски", icon: ListFilter, key: "watchlists" },
   { to: "/console/coverage", end: false, index: "03", label: "Покрытие", icon: MapIcon, key: "coverage" },
-  { to: "/console/manual", end: false, index: "04", label: "Паспорт", icon: FileText, key: "manual" }
+  { to: "/console/settings", end: false, index: "04", label: "Настройки", icon: BellRing, key: "settings" },
+  { to: "/console/manual", end: false, index: "05", label: "Паспорт", icon: FileText, key: "manual" }
 ] as const;
 
 const TITLES: Record<string, { index: string; title: string; sub: string }> = {
@@ -37,8 +38,13 @@ const TITLES: Record<string, { index: string; title: string; sub: string }> = {
     title: "Покрытие и журнал обхода",
     sub: "20 городов Казахстана · состояние краулера"
   },
+  settings: {
+    index: "РАЗДЕЛ 04 / НАСТРОЙКИ",
+    title: "Уведомления и фон",
+    sub: "Telegram, очередь, тихие часы, дайджест, трей и автозапуск"
+  },
   manual: {
-    index: "РАЗДЕЛ 04 / ПАСПОРТ",
+    index: "РАЗДЕЛ 05 / ПАСПОРТ",
     title: "Паспорт изделия SWEEP-24",
     sub: "Как устроен пульт, что он умеет и чего не делает"
   }
@@ -57,16 +63,19 @@ export function ConsoleLayout() {
   const { data: watchlists, error: watchlistsError } = watchlistsPoll;
   const { data: coverage, error: coverageError } = coveragePoll;
 
-  const key = location.pathname.startsWith("/console/watchlists")
-    ? "watchlists"
-    : location.pathname.startsWith("/console/coverage")
-      ? "coverage"
-      : location.pathname.startsWith("/console/manual")
-        ? "manual"
-        : "feed";
+  const key =
+    NAV.find((n) => (n.end ? location.pathname === n.to : location.pathname.startsWith(n.to)))?.key ?? "feed";
   const meta = TITLES[key];
   const wlCount = watchlists?.items.filter((w) => w.active).length ?? 0;
+  const pendingCount = stats?.notificationsPending ?? 0;
   const ingestMode = stats?.ingestMode;
+  const telegramLabel = stats
+    ? stats.telegram
+      ? "ВКЛЮЧЁН"
+      : stats.telegramConfigured
+        ? "ВЫКЛЮЧЕН"
+        : "НЕ НАСТРОЕН"
+    : "—";
 
   // Связь с API и состояние ingest — разные вещи: API может отвечать, пока источник
   // блокирует запросы, и наоборот. Показываем их отдельно и не держим «В ЭФИРЕ» при сбоях.
@@ -158,6 +167,7 @@ export function ConsoleLayout() {
               <n.icon size={15} strokeWidth={1.8} aria-hidden="true" />
               <span className="nav__label">{n.label}</span>
               {n.key === "watchlists" && wlCount > 0 && <span className="nav__count">{wlCount}</span>}
+              {n.key === "settings" && pendingCount > 0 && <span className="nav__count">{pendingCount}</span>}
               {n.key === "feed" && (
                 <span className="nav__live">
                   <Led tone={headerChip.tone} pulse={headerChip.pulse} />
@@ -211,7 +221,10 @@ export function ConsoleLayout() {
             </div>
             <div>
               <dt>TELEGRAM</dt>
-              <dd>{stats?.telegram ? "ВКЛЮЧЁН" : "НЕ ПОДКЛЮЧЁН"}</dd>
+              <dd>
+                {telegramLabel}
+                {pendingCount > 0 ? ` · ОЧЕРЕДЬ ${pendingCount}` : ""}
+              </dd>
             </div>
           </dl>
           <p className="sysplate__note">

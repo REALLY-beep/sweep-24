@@ -5,6 +5,7 @@ import { ConsoleLayout } from "./pages/console/ConsoleLayout";
 import { FeedView } from "./pages/console/FeedView";
 import { WatchlistsView } from "./pages/console/WatchlistsView";
 import { CoverageView } from "./pages/console/CoverageView";
+import { SettingsView } from "./pages/console/SettingsView";
 import { ManualView } from "./pages/console/ManualView";
 
 function ScrollManager() {
@@ -32,6 +33,7 @@ export default function App() {
           <Route index element={<FeedView />} />
           <Route path="watchlists" element={<WatchlistsView />} />
           <Route path="coverage" element={<CoverageView />} />
+          <Route path="settings" element={<SettingsView />} />
           <Route path="manual" element={<ManualView />} />
         </Route>
         <Route path="*" element={<Navigate to="/" replace />} />

@@ -23,14 +23,13 @@
  */
 
 import type { Db } from "../db";
-import { getComps, getListingRow, insertListing, nextListingId, type NewListingInput } from "../db";
+import { getComps, insertListing, nextListingId, withTransaction, type NewListingInput } from "../db";
 import { matchAndAlert } from "../domain/alerts";
 import { extractAttributes, extractRamFromText, extractStorageFromText } from "../domain/normalize";
 import { cityByName, modelByKey } from "../domain/ontology";
 import { norm } from "../domain/text";
 import { buildValuation } from "../domain/valuation";
-import { formatAlertMessage, notifyTelegram } from "../domain/telegram";
-import { COMPS_RETRO_MS, toListingDTO } from "../services/queries";
+import { COMPS_RETRO_MS } from "../services/queries";
 import { recordSweep } from "./simulator";
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -655,6 +654,9 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 function pruneOldOlxListings(db: Db, now: number): void {
   const cutoff = now - REAL_LISTING_RETENTION_MS;
   db.prepare(
+    "DELETE FROM notifications WHERE status = 'pending' AND listing_id IN (SELECT id FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new')"
+  ).run(cutoff);
+  db.prepare(
     "DELETE FROM alerts WHERE listing_id IN (SELECT id FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new')"
   ).run(cutoff);
   db.prepare("DELETE FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new'").run(cutoff);
@@ -766,43 +768,32 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         isRepost: false,
         valuation
       };
-      insertListing(db, listing);
+      // Вставка лота, in-app алерты и запись в очередь уведомлений — одной
+      // транзакцией. Сетевые запросы остаются снаружи: блокировать базу на
+      // время fetch нельзя.
+      let hits: number[] = [];
+      withTransaction(db, () => {
+        insertListing(db, listing);
+        hits = matchAndAlert(
+          db,
+          {
+            id,
+            modelKey: r.modelKey,
+            modelName: r.modelName,
+            storageGb: r.storageGb,
+            price: r.price,
+            city: r.city,
+            title: r.title,
+            description: r.description,
+            condition: r.condition
+          },
+          now,
+          { queue: !opts.silent }
+        );
+      });
       inserted++;
       insertedIds.push(id);
-
-      const hits = matchAndAlert(
-        db,
-        {
-          id,
-          modelKey: r.modelKey,
-          modelName: r.modelName,
-          storageGb: r.storageGb,
-          price: r.price,
-          city: r.city,
-          title: r.title,
-          description: r.description,
-          condition: r.condition
-        },
-        now
-      );
       alerts += hits.length;
-      if (hits.length > 0 && !opts.silent) {
-        const row = getListingRow(db, id);
-        if (row) {
-          const dto = toListingDTO(row);
-          void notifyTelegram(
-            formatAlertMessage({
-              title: dto.title,
-              price: dto.price,
-              city: dto.city,
-              discountPct: dto.discountPct,
-              verdict: dto.verdict,
-              url: dto.url,
-              score: dto.score ?? 0
-            })
-          );
-        }
-      }
     }
 
     pruneOldOlxListings(db, now);

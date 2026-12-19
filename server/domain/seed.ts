@@ -1,5 +1,6 @@
 import type { Db } from "../db";
 import { getMeta, setMeta, withTransaction } from "../db";
+import { NOTIFICATION_SETTINGS_META_KEY } from "../../shared/notifications";
 import { matchAndAlert } from "./alerts";
 import { generateDraft, materializeDraft, seededRnd, type DemoDraft, type Rnd } from "./demo";
 import { parseQuery } from "./normalize";
@@ -158,7 +159,11 @@ export function inspectDatabase(db: Db): DatabaseInspection {
        FROM crawl_runs`
     )
     .get() as { crawl_runs: number; live_crawl_runs: number };
-  const metaRows = Number((db.prepare("SELECT COUNT(*) AS n FROM meta").get() as { n: number }).n);
+  // Служебные ключи уведомлений не должны превращать пустую базу в «неклассифицированную»
+  // и мешать автозасеву демо.
+  const metaRows = Number(
+    (db.prepare("SELECT COUNT(*) AS n FROM meta WHERE key NOT LIKE 'notifications%'").get() as { n: number }).n
+  );
   const marker = getMeta(db, DB_MODE_META_KEY);
 
   const listings = Number(listingCounts.listings);
@@ -309,7 +314,12 @@ export function seedDemo(
     const info = inspectDatabase(db);
     const blocked = seedResetBlockMessage(info);
     if (blocked && !opts.allowDestroyLive) throw new Error(blocked);
-    db.exec("DELETE FROM alerts; DELETE FROM watchlists; DELETE FROM listings; DELETE FROM crawl_runs; DELETE FROM meta;");
+    // Настройки уведомлений — пользовательские, их не сбрасываем вместе с демо-данными.
+    const preservedSettings = getMeta(db, NOTIFICATION_SETTINGS_META_KEY);
+    db.exec(
+      "DELETE FROM notifications; DELETE FROM alerts; DELETE FROM watchlists; DELETE FROM listings; DELETE FROM crawl_runs; DELETE FROM meta;"
+    );
+    if (preservedSettings != null) setMeta(db, NOTIFICATION_SETTINGS_META_KEY, preservedSettings);
 
   // 1. Расписание появления случайных объявлений
     const caughtTimes: number[] = [];

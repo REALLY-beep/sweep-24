@@ -10,6 +10,11 @@ import { getAccessState, type AccessOptions } from "./services/capabilities";
 import { getDiagnostics } from "./services/diagnostics";
 import { WebUpdateChecker, type FetchLike as UpdateFetchLike } from "./services/updates";
 import {
+  getNotificationState,
+  patchNotificationSettings,
+  sendTestNotification
+} from "./services/notifications";
+import {
   MAX_WATCHLIST_QUERY_LENGTH,
   createWatchlist,
   deleteWatchlist,
@@ -19,10 +24,11 @@ import {
   getStats,
   getWatchlists,
   searchListings,
-  setWatchlistActive,
   updateListing,
+  updateWatchlist,
   validateWatchlistQuery
 } from "./services/queries";
+import { NOTIFICATION_LIMITS } from "../shared/notifications";
 import type { ListingQuery, ListingStatus, Verdict } from "../shared/types";
 
 export interface AppOptions {
@@ -347,7 +353,27 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     }
     const validated = validateWatchlistQuery(req.body.query);
     if (!validated.ok) return reply.code(400).send({ error: validated.error });
-    const res = createWatchlist(db, validated.clean);
+    if (req.body.notify !== undefined && typeof req.body.notify !== "boolean") {
+      return reply.code(400).send({ error: "Поле notify должно быть boolean" });
+    }
+    if (req.body.minDiscountPct !== undefined) {
+      const value = req.body.minDiscountPct;
+      if (
+        value !== null &&
+        (typeof value !== "number" ||
+          !Number.isFinite(value) ||
+          value < NOTIFICATION_LIMITS.minDiscountMin ||
+          value > NOTIFICATION_LIMITS.minDiscountMax)
+      ) {
+        return reply.code(400).send({
+          error: `Поле minDiscountPct должно быть null или числом от ${NOTIFICATION_LIMITS.minDiscountMin} до ${NOTIFICATION_LIMITS.minDiscountMax}`
+        });
+      }
+    }
+    const res = createWatchlist(db, validated.clean, Date.now(), {
+      notify: req.body.notify as boolean | undefined,
+      minDiscountPct: req.body.minDiscountPct as number | null | undefined
+    });
     if (!res.ok) return reply.code(400).send({ error: res.error });
     return reply.code(201).send(res.data);
   });
@@ -358,8 +384,61 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (!isRecord(req.body)) {
       return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
     }
-    if (typeof req.body.active !== "boolean") return reply.code(400).send({ error: "Поле active обязательно" });
-    if (!setWatchlistActive(db, id, req.body.active)) return reply.code(404).send({ error: "Поиск не найден" });
+    const allowed = new Set(["active", "notify", "minDiscountPct"]);
+    for (const key of Object.keys(req.body)) {
+      if (!allowed.has(key)) return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
+    }
+    const patch: { active?: boolean; notify?: boolean; minDiscountPct?: number | null } = {};
+    if ("active" in req.body) {
+      if (typeof req.body.active !== "boolean") return reply.code(400).send({ error: "Поле active должно быть boolean" });
+      patch.active = req.body.active;
+    }
+    if ("notify" in req.body) {
+      if (typeof req.body.notify !== "boolean") return reply.code(400).send({ error: "Поле notify должно быть boolean" });
+      patch.notify = req.body.notify;
+    }
+    if ("minDiscountPct" in req.body) {
+      const value = req.body.minDiscountPct;
+      if (
+        value !== null &&
+        (typeof value !== "number" ||
+          !Number.isFinite(value) ||
+          value < NOTIFICATION_LIMITS.minDiscountMin ||
+          value > NOTIFICATION_LIMITS.minDiscountMax)
+      ) {
+        return reply.code(400).send({
+          error: `Поле minDiscountPct должно быть null или числом от ${NOTIFICATION_LIMITS.minDiscountMin} до ${NOTIFICATION_LIMITS.minDiscountMax}`
+        });
+      }
+      patch.minDiscountPct = value as number | null;
+    }
+    if (Object.keys(patch).length === 0) {
+      return reply.code(400).send({ error: "Укажите хотя бы одно поле: active, notify или minDiscountPct" });
+    }
+    if (!updateWatchlist(db, id, patch)) return reply.code(404).send({ error: "Поиск не найден" });
+    return { ok: true };
+  });
+
+  app.get("/api/notifications", async () => getNotificationState(db, mode, opts.now?.() ?? Date.now()));
+
+  app.patch("/api/notifications/settings", async (req, reply) => {
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const res = patchNotificationSettings(db, req.body);
+    if (!res.ok) return reply.code(400).send({ error: res.error });
+    return getNotificationState(db, mode, opts.now?.() ?? Date.now());
+  });
+
+  app.post("/api/notifications/test", async (req, reply) => {
+    if (req.body !== undefined && !isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    if (req.body && Object.keys(req.body).length > 0) {
+      return reply.code(400).send({ error: "Тело запроса должно быть пустым" });
+    }
+    const res = await sendTestNotification(db, mode, opts.now?.() ?? Date.now());
+    if (!res.ok) return reply.code(res.status).send({ error: res.error });
     return { ok: true };
   });
 

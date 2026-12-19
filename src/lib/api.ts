@@ -13,6 +13,7 @@ import type {
   WatchlistDTO,
   WebUpdateStatusDTO
 } from "../../shared/types";
+import type { NotificationSettingsPatch, NotificationStateDTO } from "../../shared/notifications";
 
 export interface MetaDTO {
   mode: "demo" | "olx";
@@ -117,19 +118,38 @@ export const api = {
       body: JSON.stringify({ query })
     }),
   watchlists: (signal?: AbortSignal) => request<{ items: WatchlistDTO[] }>("/watchlists", { signal }),
-  createWatchlist: (query: string) =>
+  createWatchlist: (query: string, rules?: { notify?: boolean; minDiscountPct?: number | null }) =>
     request<CreateWatchlistResponse>("/watchlists", {
       method: "POST",
-      body: JSON.stringify({ query })
+      body: JSON.stringify({ query, ...(rules ?? {}) })
     }),
   toggleWatchlist: (id: number, active: boolean) =>
     request<{ ok: true }>(`/watchlists/${id}`, {
       method: "PATCH",
       body: JSON.stringify({ active })
     }),
+  patchWatchlist: (
+    id: number,
+    patch: { active?: boolean; notify?: boolean; minDiscountPct?: number | null }
+  ) =>
+    request<{ ok: true }>(`/watchlists/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
   deleteWatchlist: (id: number) =>
     request<{ ok: true }>(`/watchlists/${id}`, {
       method: "DELETE"
+    }),
+  notifications: (signal?: AbortSignal) => request<NotificationStateDTO>("/notifications", { signal }),
+  updateNotificationSettings: (patch: NotificationSettingsPatch) =>
+    request<NotificationStateDTO>("/notifications/settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  testNotification: () =>
+    request<{ ok: true }>("/notifications/test", {
+      method: "POST",
+      body: JSON.stringify({})
     }),
   alerts: (limit = 24, signal?: AbortSignal) =>
     request<{ items: AlertDTO[] }>(`/alerts?limit=${limit}`, { signal }),

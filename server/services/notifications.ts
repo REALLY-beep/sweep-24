@@ -1,0 +1,489 @@
+import type { Db } from "../db";
+import { getMeta, setMeta, withTransaction } from "../db";
+import {
+  NOTIFICATION_LAST_DIGEST_META_KEY,
+  NOTIFICATION_LIMITS,
+  NOTIFICATION_RETRY_DELAYS_MS,
+  NOTIFICATION_SETTINGS_META_KEY,
+  isQuietHours,
+  mergeNotificationSettings,
+  notificationPriority,
+  parseNotificationSettings,
+  passesDiscountThreshold,
+  type NotificationPriority,
+  type NotificationSettings,
+  type NotificationStateDTO,
+  type NotificationStatusDTO
+} from "../../shared/notifications";
+import {
+  formatAlertMessage,
+  formatDigestLine,
+  formatTestMessage,
+  sendTelegramMessage,
+  telegramConfigured,
+  type TelegramMode,
+  type TelegramSendResult
+} from "../domain/telegram";
+
+const DAY = 24 * 3600 * 1000;
+
+export interface NotificationRow {
+  id: number;
+  dedupe_key: string;
+  listing_id: string;
+  kind: string;
+  priority: number;
+  status: string;
+  attempts: number;
+  next_attempt_at: number;
+  created_at: number;
+  sent_at: number | null;
+  text: string;
+  digest_line: string;
+  error: string | null;
+  watchlist_ids: string;
+  discount_pct: number | null;
+  source: string;
+}
+
+export interface ListingNotificationSnapshot {
+  id: string;
+  title: string;
+  price: number;
+  city: string;
+  discountPct: number | null;
+  verdict: string;
+  score: number | null;
+  url: string;
+  source: string;
+}
+
+function cloneDefaults(): NotificationSettings {
+  return parseNotificationSettings(null);
+}
+
+/** Текущие настройки уведомлений из meta; повреждённый JSON заменяется дефолтами. */
+export function getNotificationSettings(db: Db): NotificationSettings {
+  const raw = getMeta(db, NOTIFICATION_SETTINGS_META_KEY);
+  if (!raw) return cloneDefaults();
+  try {
+    return parseNotificationSettings(JSON.parse(raw));
+  } catch {
+    return cloneDefaults();
+  }
+}
+
+export function saveNotificationSettings(db: Db, settings: NotificationSettings): void {
+  setMeta(db, NOTIFICATION_SETTINGS_META_KEY, JSON.stringify(settings));
+}
+
+export function patchNotificationSettings(
+  db: Db,
+  patch: unknown
+): { ok: true; settings: NotificationSettings } | { ok: false; error: string } {
+  const current = getNotificationSettings(db);
+  const merged = mergeNotificationSettings(current, patch);
+  if (!merged.ok) return merged;
+  saveNotificationSettings(db, merged.settings);
+  return merged;
+}
+
+export function getNotificationStatus(
+  db: Db,
+  mode: TelegramMode,
+  now: number = Date.now()
+): NotificationStatusDTO {
+  const settings = getNotificationSettings(db);
+  const count = (sql: string, ...args: (string | number)[]): number =>
+    Number((db.prepare(sql).get(...args) as { n: number }).n);
+  const pending = count("SELECT COUNT(*) AS n FROM notifications WHERE status = 'pending'");
+  const sent24h = count("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?", now - DAY);
+  const failed24h = count("SELECT COUNT(*) AS n FROM notifications WHERE status = 'failed' AND created_at >= ?", now - DAY);
+  const lastSent = db
+    .prepare("SELECT MAX(sent_at) AS value FROM notifications WHERE status = 'sent'")
+    .get() as { value: number | null };
+  const nextAttempt = db
+    .prepare("SELECT MIN(next_attempt_at) AS value FROM notifications WHERE status = 'pending'")
+    .get() as { value: number | null };
+  const lastError = db
+    .prepare("SELECT error FROM notifications WHERE error IS NOT NULL ORDER BY id DESC LIMIT 1")
+    .get() as { error: string } | undefined;
+  const configured = telegramConfigured(mode);
+  return {
+    configured,
+    enabled: settings.enabled && configured,
+    mode: settings.mode,
+    quietNow: isQuietHours(settings.quietHours, now),
+    pending,
+    sent24h,
+    failed24h,
+    lastSentAt: lastSent.value == null ? null : Number(lastSent.value),
+    nextAttemptAt: nextAttempt.value == null ? null : Number(nextAttempt.value),
+    lastError: lastError?.error ?? null
+  };
+}
+
+export function getNotificationState(
+  db: Db,
+  mode: TelegramMode,
+  now: number = Date.now()
+): NotificationStateDTO {
+  return { settings: getNotificationSettings(db), status: getNotificationStatus(db, mode, now) };
+}
+
+function mergeIds(raw: string, add: number[]): number[] {
+  const out = new Set<number>();
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const value of parsed) {
+        if (typeof value === "number" && Number.isInteger(value) && value > 0) out.add(value);
+      }
+    }
+  } catch {
+    // повреждённый список заменяем новым
+  }
+  for (const id of add) out.add(id);
+  return [...out].sort((a, b) => a - b);
+}
+
+/**
+ * Ставит сигнал в очередь. Одно объявление — одна запись (dedupe_key = listing.id).
+ * Если второй поиск сработал по тому же лоту, пока уведомление ещё не отправлено,
+ * список поисков объединяется; отправленное повторно не дублируется.
+ */
+export function enqueueListingNotification(
+  db: Db,
+  listing: ListingNotificationSnapshot,
+  watchlistIds: number[],
+  now: number = Date.now()
+): boolean {
+  if (watchlistIds.length === 0) return false;
+  const settings = getNotificationSettings(db);
+  if (!settings.enabled) return false;
+  const demo = listing.source === "demo";
+  if (!telegramConfigured(demo ? "demo" : "olx")) return false;
+  if (!passesDiscountThreshold(listing.discountPct, settings.minDiscountPct, listing.verdict)) return false;
+
+  const placeholders = watchlistIds.map(() => "?").join(",");
+  const rules = db
+    .prepare(`SELECT id, notify, min_discount_pct FROM watchlists WHERE id IN (${placeholders})`)
+    .all(...watchlistIds) as unknown as { id: number; notify: number; min_discount_pct: number | null }[];
+  const qualified = rules
+    .filter(
+      (rule) =>
+        Number(rule.notify) !== 0 &&
+        passesDiscountThreshold(listing.discountPct, rule.min_discount_pct, listing.verdict)
+    )
+    .map((rule) => rule.id);
+  if (qualified.length === 0) return false;
+
+  const priority: NotificationPriority = notificationPriority(listing);
+  const text = formatAlertMessage(
+    {
+      title: listing.title,
+      price: listing.price,
+      city: listing.city,
+      discountPct: listing.discountPct,
+      verdict: listing.verdict,
+      url: listing.url,
+      score: listing.score
+    },
+    { demo }
+  );
+  const digestLine = formatDigestLine(
+    {
+      title: listing.title,
+      price: listing.price,
+      city: listing.city,
+      discountPct: listing.discountPct,
+      verdict: listing.verdict,
+      url: listing.url
+    },
+    { demo }
+  );
+
+  return withTransaction(db, () => {
+    const existing = db
+      .prepare("SELECT id, status, watchlist_ids FROM notifications WHERE dedupe_key = ?")
+      .get(listing.id) as { id: number; status: string; watchlist_ids: string } | undefined;
+    if (existing) {
+      if (existing.status !== "pending") return false;
+      const merged = mergeIds(existing.watchlist_ids, qualified);
+      db.prepare("UPDATE notifications SET watchlist_ids = ?, priority = MIN(priority, ?) WHERE id = ?").run(
+        JSON.stringify(merged),
+        priority,
+        existing.id
+      );
+      return false;
+    }
+    db.prepare(
+      `INSERT INTO notifications (
+        dedupe_key, listing_id, kind, priority, status, attempts, next_attempt_at,
+        created_at, sent_at, text, digest_line, error, watchlist_ids, discount_pct, source
+      ) VALUES (?, ?, 'alert', ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, ?, ?, ?)`
+    ).run(
+      listing.id,
+      listing.id,
+      priority,
+      now,
+      now,
+      text,
+      digestLine,
+      JSON.stringify(qualified),
+      listing.discountPct,
+      listing.source
+    );
+    return true;
+  });
+}
+
+function buildDigestMessage(rows: NotificationRow[], demo: boolean, remaining: number): string {
+  const header = `${demo ? "<b>DEMO</b> · " : ""}<b>SWEEP (24) · ДАЙДЖЕСТ</b> · ${rows.length} ${
+    rows.length === 1 ? "сигнал" : rows.length < 5 ? "сигнала" : "сигналов"
+  }`;
+  const lines = [header, ""];
+  for (const row of rows) lines.push(`• ${row.digest_line}`);
+  if (remaining > 0) lines.push("", `<i>Ещё в очереди: ${remaining}</i>`);
+  return lines.join("\n");
+}
+
+export interface NotificationDispatcherOptions {
+  mode: TelegramMode;
+  intervalMs?: number;
+  now?: () => number;
+  log?: (message: string) => void;
+  /** Подмена отправки для тестов; по умолчанию Telegram. */
+  send?: (html: string, opts: { demo: boolean; signal?: AbortSignal }) => Promise<TelegramSendResult>;
+}
+
+export interface NotificationDispatcher {
+  start: () => void;
+  stop: () => void;
+  /** Дождаться текущей отправки, не дольше timeoutMs. */
+  whenIdle: (timeoutMs?: number) => Promise<void>;
+  /** Ручной тик (тесты и API проверки). */
+  pumpNow: () => Promise<void>;
+}
+
+function selectDue(db: Db, now: number, limit: number): NotificationRow[] {
+  return db
+    .prepare(
+      `SELECT * FROM notifications
+       WHERE status = 'pending' AND next_attempt_at <= ?
+       ORDER BY priority ASC, created_at ASC LIMIT ?`
+    )
+    .all(now, limit) as unknown as NotificationRow[];
+}
+
+function markSent(db: Db, ids: number[], now: number): void {
+  if (ids.length === 0) return;
+  const placeholders = ids.map(() => "?").join(",");
+  db.prepare(
+    `UPDATE notifications SET status = 'sent', sent_at = ?, error = NULL, attempts = attempts + 1
+     WHERE id IN (${placeholders})`
+  ).run(now, ...ids);
+}
+
+function markFailed(db: Db, rows: NotificationRow[], result: TelegramSendResult, now: number): void {
+  for (const row of rows) {
+    const attempts = row.attempts + 1;
+    const permanent = !result.retryable;
+    const exhausted = attempts >= NOTIFICATION_LIMITS.maxAttempts;
+    if (permanent || exhausted) {
+      db.prepare(
+        "UPDATE notifications SET status = 'failed', attempts = ?, error = ?, next_attempt_at = ? WHERE id = ?"
+      ).run(attempts, result.error ?? "ошибка отправки", now, row.id);
+      continue;
+    }
+    const baseDelay =
+      NOTIFICATION_RETRY_DELAYS_MS[Math.min(attempts - 1, NOTIFICATION_RETRY_DELAYS_MS.length - 1)] ?? 180 * 60_000;
+    const delay = Math.max(baseDelay, result.retryAfterMs ?? 0);
+    db.prepare("UPDATE notifications SET attempts = ?, error = ?, next_attempt_at = ? WHERE id = ?").run(
+      attempts,
+      result.error ?? "ошибка отправки",
+      now + delay,
+      row.id
+    );
+  }
+}
+
+function cleanupNotifications(db: Db, now: number): void {
+  db.prepare(
+    "UPDATE notifications SET status = 'skipped', error = COALESCE(error, 'устарело') WHERE status = 'pending' AND created_at < ?"
+  ).run(now - NOTIFICATION_LIMITS.pendingTtlMs);
+  db.prepare("DELETE FROM notifications WHERE status = 'sent' AND sent_at IS NOT NULL AND sent_at < ?").run(
+    now - NOTIFICATION_LIMITS.sentTtlMs
+  );
+  db.prepare("DELETE FROM notifications WHERE status = 'failed' AND created_at < ?").run(now - NOTIFICATION_LIMITS.failedTtlMs);
+  db.prepare("DELETE FROM notifications WHERE status = 'skipped' AND created_at < ?").run(
+    now - NOTIFICATION_LIMITS.skippedTtlMs
+  );
+}
+
+/**
+ * Диспетчер очереди: single-flight, повторы, тихие часы и дайджест.
+ * Запускается после app.listen и останавливается до закрытия базы.
+ */
+export function createNotificationDispatcher(
+  db: Db,
+  opts: NotificationDispatcherOptions
+): NotificationDispatcher {
+  const mode = opts.mode;
+  const intervalMs = Math.max(1000, opts.intervalMs ?? 30_000);
+  const clock = opts.now ?? (() => Date.now());
+  const log = opts.log ?? (() => undefined);
+  const send =
+    opts.send ??
+    ((html: string, sendOpts: { demo: boolean; signal?: AbortSignal }) =>
+      sendTelegramMessage(html, { demo: sendOpts.demo, maxAttempts: 1, signal: sendOpts.signal }));
+
+  let stopped = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let kick: ReturnType<typeof setTimeout> | null = null;
+  let controller: AbortController | null = null;
+  let inFlight: Promise<void> | null = null;
+
+  const runPump = async (signal: AbortSignal): Promise<void> => {
+    const now = clock();
+    cleanupNotifications(db, now);
+    if (stopped || signal.aborted) return;
+
+    const settings = getNotificationSettings(db);
+    if (!settings.enabled) return;
+    if (!telegramConfigured(mode)) return;
+    if (isQuietHours(settings.quietHours, now)) return;
+
+    if (settings.mode === "digest") {
+      const last = Number(getMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY) ?? "0");
+      if (last > 0 && now - last < settings.digestMinutes * 60_000) return;
+      const due = selectDue(db, now, NOTIFICATION_LIMITS.maxDigestItems);
+      if (due.length === 0) return;
+      const pending = Number(
+        (db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'pending'").get() as { n: number }).n
+      );
+      const html = buildDigestMessage(due, mode === "demo", Math.max(0, pending - due.length));
+      const result = await send(html, { demo: mode === "demo", signal });
+      if (stopped || signal.aborted) return;
+      if (result.ok) {
+        markSent(db, due.map((row) => row.id), now);
+        setMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY, String(now));
+      } else {
+        markFailed(db, due, result, now);
+        log(`[notifications] дайджест не отправлен: ${result.error ?? "неизвестная ошибка"}`);
+      }
+      return;
+    }
+
+    // Мгновенный режим: не больше трёх сообщений за тик, чтобы не устраивать
+    // шторм после тихих часов и не упираться в лимиты Telegram.
+    const due = selectDue(db, now, 3);
+    for (const row of due) {
+      if (stopped || signal.aborted) return;
+      const result = await send(row.text, { demo: mode === "demo", signal });
+      if (stopped || signal.aborted) return;
+      if (result.ok) {
+        markSent(db, [row.id], now);
+        continue;
+      }
+      markFailed(db, [row], result, now);
+      log(`[notifications] сигнал ${row.id} не отправлен: ${result.error ?? "неизвестная ошибка"}`);
+      if (result.retryable) break;
+    }
+  };
+
+  const pump = (): void => {
+    if (stopped || inFlight) return;
+    const c = new AbortController();
+    controller = c;
+    const task = runPump(c.signal)
+      .catch((err) => {
+        if (!stopped) log(`[notifications] ошибка диспетчера: ${err instanceof Error ? err.message : String(err)}`);
+      })
+      .finally(() => {
+        if (controller === c) controller = null;
+        if (inFlight === task) inFlight = null;
+      });
+    inFlight = task;
+  };
+
+  return {
+    start: () => {
+      if (stopped || timer) return;
+      timer = setInterval(pump, intervalMs);
+      timer.unref?.();
+      kick = setTimeout(pump, 0);
+      kick.unref?.();
+    },
+    stop: () => {
+      stopped = true;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (kick) {
+        clearTimeout(kick);
+        kick = null;
+      }
+      controller?.abort();
+    },
+    whenIdle: async (timeoutMs = 3000) => {
+      const task = inFlight;
+      if (!task) return;
+      await Promise.race([
+        task.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, timeoutMs);
+          t.unref?.();
+        })
+      ]);
+    },
+    pumpNow: async () => {
+      if (stopped) return;
+      if (inFlight) {
+        await inFlight.catch(() => undefined);
+        return;
+      }
+      const c = new AbortController();
+      controller = c;
+      const task = runPump(c.signal)
+        .catch((err) => {
+          if (!stopped) log(`[notifications] ошибка диспетчера: ${err instanceof Error ? err.message : String(err)}`);
+        })
+        .finally(() => {
+          if (controller === c) controller = null;
+          if (inFlight === task) inFlight = null;
+        });
+      inFlight = task;
+      await task;
+    }
+  };
+}
+
+/** Ограничение тестовых отправок: 30 секунд на процесс и режим. */
+const lastTestAt = new WeakMap<Db, Partial<Record<TelegramMode, number>>>();
+
+export async function sendTestNotification(
+  db: Db,
+  mode: TelegramMode,
+  now: number = Date.now()
+): Promise<{ ok: true } | { ok: false; status: 409 | 429 | 502; error: string }> {
+  if (!telegramConfigured(mode)) {
+    return { ok: false, status: 409, error: "Telegram не настроен: заполните TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID" };
+  }
+  const previous = lastTestAt.get(db)?.[mode] ?? 0;
+  if (previous > 0 && now - previous < NOTIFICATION_LIMITS.testCooldownMs) {
+    const wait = Math.ceil((NOTIFICATION_LIMITS.testCooldownMs - (now - previous)) / 1000);
+    return { ok: false, status: 429, error: `Повторная проверка возможна через ${wait} с` };
+  }
+  const perDb = lastTestAt.get(db) ?? {};
+  perDb[mode] = now;
+  lastTestAt.set(db, perDb);
+
+  const result = await sendTelegramMessage(formatTestMessage({ demo: mode === "demo" }), {
+    demo: mode === "demo",
+    maxAttempts: 1
+  });
+  if (!result.ok) return { ok: false, status: 502, error: result.error ?? "Не удалось отправить сообщение" };
+  return { ok: true };
+}

@@ -191,8 +191,23 @@ describe("runtime SWEEP (24): миграция демо-базы в OLX и за�
     insertRawListing(mixed, "olx-1", "olx");
     mixed.prepare("INSERT INTO alerts(listing_id, watchlist_id, created_at, channel) VALUES ('demo-1', ?, ?, 'in_app')").run(wlId, FIXED);
     mixed.prepare("INSERT INTO alerts(listing_id, watchlist_id, created_at, channel) VALUES ('olx-1', ?, ?, 'in_app')").run(wlId, FIXED);
+    // Очередь уведомлений: осиротевшая запись и запись исчезнувшего демо-лота удаляются, боевая остаётся.
+    const insertNotif = (key: string, listingId: string) =>
+      mixed
+        .prepare(
+          `INSERT INTO notifications(dedupe_key, listing_id, priority, status, attempts, next_attempt_at, created_at, text, digest_line, watchlist_ids, source)
+           VALUES (?, ?, 1, 'pending', 0, ?, ?, 'x', 'x', '[]', 'olx')`
+        )
+        .run(key, listingId, FIXED, FIXED);
+    insertNotif("gone-demo", "demo-1");
+    insertNotif("orphan", "missing-lot");
+    insertNotif("live", "olx-1");
     initializeOlxDatabase(mixed);
     expect(counts(mixed)).toEqual({ listings: 1, alerts: 1, runs: 0 });
+    const notifKeys = (mixed.prepare("SELECT dedupe_key FROM notifications").all() as unknown as { dedupe_key: string }[]).map(
+      (r) => r.dedupe_key
+    );
+    expect(notifKeys).toEqual(["live"]);
     expect(
       Number((mixed.prepare("SELECT matches_total FROM watchlists WHERE id = ?").get(wlId) as { matches_total: number }).matches_total)
     ).toBe(1);
