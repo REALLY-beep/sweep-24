@@ -1,12 +1,15 @@
+import { useState } from "react";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { Activity, ArrowLeft, FileText, ListFilter, Map as MapIcon } from "lucide-react";
+import { Activity, ArrowLeft, CircleHelp, FileText, ListFilter, Map as MapIcon } from "lucide-react";
 import { api } from "../../lib/api";
 import { APP_VERSION, BUILD_CHANNEL_LABEL, IS_PERSONAL_BUILD } from "../../lib/build";
+import { hasSeenOnboarding } from "../../lib/onboarding";
 import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { cx, formatClock, formatDate } from "../../lib/format";
 import { Barcode, Brand, Led } from "../../components/ui";
 import { ThemeToggle } from "../../components/ThemeToggle";
+import { Onboarding } from "../../components/Onboarding";
 
 const NAV = [
   { to: "/console", end: true, index: "01", label: "Сигнал", icon: Activity, key: "feed" },
@@ -41,6 +44,7 @@ const TITLES: Record<string, { index: string; title: string; sub: string }> = {
 export function ConsoleLayout() {
   const location = useLocation();
   const now = useNow(1000);
+  const [tourOpen, setTourOpen] = useState(() => !hasSeenOnboarding());
   const statsPoll = usePolling(api.stats, 6000, []);
   const watchlistsPoll = usePolling(api.watchlists, 9000, []);
   const coveragePoll = usePolling(api.coverage, 12000, []);
@@ -231,6 +235,16 @@ export function ConsoleLayout() {
               <Led tone={headerChip.tone} pulse={headerChip.pulse} /> <span>{headerChip.text}</span>
             </div>
             <ThemeToggle className="topbar__theme" />
+            <button
+              type="button"
+              className="topbar__help"
+              onClick={() => setTourOpen(true)}
+              aria-label="Открыть обучение по работе с пультом"
+              title="Мини-обучение: как пользоваться пультом"
+            >
+              <CircleHelp size={15} aria-hidden="true" />
+              <span>ОБУЧЕНИЕ</span>
+            </button>
             <div className="topbar__chip topbar__chip--clock">
               <span>{formatClock(now)}</span>
               <small>{formatDate(now)}</small>
@@ -239,7 +253,7 @@ export function ConsoleLayout() {
         </header>
 
         <main className="console-content">
-          <Outlet />
+          <Outlet context={{ openOnboarding: () => setTourOpen(true) }} />
         </main>
 
         <footer className="console-foot mono-label">
@@ -255,6 +269,8 @@ export function ConsoleLayout() {
           <span>НЕ ЯВЛЯЕТСЯ ОФИЦИАЛЬНЫМ ПРОДУКТОМ OLX.KZ</span>
         </footer>
       </div>
+
+      <Onboarding open={tourOpen} ingestMode={ingestMode} onClose={() => setTourOpen(false)} />
     </div>
   );
 }

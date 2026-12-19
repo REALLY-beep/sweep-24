@@ -1,6 +1,6 @@
 import { type ReactNode } from "react";
-import { Link } from "react-router-dom";
-import { ArrowUpRight, Check, TriangleAlert } from "lucide-react";
+import { Link, useOutletContext } from "react-router-dom";
+import { ArrowUpRight, Check, CircleHelp, TriangleAlert } from "lucide-react";
 import { Led, Screw } from "../../components/ui";
 import { APP_VERSION } from "../../lib/build";
 
@@ -46,6 +46,7 @@ const RISK_FLAGS = [
 ];
 
 export function ManualView() {
+  const { openOnboarding } = useOutletContext<{ openOnboarding: () => void }>();
   return (
     <div className="doc">
       <section className="panel panel--screws doc__hero">
@@ -371,12 +372,16 @@ export function ManualView() {
                 <li>Хранилище: SQLite (встроенный)</li>
                 <li>Фронтенд: React + Vite</li>
                 <li>Алерты: Telegram Bot API</li>
+                <li>Интерфейс: обучение при первом запуске, поиск, фильтры и карточка лота</li>
                 <li>Тесты: 151 проверка (10 файлов: домен, ingest, API, сервер, скрипты)</li>
               </ul>
             </div>
             <Link to="/console/watchlists" className="doc__toc-cta">
               Попробовать поиск <ArrowUpRight size={14} aria-hidden="true" />
             </Link>
+            <button type="button" className="doc__toc-cta doc__toc-cta--ghost" onClick={openOnboarding}>
+              Пройти обучение заново <CircleHelp size={14} aria-hidden="true" />
+            </button>
           </div>
         </aside>
       </div>

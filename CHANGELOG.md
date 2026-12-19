@@ -5,6 +5,16 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] — 2026-12-19
+
+### Added
+
+- First-run mini tutorial in the console: a five-step tour (welcome and current mode, signal feed and verdicts, natural-language searches, coverage and status, manual) shown automatically on the first launch, remembered in `localStorage` (`sweep-24-onboarding`) and reopenable from the "Обучение" button in the top bar or from the Manual. The first step explains whether demo or live mode is active.
+
+### Changed
+
+- Version bumped to 0.4.1; Windows release archives are now named `SWEEP-24-0.4.1-win32-x64.zip`.
+
 ## [0.4.0] — 2026-12-18
 
 First public release under the **SWEEP (24)** name ("One sweep — every lot" / «Один обход — все лоты»), MIT license.
