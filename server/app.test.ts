@@ -86,6 +86,10 @@ describe("API SWEEP (24): демо-режим", () => {
     expect(hourlySum).toBe(s.listings24h);
     expect(s.bestDeal).not.toBeNull();
     expect(s.bestDeal!.discountPct).toBeGreaterThan(0);
+    // Демо-лоты несут валидный замер перехвата после обновления OLX
+    expect(s.latencySampleCount).toBeGreaterThan(0);
+    expect(typeof s.avgLatencySec).toBe("number");
+    expect(typeof s.p95LatencySec).toBe("number");
     expect(Object.keys(s.verdicts24h)).toEqual(expect.arrayContaining(["deal", "fair", "overpriced", "suspicious", "unknown"]));
   });
 
@@ -135,6 +139,20 @@ describe("API SWEEP (24): демо-режим", () => {
       expect(cheapBody.items[i - 1].price).toBeLessThanOrEqual(cheapBody.items[i].price);
     }
 
+    const range = await ctx.app.inject({
+      method: "GET",
+      url: "/api/listings?minPrice=150000&maxPrice=250000&sort=price_asc&limit=100"
+    });
+    expect(range.statusCode).toBe(200);
+    const rangeBody = range.json() as ListingsResponse;
+    expect(rangeBody.items.length).toBeGreaterThan(0);
+    expect(rangeBody.items.every((l) => l.price >= 150000 && l.price <= 250000)).toBe(true);
+    const zeroMin = await ctx.app.inject({ method: "GET", url: "/api/listings?minPrice=0&limit=5" });
+    expect(zeroMin.statusCode).toBe(200);
+    const nowhere = await ctx.app.inject({ method: "GET", url: "/api/listings?minPrice=999999999&limit=100" });
+    expect(nowhere.statusCode).toBe(200);
+    expect((nowhere.json() as ListingsResponse).total).toBe(0);
+
     const search = await ctx.app.inject({ method: "GET", url: "/api/listings?q=iphone&limit=100" });
     const searchBody = search.json() as ListingsResponse;
     expect(searchBody.items.length).toBeGreaterThan(0);
@@ -164,6 +182,11 @@ describe("API SWEEP (24): демо-режим", () => {
       "/api/listings?minDiscount=abc",
       "/api/listings?minDiscount=1e999",
       "/api/listings?maxPrice=-1",
+      "/api/listings?minPrice=-1",
+      "/api/listings?minPrice=abc",
+      "/api/listings?minPrice=1e999",
+      "/api/listings?minPrice=1000000000000001",
+      "/api/listings?minPrice=150000&minPrice=200000",
       `/api/listings?q=${"x".repeat(241)}`,
       `/api/listings?city=${"x".repeat(121)}`,
       `/api/listings?model=${"x".repeat(121)}`
@@ -231,6 +254,15 @@ describe("API SWEEP (24): демо-режим", () => {
     expect(detail.valuation).not.toBeNull();
     expect(Array.isArray(detail.valuation!.reasons)).toBe(true);
     expect(Array.isArray(detail.matchedWatchlists)).toBe(true);
+
+    // У лота с алертами список совпадений содержит id, query и отображаемое имя поиска
+    const alertedList = await ctx.app.inject({ method: "GET", url: "/api/listings?alerted=1&limit=1" });
+    const alertedId = (alertedList.json() as ListingsResponse).items[0].id;
+    const alertedRes = await ctx.app.inject({ method: "GET", url: `/api/listings/${alertedId}` });
+    const alertedDetail = alertedRes.json() as ListingDetailDTO;
+    expect(alertedDetail.matchedWatchlists.length).toBeGreaterThan(0);
+    expect(alertedDetail.matchedWatchlists.every((w) => typeof w.name === "string" && w.name.length > 0)).toBe(true);
+    expect(alertedDetail.matchedWatchlists.every((w) => w.name === w.query)).toBe(true);
 
     const missing = await ctx.app.inject({ method: "GET", url: "/api/listings/no-such-lot" });
     expect(missing.statusCode).toBe(404);
@@ -340,9 +372,11 @@ describe("API SWEEP (24): демо-режим", () => {
   it("GET /api/watchlists отдаёт стартовые поиски", async () => {
     const res = await ctx.app.inject({ method: "GET", url: "/api/watchlists" });
     expect(res.statusCode).toBe(200);
-    const body = res.json() as { items: { id: number; query: string; active: boolean; parsed: { meaningful: boolean } }[] };
+    const body = res.json() as { items: { id: number; query: string; name: string; active: boolean; parsed: { meaningful: boolean } }[] };
     expect(body.items).toHaveLength(8);
     expect(body.items.every((w) => w.active && w.parsed.meaningful)).toBe(true);
+    // У стартовых поисков имя не задано — отображается сам запрос
+    expect(body.items.every((w) => typeof w.name === "string" && w.name === w.query)).toBe(true);
   });
 
   it("POST/PATCH/DELETE /api/watchlists валидируют ввод и управляют поиском", async () => {
@@ -362,6 +396,11 @@ describe("API SWEEP (24): демо-режим", () => {
       { query: null },
       { query: "[object Object]" },
       { query: "x".repeat(241) },
+      { query: "pixel 8a до 150к", name: 42 },
+      { query: "pixel 8a до 150к", name: ["x"] },
+      { query: "pixel 8a до 150к", name: { toString: "x" } },
+      { query: "pixel 8a до 150к", name: "x".repeat(81) },
+      { query: "pixel 8a до 150к", name: "[object Object]" },
       ["iphone 13"]
     ];
     for (const payload of badWatchlistBodies) {
@@ -373,15 +412,16 @@ describe("API SWEEP (24): демо-режим", () => {
     const created = await ctx.app.inject({
       method: "POST",
       url: "/api/watchlists",
-      payload: { query: "pixel 8a до 150к Алматы" }
+      payload: { query: "pixel 8a до 150к Алматы", name: "  Мой   Pixel  " }
     });
     expect(created.statusCode).toBe(201);
     const createBody = created.json() as {
-      watchlist: { id: number; query: string; active: boolean; parsed: { models: string[]; priceMax: number | null; city: string | null } };
+      watchlist: { id: number; query: string; name: string; active: boolean; parsed: { models: string[]; priceMax: number | null; city: string | null } };
       retroMatched: number;
       checked: number;
     };
     expect(createBody.watchlist.query).toBe("pixel 8a до 150к Алматы");
+    expect(createBody.watchlist.name).toBe("Мой Pixel");
     expect(createBody.watchlist.active).toBe(true);
     expect(createBody.watchlist.parsed.models).toContain("pixel-8a");
     expect(createBody.watchlist.parsed.priceMax).toBe(150000);
@@ -395,8 +435,32 @@ describe("API SWEEP (24): демо-режим", () => {
     expect(toggled.json()).toEqual({ ok: true });
 
     const listAfterToggle = await ctx.app.inject({ method: "GET", url: "/api/watchlists" });
-    const itemsAfterToggle = (listAfterToggle.json() as { items: { id: number; active: boolean }[] }).items;
+    const itemsAfterToggle = (listAfterToggle.json() as { items: { id: number; active: boolean; name: string; query: string }[] }).items;
     expect(itemsAfterToggle.find((w) => w.id === id)?.active).toBe(false);
+    expect(itemsAfterToggle.find((w) => w.id === id)?.name).toBe("Мой Pixel");
+
+    // Переименование поиска: пробелы схлопываются, пустое имя откатывается к query
+    const renamed = await ctx.app.inject({
+      method: "PATCH",
+      url: `/api/watchlists/${id}`,
+      payload: { name: "  Новое   имя " }
+    });
+    expect(renamed.statusCode).toBe(200);
+    const listAfterRename = await ctx.app.inject({ method: "GET", url: "/api/watchlists" });
+    const renamedItem = (listAfterRename.json() as { items: { id: number; name: string }[] }).items.find((w) => w.id === id);
+    expect(renamedItem?.name).toBe("Новое имя");
+
+    const badNames: unknown[] = [{ name: 42 }, { name: ["x"] }, { name: "x".repeat(81) }, { name: "[object Object]" }];
+    for (const payload of badNames) {
+      const bad = await ctx.app.inject({ method: "PATCH", url: `/api/watchlists/${id}`, payload: payload as object });
+      expect(bad.statusCode, JSON.stringify(payload)).toBe(400);
+    }
+    const clearedName = await ctx.app.inject({ method: "PATCH", url: `/api/watchlists/${id}`, payload: { name: "   " } });
+    expect(clearedName.statusCode).toBe(200);
+    const listAfterClear = await ctx.app.inject({ method: "GET", url: "/api/watchlists" });
+    const clearedItem = (listAfterClear.json() as { items: { id: number; name: string; query: string }[] }).items.find((w) => w.id === id);
+    expect(clearedItem?.name).toBe(clearedItem?.query);
+    expect(clearedItem?.name).toBe("pixel 8a до 150к Алматы");
 
     const badId = await ctx.app.inject({ method: "PATCH", url: "/api/watchlists/abc", payload: { active: true } });
     expect(badId.statusCode).toBe(400);
@@ -426,6 +490,7 @@ describe("API SWEEP (24): демо-режим", () => {
     const first = body.items[0];
     expect(first.id).toBeGreaterThan(0);
     expect(first.watchlistQuery).toBeTruthy();
+    expect(first.watchlistName).toBe(first.watchlistQuery);
     expect(first.listing.id).toBe(first.listingId);
 
     const badLimits = ["/api/alerts?limit=not-a-number", "/api/alerts?limit=1.5", "/api/alerts?limit=0", "/api/alerts?limit=101"];

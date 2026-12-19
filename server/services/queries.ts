@@ -26,6 +26,11 @@ const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
 export const COMPS_RETRO_MS = DAY;
 
+/** Пригодный замер перехвата: неотрицательное конечное число. */
+function isUsableLatency(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function parseValuation(json: string): Valuation | null {
   try {
     return JSON.parse(json) as Valuation;
@@ -62,6 +67,9 @@ export function toListingDTO(row: ListingRow, valuation?: Valuation | null): Lis
     postedAt: row.posted_at,
     caughtAt: row.caught_at,
     latencyMs: row.latency_ms,
+    refreshedAt: row.refreshed_at ?? null,
+    discoveryLatencyMs: row.discovery_latency_ms ?? null,
+    discoveryKind: (row.discovery_kind as ListingDTO["discoveryKind"]) ?? null,
     marketEstimate: row.market_estimate,
     rangeLow: row.range_low,
     rangeHigh: row.range_high,
@@ -166,6 +174,10 @@ export function searchListings(db: Db, params: SearchParams): ListingsResponse {
     where.push("discount_pct >= ?");
     args.push(params.minDiscount);
   }
+  if (params.minPrice != null && Number.isFinite(params.minPrice)) {
+    where.push("price >= ?");
+    args.push(params.minPrice);
+  }
   if (params.maxPrice != null && Number.isFinite(params.maxPrice)) {
     where.push("price <= ?");
     args.push(params.maxPrice);
@@ -222,11 +234,21 @@ export function getListingDetail(db: Db, id: string): ListingDetailDTO | null {
   const valuation = parseValuation(row.valuation_json);
   const matched = db
     .prepare(
-      `SELECT w.id AS id, w.query AS query FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
+      `SELECT w.id AS id, w.query AS query, w.name AS name FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
        WHERE a.listing_id = ? ORDER BY a.created_at DESC`
     )
-    .all(id) as unknown as { id: number; query: string }[];
-  return { ...toListingDTO({ ...row, alert_count: matched.length }, valuation), valuation, matchedWatchlists: matched };
+    .all(id) as unknown as { id: number; query: string; name: string | null }[];
+  return {
+    ...toListingDTO({ ...row, alert_count: matched.length }, valuation),
+    valuation,
+    matchedWatchlists: matched.map((w) => ({ id: w.id, query: w.query, name: watchlistDisplayName(w.name, w.query) }))
+  };
+}
+
+/** Отображаемое имя поиска: пользовательское название, иначе исходный запрос. */
+export function watchlistDisplayName(name: string | null | undefined, query: string): string {
+  const clean = typeof name === "string" ? name.replace(/\s+/g, " ").trim() : "";
+  return clean || query;
 }
 
 export function updateListing(
@@ -248,10 +270,14 @@ export function updateListing(
 export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.now()): StatsDTO {
   const since = now - DAY;
   const rows = db
-    .prepare("SELECT caught_at, latency_ms, discount_pct, verdict, model_name, city, price, title, score, id FROM listings WHERE caught_at >= ?")
+    .prepare(
+      "SELECT caught_at, latency_ms, discovery_latency_ms, discovery_kind, discount_pct, verdict, model_name, city, price, title, score, id FROM listings WHERE caught_at >= ?"
+    )
     .all(since) as unknown as {
     caught_at: number;
     latency_ms: number;
+    discovery_latency_ms: number | null;
+    discovery_kind: string | null;
     discount_pct: number | null;
     verdict: string | null;
     model_name: string | null;
@@ -266,9 +292,14 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
   const alerts24h = Number((db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE created_at >= ?").get(since) as { n: number }).n);
   const watchlistsActive = Number((db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE active = 1").get() as { n: number }).n);
 
-  const latencies = rows.map((r) => r.latency_ms).sort((a, b) => a - b);
-  const avgLatencySec = latencies.length ? latencies.reduce((s, v) => s + v, 0) / latencies.length / 1000 : 0;
-  const p95LatencySec = latencies.length ? latencies[Math.min(latencies.length - 1, Math.ceil(latencies.length * 0.95) - 1)] / 1000 : 0;
+  // В статистику перехвата попадают только пригодные замеры: обычный категорийный опрос
+  // с валидным refreshed_at. Backfill, query-лоты и legacy-записи (null) исключаются.
+  const latencies = rows
+    .filter((r) => r.discovery_kind !== "backfill" && isUsableLatency(r.discovery_latency_ms))
+    .map((r) => r.discovery_latency_ms as number)
+    .sort((a, b) => a - b);
+  const avgLatencySec = latencies.length ? latencies.reduce((s, v) => s + v, 0) / latencies.length / 1000 : null;
+  const p95LatencySec = latencies.length ? latencies[Math.min(latencies.length - 1, Math.ceil(latencies.length * 0.95) - 1)] / 1000 : null;
 
   const discounts = rows.filter((r) => r.discount_pct != null).map((r) => r.discount_pct as number).sort((a, b) => a - b);
   const medianDiscountPct: number | null = discounts.length
@@ -321,8 +352,9 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
     suspicious24h: verdicts24h.suspicious ?? 0,
     alerts24h,
     watchlistsActive,
-    avgLatencySec: Math.round(avgLatencySec * 10) / 10,
-    p95LatencySec: Math.round(p95LatencySec * 10) / 10,
+    avgLatencySec: avgLatencySec == null ? null : Math.round(avgLatencySec * 10) / 10,
+    p95LatencySec: p95LatencySec == null ? null : Math.round(p95LatencySec * 10) / 10,
+    latencySampleCount: latencies.length,
     medianDiscountPct: medianDiscountPct == null ? null : Math.round(medianDiscountPct * 10) / 10,
     bestDeal: bestRow
       ? { id: bestRow.id, title: bestRow.title, price: bestRow.price, discountPct: bestRow.discount_pct as number, city: bestRow.city }
@@ -345,6 +377,7 @@ export function getWatchlists(db: Db): WatchlistDTO[] {
     .all() as unknown as {
     id: number;
     query: string;
+    name: string | null;
     parsed_json: string;
     active: number;
     created_at: number;
@@ -357,6 +390,7 @@ export function getWatchlists(db: Db): WatchlistDTO[] {
   return rows.map((r) => ({
     id: r.id,
     query: r.query,
+    name: watchlistDisplayName(r.name, r.query),
     parsed: JSON.parse(r.parsed_json) as ParsedQuery,
     active: Boolean(r.active),
     notify: Number(r.notify) !== 0,
@@ -370,6 +404,21 @@ export function getWatchlists(db: Db): WatchlistDTO[] {
 
 export const MAX_WATCHLISTS = 40;
 export const MAX_WATCHLIST_QUERY_LENGTH = 240;
+export const MAX_WATCHLIST_NAME_LENGTH = 80;
+
+/** Проверка названия поиска: пустая строка/null — без названия (показывается query). */
+export function validateWatchlistName(
+  raw: unknown
+): { ok: true; clean: string | null } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) return { ok: true, clean: null };
+  if (typeof raw !== "string") return { ok: false, error: "Поле name должно быть строкой" };
+  if (raw.length > MAX_WATCHLIST_NAME_LENGTH) {
+    return { ok: false, error: `Название длиннее ${MAX_WATCHLIST_NAME_LENGTH} символов` };
+  }
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (/^\[object [a-z]+\]$/i.test(clean)) return { ok: false, error: "Некорректное название поиска" };
+  return { ok: true, clean: clean.length > 0 ? clean : null };
+}
 
 /** Общая проверка текста поиска для предпросмотра (/api/parse) и создания (/api/watchlists). */
 export function validateWatchlistQuery(
@@ -388,6 +437,7 @@ export function validateWatchlistQuery(
 }
 
 export interface WatchlistCreateOptions {
+  name?: string | null;
   notify?: boolean;
   minDiscountPct?: number | null;
 }
@@ -401,6 +451,12 @@ export function createWatchlist(
   const validated = validateWatchlistQuery(query, { minLength: 3 });
   if (!validated.ok) return validated;
   const clean = validated.clean;
+  let cleanName: string | null = null;
+  if (opts.name !== undefined && opts.name !== null) {
+    const nameValidated = validateWatchlistName(opts.name);
+    if (!nameValidated.ok) return nameValidated;
+    cleanName = nameValidated.clean;
+  }
   const count = Number((db.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n);
   if (count >= MAX_WATCHLISTS) return { ok: false, error: `Достигнут лимит ${MAX_WATCHLISTS} поисков` };
 
@@ -416,11 +472,12 @@ export function createWatchlist(
   const created = withTransaction(db, () => {
     const res = db
       .prepare(
-        `INSERT INTO watchlists(query, parsed_json, active, notify, min_discount_pct, created_at, matches_total)
-         VALUES (?, ?, 1, ?, ?, ?, 0)`
+        `INSERT INTO watchlists(query, name, parsed_json, active, notify, min_discount_pct, created_at, matches_total)
+         VALUES (?, ?, ?, 1, ?, ?, ?, 0)`
       )
       .run(
         clean,
+        cleanName,
         JSON.stringify(parsed),
         opts.notify === false ? 0 : 1,
         opts.minDiscountPct == null ? null : opts.minDiscountPct,
@@ -475,6 +532,7 @@ export function setWatchlistActive(db: Db, id: number, active: boolean): boolean
 }
 
 export interface WatchlistPatch {
+  name?: string | null;
   active?: boolean;
   notify?: boolean;
   minDiscountPct?: number | null;
@@ -483,7 +541,12 @@ export interface WatchlistPatch {
 /** Частичное обновление поиска: меняет только переданные поля. */
 export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch): boolean {
   const sets: string[] = [];
-  const args: (number | null)[] = [];
+  const args: (number | string | null)[] = [];
+  if (patch.name !== undefined) {
+    const cleanName = patch.name == null ? null : patch.name.replace(/\s+/g, " ").trim() || null;
+    sets.push("name = ?");
+    args.push(cleanName);
+  }
   if (patch.active !== undefined) {
     sets.push("active = ?");
     args.push(patch.active ? 1 : 0);
@@ -511,7 +574,7 @@ export function getAlerts(db: Db, limit = 30): AlertDTO[] {
   const safeLimit = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.floor(limit))) : 24;
   const rows = db
     .prepare(
-      `SELECT a.id AS alert_id, a.listing_id AS listing_id, a.watchlist_id AS watchlist_id, a.created_at AS created_at, w.query AS query
+      `SELECT a.id AS alert_id, a.listing_id AS listing_id, a.watchlist_id AS watchlist_id, a.created_at AS created_at, w.query AS query, w.name AS name
        FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id ORDER BY a.created_at DESC, a.id DESC LIMIT ?`
     )
     .all(safeLimit) as unknown as {
@@ -520,6 +583,7 @@ export function getAlerts(db: Db, limit = 30): AlertDTO[] {
     watchlist_id: number;
     created_at: number;
     query: string;
+    name: string | null;
   }[];
   const out: AlertDTO[] = [];
   for (const r of rows) {
@@ -530,6 +594,7 @@ export function getAlerts(db: Db, limit = 30): AlertDTO[] {
       listingId: r.listing_id,
       watchlistId: r.watchlist_id,
       watchlistQuery: r.query,
+      watchlistName: watchlistDisplayName(r.name, r.query),
       createdAt: r.created_at,
       listing: toListingDTO(l)
     });
@@ -543,11 +608,14 @@ export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Da
   // demo и olx не должны смешиваться в статистике, почасовой активности,
   // среднем перехвате и времени последнего обхода.
   const rows = db
-    .prepare("SELECT city, caught_at, latency_ms, verdict FROM listings WHERE caught_at >= ? AND source = ?")
+    .prepare(
+      "SELECT city, caught_at, discovery_latency_ms, discovery_kind, verdict FROM listings WHERE caught_at >= ? AND source = ?"
+    )
     .all(since, ingestMode) as unknown as {
     city: string;
     caught_at: number;
-    latency_ms: number;
+    discovery_latency_ms: number | null;
+    discovery_kind: string | null;
     verdict: string | null;
   }[];
   const byCity = new Map<string, { count: number; deals: number; latSum: number; latCount: number }>();
@@ -564,10 +632,11 @@ export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Da
       city.deals++;
       deals24h++;
     }
-    if (r.latency_ms != null) {
-      city.latSum += r.latency_ms;
+    if (r.discovery_kind !== "backfill" && isUsableLatency(r.discovery_latency_ms)) {
+      const latency = r.discovery_latency_ms as number;
+      city.latSum += latency;
       city.latCount++;
-      latSum += r.latency_ms;
+      latSum += latency;
       latCount++;
     }
     byCity.set(r.city, city);

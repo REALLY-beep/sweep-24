@@ -5,6 +5,25 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.3] — 2026-12-19
+
+### Added
+
+- **Search names (watchlists):** the «Мои поиски» create form now has an optional «НАЗВАНИЕ ПОИСКА» field above the «КЛЮЧЕВЫЕ СЛОВА» field. `watchlists.name` is a nullable, auto-migrated column; `POST /api/watchlists` and `PATCH /api/watchlists/:id` accept `name` (trimmed and whitespace-collapsed, up to 80 characters; blank/`null` resets to the keywords), and `WatchlistDTO.name`, `ListingDetailDTO.matchedWatchlists[].name` and `AlertDTO.watchlistName` expose the display name with a fallback to `query`. Search cards, alerts, inspector match chips and the feed search label show the name, and the keywords are shown additionally when they differ.
+- **Minimum price filter in the feed:** `GET /api/listings` accepts `minPrice` (0…1e15, combinable with `maxPrice`; invalid, duplicate or negative values return `400`), and the feed toolbar has «ЦЕНА ОТ» / «ДО» numeric inputs (digits only, up to 15 digits) that take part in reset and the active-filter counter.
+- **Discovery latency diagnostics:** nullable `listings.refreshed_at`, `discovery_latency_ms` and `discovery_kind` (`category` | `query` | `backfill`) columns (auto-migrated for existing databases) and matching `refreshedAt`, `discoveryLatencyMs`, `discoveryKind` fields in listing DTOs, plus `StatsDTO.latencySampleCount`. Ordinary category polls store OLX `last_refresh_time` and measure the delay from the listing refresh on OLX to detection (`caught_at − refreshedAt`); future, zero or invalid refresh times give `null` instead of a false measurement. The startup two-page sweep is tagged `backfill`, and generic lots from arbitrary text queries are tagged `query` with no discovery measurement.
+
+### Changed
+
+- **Honest interception metric instead of the misleading «перехват 801.2 с»:** `latencyMs` stays the listing age at detection (`created_time` → `caught_at`) and is still used for the score freshness factor, but the feed and inspector now label it «возраст» / «Возраст на момент обнаружения» and show the measured discovery delay separately as «после обновления OLX». `/api/stats` and `/api/coverage` compute `avgLatencySec`/`p95LatencySec` only from usable ordinary-poll measurements (excluding `backfill`, `query` lots, legacy rows and negative/non-finite values) and return `null` (shown as `—`) when there are no samples; the landing, coverage table and onboarding copy now say «от обновления OLX до обнаружения». The ~800 s value on the reported lot was its age from publication, not poll delay; the 25-second poll interval, single-page steady-state sweep, 5-minute query watch and `Retry-After` handling are unchanged.
+- Each feed page now stamps its offers with its own response time (used for `caught_at` and latency) instead of the sweep start; an explicit `now` option stays deterministic for tests.
+- Generic lots enriched later by the phone feed keep their first `caught_at`, `latency_ms`, refresh diagnostics and existing alerts; valuation age is calculated against `caught_at` rather than enrichment time.
+
+### Fixed
+
+- **Tests:** added regressions for watchlist names (validation, create/rename/reset, DTOs, alerts, inspector matches), `minPrice` filtering and API validation, discovery latency calculation and eligibility (category vs query vs backfill vs legacy, invalid/future refresh times, nullable averages), per-page response timestamps, enrichment preserving first-detection diagnostics, schema migration of the new columns, plus new frontend tests for `formatDurationMs` and the price input helpers. The suite is now **305 tests in 24 files**.
+- Version bumped to 0.7.3 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.7.3-win32-x64.zip`.
+
 ## [0.7.2] — 2026-12-19
 
 ### Fixed

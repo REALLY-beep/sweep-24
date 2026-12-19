@@ -13,9 +13,9 @@ const RUN_STATUS: Record<string, { label: string; tone: "ok" | "warn" | "err" }>
   error: { label: "ОШИБКА", tone: "warn" }
 };
 
-/** Средний перехват: секунды для свежих лотов, минуты — для более старых объявлений */
-function formatAvgLatency(sec: number): string {
-  if (!Number.isFinite(sec)) return "—";
+/** Средний перехват после обновления OLX: секунды для быстрых замеров, минуты — для долгих */
+function formatAvgLatency(sec: number | null | undefined): string {
+  if (sec == null || !Number.isFinite(sec)) return "—";
   return sec >= 90 ? `${(sec / 60).toFixed(1)} мин` : `${sec.toFixed(1)} с`;
 }
 
@@ -166,7 +166,7 @@ export function CoverageView() {
           </div>
           <p className="chart__note mono-note">
             <Led tone="red" /> Сейчас {formatClock(now)} · в среднем{" "}
-            {cov.avgLatencySec != null ? formatAvgLatency(cov.avgLatencySec) : "—"} от публикации до перехвата
+            {formatAvgLatency(cov.avgLatencySec)} от обновления OLX до обнаружения
           </p>
         </section>
 
@@ -245,7 +245,9 @@ export function CoverageView() {
                 <th scope="col">Город</th>
                 <th scope="col">Объявлений 24 ч</th>
                 <th scope="col" className="num">Выгодных</th>
-                <th scope="col" className="num">Ср. перехват</th>
+                <th scope="col" className="num" title="Среднее время от обновления объявления на OLX до обнаружения пультом">
+                  Ср. после обновления
+                </th>
                 <th scope="col">Последний обход</th>
                 <th scope="col">Статус</th>
               </tr>
@@ -268,9 +270,7 @@ export function CoverageView() {
                       </span>
                     </td>
                     <td className={cx("num mono", c.deals24h > 0 && "covtable__deals")}>{c.deals24h}</td>
-                    <td className="num mono">
-                      {c.avgLatencySec != null ? formatAvgLatency(c.avgLatencySec) : "—"}
-                    </td>
+                    <td className="num mono">{formatAvgLatency(c.avgLatencySec)}</td>
                     <td className="mono covtable__time">{c.lastSweepAt ? `${timeAgo(c.lastSweepAt, now)}` : "—"}</td>
                     <td>
                       <span className={cx("runstatus", fresh ? "runstatus--ok" : "runstatus--idle")}>

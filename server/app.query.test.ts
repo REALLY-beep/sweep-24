@@ -93,16 +93,22 @@ describe("API: фильтр watchlistId и немедленная проверк
     const hook = vi.fn(async () => ({ matched: 2 }));
     const app = buildApp({ db, mode: "olx", checkQueryWatchlists: hook });
 
-    const res = await app.inject({ method: "POST", url: "/api/watchlists", payload: { query: "ноутбук" } });
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/watchlists",
+      payload: { query: "ноутбук", name: "  Ноутбуки  " }
+    });
     expect(res.statusCode).toBe(201);
     const body = res.json() as CreateWatchlistResponse;
     expect(body.matched).toBe(2);
     expect(body.watchlist.query).toBe("ноутбук");
+    expect(body.watchlist.name).toBe("Ноутбуки");
     expect(hook).toHaveBeenCalledTimes(1);
     expect(hook).toHaveBeenCalledWith({ watchlistId: body.watchlist.id, queue: false });
 
     const list = await app.inject({ method: "GET", url: "/api/watchlists" });
-    expect((list.json() as { items: WatchlistDTO[] }).items.some((w) => w.id === body.watchlist.id)).toBe(true);
+    const listed = (list.json() as { items: WatchlistDTO[] }).items.find((w) => w.id === body.watchlist.id);
+    expect(listed).toMatchObject({ query: "ноутбук", name: "Ноутбуки" });
     await app.close();
     db.close();
   });

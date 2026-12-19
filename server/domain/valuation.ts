@@ -346,8 +346,8 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
     reasons.push({ label: "Продавец", value: "без рейтинга", tone: input.sellerNew ? "warn" : "neutral" });
   }
   reasons.push({
-    label: "Перехвачено",
-    value: `через ${(input.latencyMs / 1000).toFixed(input.latencyMs < 10000 ? 1 : 0)} с после публикации`,
+    label: "Возраст на момент обнаружения",
+    value: `объявлению было ${(input.latencyMs / 1000).toFixed(input.latencyMs < 10000 ? 1 : 0)} с от публикации`,
     tone: "neutral"
   });
 

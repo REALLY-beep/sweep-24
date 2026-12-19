@@ -1,0 +1,12 @@
+/** Нормализация поля цены в фильтре ленты: только целые цифры, не длиннее 15 знаков. */
+export function normalizePriceInput(value: string): string {
+  // 15 цифр — максимум меньше серверного MAX_PRICE_FILTER (1e15)
+  return value.replace(/\D/g, "").slice(0, 15);
+}
+
+/** Число для query-параметра minPrice/maxPrice: пустая строка — фильтр выключен. */
+export function priceParam(value: string): number | undefined {
+  if (value === "") return undefined;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}

@@ -258,6 +258,9 @@
 .device__cell .screen__caption {
   font-size: 8.5px;
   letter-spacing: 0.1em;
+  display: flex;
+  align-items: flex-end;
+  min-height: 22px;
 }
 .device__cell-val {
   font-family: var(--font-dot);

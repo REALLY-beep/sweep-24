@@ -4403,6 +4403,13 @@
   .field--select {
     flex: 1 1 calc(50% - 4px);
   }
+  .field--price {
+    flex: 1 1 calc(50% - 4px);
+  }
+  .field--price input {
+    width: 100%;
+    min-width: 0;
+  }
   .field--select select {
     max-width: none;
     flex: 1;

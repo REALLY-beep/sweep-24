@@ -167,18 +167,103 @@ describe("миграция схемы уведомлений", () => {
       );
       INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total)
       VALUES ('iphone 13', '{"meaningful":true}', 1, 1, 0);
+      CREATE TABLE listings (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        external_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        price INTEGER NOT NULL,
+        currency TEXT NOT NULL DEFAULT 'KZT',
+        city TEXT NOT NULL,
+        district TEXT,
+        category TEXT NOT NULL DEFAULT 'phones',
+        model_key TEXT,
+        model_name TEXT,
+        brand TEXT,
+        storage_gb INTEGER,
+        ram_gb INTEGER,
+        condition TEXT NOT NULL,
+        color TEXT,
+        seller_name TEXT NOT NULL,
+        seller_rating REAL,
+        seller_listings INTEGER NOT NULL DEFAULT 0,
+        seller_new INTEGER NOT NULL DEFAULT 0,
+        has_photo INTEGER NOT NULL DEFAULT 1,
+        posted_at INTEGER NOT NULL,
+        caught_at INTEGER NOT NULL,
+        latency_ms INTEGER NOT NULL,
+        market_estimate INTEGER,
+        range_low INTEGER,
+        range_high INTEGER,
+        discount_pct REAL,
+        score INTEGER,
+        verdict TEXT,
+        confidence TEXT,
+        comps INTEGER,
+        valuation_json TEXT NOT NULL,
+        favorite INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'new',
+        is_repost INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO listings(id, source, external_id, url, title, description, price, city, condition,
+                           seller_name, posted_at, caught_at, latency_ms, verdict, valuation_json, created_at)
+      VALUES ('legacy-1', 'olx', 'ext-1', 'https://www.olx.kz/d/obyavlenie/legacy.html', 'iPhone 13 128GB',
+              'Старое объявление', 150000, 'Алматы', 'good', 'Продавец', 1000, 2000, 1000, 'fair', '{}', 2000);
     `);
     legacy.close();
 
     const db = openDb(file);
     const cols = (db.prepare("PRAGMA table_info(watchlists)").all() as unknown as { name: string }[]).map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["notify", "min_discount_pct"]));
-    const row = db.prepare("SELECT notify, min_discount_pct FROM watchlists").get() as {
+    expect(cols).toEqual(expect.arrayContaining(["notify", "min_discount_pct", "name"]));
+    const row = db.prepare("SELECT notify, min_discount_pct, name FROM watchlists").get() as {
       notify: number;
       min_discount_pct: number | null;
+      name: string | null;
     };
     expect(row.notify).toBe(1);
     expect(row.min_discount_pct).toBeNull();
+    expect(row.name).toBeNull();
+
+    const listingCols = (db.prepare("PRAGMA table_info(listings)").all() as unknown as { name: string }[]).map(
+      (c) => c.name
+    );
+    expect(listingCols).toEqual(
+      expect.arrayContaining(["phone_processed_at", "refreshed_at", "discovery_latency_ms", "discovery_kind"])
+    );
+    const legacyListing = db
+      .prepare(
+        "SELECT id, source, external_id, caught_at, latency_ms, favorite, status, refreshed_at, discovery_latency_ms, discovery_kind FROM listings WHERE id = 'legacy-1'"
+      )
+      .get() as {
+      id: string;
+      source: string;
+      external_id: string;
+      caught_at: number;
+      latency_ms: number;
+      favorite: number;
+      status: string;
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
+    };
+    expect(legacyListing).toEqual({
+      id: "legacy-1",
+      source: "olx",
+      external_id: "ext-1",
+      caught_at: 2000,
+      latency_ms: 1000,
+      favorite: 0,
+      status: "new",
+      refreshed_at: null,
+      discovery_latency_ms: null,
+      discovery_kind: null
+    });
+    // История увиденных лотов подхватывает legacy-запись, чтобы она не воскресла как новая
+    const seen = db.prepare("SELECT external_id FROM olx_seen_offers").all() as unknown as { external_id: string }[];
+    expect(seen.map((s) => s.external_id)).toContain("ext-1");
     const notifCols = (db.prepare("PRAGMA table_info(notifications)").all() as unknown as { name: string }[]).map(
       (c) => c.name
     );
@@ -201,6 +286,7 @@ describe("миграция схемы уведомлений", () => {
     // Повторное открытие не падает и сохраняет данные
     const again = openDb(file);
     expect(Number((again.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n)).toBe(1);
+    expect(Number((again.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n)).toBe(1);
     again.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });

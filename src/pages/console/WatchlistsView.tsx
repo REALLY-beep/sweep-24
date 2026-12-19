@@ -46,6 +46,7 @@ const STEPS = [
 
 interface CreatedSearch {
   watchlistId: number;
+  name: string;
   query: string;
   found: number;
   isQuery: boolean;
@@ -68,6 +69,7 @@ export function WatchlistsView() {
   const now = useNow(1000);
   const navigate = useNavigate();
 
+  const [name, setName] = useState("");
   const [query, setQuery] = useState("");
   const [parsed, setParsed] = useState<ParsedQuery | null>(null);
   const [previewFor, setPreviewFor] = useState<string | null>(null);
@@ -103,6 +105,7 @@ export function WatchlistsView() {
             : `Telegram включён · общий порог скидки: ${globalThreshold == null ? "без порога" : `${globalThreshold}%`}`;
 
   const cleanQuery = query.replace(/\s+/g, " ").trim();
+  const cleanName = name.replace(/\s+/g, " ").trim();
   const previewFresh = parsed != null && previewFor === cleanQuery;
 
   // Живой разбор запроса: показываем «Понял так:» до сохранения
@@ -178,16 +181,22 @@ export function WatchlistsView() {
     setNotice(null);
     setCreated(null);
     try {
-      const res = await api.createWatchlist(cleanQuery, { notify: notifyNew, minDiscountPct });
+      const res = await api.createWatchlist(cleanQuery, {
+        name: cleanName || undefined,
+        notify: notifyNew,
+        minDiscountPct
+      });
       const found = Number.isFinite(res.watchlist.currentMatches)
         ? res.watchlist.currentMatches
         : res.retroMatched + res.matched;
       setCreated({
         watchlistId: res.watchlist.id,
+        name: res.watchlist.name,
         query: res.watchlist.query,
         found,
         isQuery
       });
+      setName("");
       setQuery("");
       setParsed(null);
       setPreviewFor(null);
@@ -333,8 +342,23 @@ export function WatchlistsView() {
           </div>
 
           <form onSubmit={(e) => void submit(e)} className="composer__form">
+            <label className="mono-label composer__label" htmlFor="wl-name">
+              НАЗВАНИЕ ПОИСКА
+            </label>
+            <input
+              id="wl-name"
+              className="input"
+              type="text"
+              maxLength={80}
+              value={name}
+              onChange={(e) => {
+                setName(e.target.value);
+                if (notice) setNotice(null);
+              }}
+              placeholder="Например: iPhone 13 до 150к"
+            />
             <label className="mono-label composer__label" htmlFor="wl-query">
-              НАПИШИТЕ СЛОВАМИ, КАК ОБЪЯСНИЛИ БЫ ДРУГУ
+              КЛЮЧЕВЫЕ СЛОВА
             </label>
             <textarea
               id="wl-query"
@@ -506,7 +530,10 @@ export function WatchlistsView() {
                 </span>
                 <div className="created__body">
                   <strong>Поиск создан · найдено {created.found}</strong>
-                  <span className="created__query">«{created.query}»</span>
+                  <span className="created__query">«{created.name}»</span>
+                  {created.name !== created.query && (
+                    <span className="created__hint">Ключевые слова: «{created.query}»</span>
+                  )}
                   <span className="created__hint">
                     {created.isQuery
                       ? "Совпадения из проверки OLX уже в ленте; дальше пульт будет следить за новыми объявлениями."
@@ -595,7 +622,7 @@ export function WatchlistsView() {
                 >
                   {isCreated && <span className="task__new mono-label">НОВЫЙ ПОИСК</span>}
                   <div className="task__head">
-                    <div className="task__query">«{w.query}»</div>
+                    <div className="task__query">«{w.name}»</div>
                     <div className="task__controls">
                       <button
                         type="button"
@@ -620,6 +647,9 @@ export function WatchlistsView() {
                       </button>
                     </div>
                   </div>
+                  {w.name !== w.query && (
+                    <p className="task__meaning">Ключевые слова: {w.query}</p>
+                  )}
                   <p className="task__meaning">Понял так: {w.parsed.summary}</p>
                   <div className="task__foot">
                     <button
@@ -627,7 +657,7 @@ export function WatchlistsView() {
                       className="task__found"
                       onClick={() => showMatches(w.id)}
                       title="Показать совпадения этого поиска в ленте"
-                      aria-label={`Показать в ленте совпадения поиска «${w.query}»: сейчас найдено ${w.currentMatches}`}
+                      aria-label={`Показать в ленте совпадения поиска «${w.name}»: сейчас найдено ${w.currentMatches}`}
                     >
                       Сейчас найдено: <b>{w.currentMatches}</b>
                       <ArrowRight size={12} aria-hidden="true" />
@@ -758,7 +788,7 @@ export function WatchlistsView() {
                 <span className="alertrow__body">
                   <span className="alertrow__title">{a.listing.title}</span>
                   <span className="alertrow__query">
-                    <Bell size={11} aria-hidden="true" /> «{a.watchlistQuery}»
+                    <Bell size={11} aria-hidden="true" /> «{a.watchlistName}»
                   </span>
                 </span>
                 <span className="alertrow__price">{formatTenge(a.listing.price)}</span>

@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS listings (
   posted_at INTEGER NOT NULL,
   caught_at INTEGER NOT NULL,
   latency_ms INTEGER NOT NULL,
+  refreshed_at INTEGER,
+  discovery_latency_ms INTEGER,
+  discovery_kind TEXT,
   market_estimate INTEGER,
   range_low INTEGER,
   range_high INTEGER,
@@ -58,6 +61,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_listings_source_external ON listings(sourc
 CREATE TABLE IF NOT EXISTS watchlists (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   query TEXT NOT NULL,
+  name TEXT,
   parsed_json TEXT NOT NULL,
   active INTEGER NOT NULL DEFAULT 1,
   notify INTEGER NOT NULL DEFAULT 1,
@@ -137,9 +141,22 @@ function migrateSchema(db: Db): void {
   if (!names.has("min_discount_pct")) {
     db.exec("ALTER TABLE watchlists ADD COLUMN min_discount_pct REAL");
   }
+  if (!names.has("name")) {
+    db.exec("ALTER TABLE watchlists ADD COLUMN name TEXT");
+  }
   const listingColumns = db.prepare("PRAGMA table_info(listings)").all() as unknown as { name: string }[];
-  if (!listingColumns.some((c) => c.name === "phone_processed_at")) {
+  const listingNames = new Set(listingColumns.map((c) => c.name));
+  if (!listingNames.has("phone_processed_at")) {
     db.exec("ALTER TABLE listings ADD COLUMN phone_processed_at INTEGER");
+  }
+  if (!listingNames.has("refreshed_at")) {
+    db.exec("ALTER TABLE listings ADD COLUMN refreshed_at INTEGER");
+  }
+  if (!listingNames.has("discovery_latency_ms")) {
+    db.exec("ALTER TABLE listings ADD COLUMN discovery_latency_ms INTEGER");
+  }
+  if (!listingNames.has("discovery_kind")) {
+    db.exec("ALTER TABLE listings ADD COLUMN discovery_kind TEXT");
   }
 }
 
@@ -263,7 +280,17 @@ export interface NewListingInput {
   hasPhoto: boolean;
   postedAt: number;
   caughtAt: number;
+  /** Возраст объявления (от публикации) в момент обнаружения пультом. */
   latencyMs: number;
+  /** OLX last_refresh_time (мс) на момент обнаружения; null — неизвестно/невалидно. */
+  refreshedAt?: number | null;
+  /**
+   * Измеренный перехват после обновления OLX (мс): только для обычного
+   * категорийного опроса с валидным refreshedAt. null — нет пригодного замера.
+   */
+  discoveryLatencyMs?: number | null;
+  /** Источник замера: category — обычный опрос, backfill — первичный добор, query — произвольный поиск. */
+  discoveryKind?: import("../shared/types").DiscoveryKind | null;
   isRepost?: boolean;
   /** Когда лот прошёл телефонный конвейер; null — обычный generic-лот произвольного поиска. */
   phoneProcessedAt?: number | null;
@@ -288,14 +315,14 @@ export function insertListing(db: Db, l: NewListingInput): void {
       id, source, external_id, url, title, description, price, currency, city, district, category,
       model_key, model_name, brand, storage_gb, ram_gb, condition, color,
       seller_name, seller_rating, seller_listings, seller_new, has_photo,
-      posted_at, caught_at, latency_ms,
+      posted_at, caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind,
       market_estimate, range_low, range_high, discount_pct, score, verdict, confidence, comps,
       valuation_json, favorite, status, is_repost, created_at, phone_processed_at
     ) VALUES (
       ?, ?, ?, ?, ?, ?, ?, 'KZT', ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?,
-      ?, ?, ?,
+      ?, ?, ?, ?, ?, ?,
       ?, ?, ?, ?, ?, ?, ?, ?,
       ?, 0, 'new', ?, ?, ?
     )
@@ -303,7 +330,7 @@ export function insertListing(db: Db, l: NewListingInput): void {
     l.id, l.source, l.externalId, l.url, l.title, l.description, l.price, l.city, l.district ?? null, l.category ?? "phones",
     l.modelKey, l.modelName, l.brand, l.storageGb, l.ramGb, l.condition, l.color ?? null,
     l.sellerName, l.sellerRating, l.sellerListings, l.sellerNew ? 1 : 0, l.hasPhoto ? 1 : 0,
-    l.postedAt, l.caughtAt, l.latencyMs,
+    l.postedAt, l.caughtAt, l.latencyMs, l.refreshedAt ?? null, l.discoveryLatencyMs ?? null, l.discoveryKind ?? null,
     l.valuation.marketEstimate, l.valuation.rangeLow, l.valuation.rangeHigh, l.valuation.discountPct,
     l.valuation.score, l.valuation.verdict, l.valuation.confidence, l.valuation.comps,
     JSON.stringify(l.valuation), l.isRepost ? 1 : 0, l.caughtAt, l.phoneProcessedAt ?? null
@@ -338,6 +365,9 @@ export interface ListingRow {
   posted_at: number;
   caught_at: number;
   latency_ms: number;
+  refreshed_at: number | null;
+  discovery_latency_ms: number | null;
+  discovery_kind: string | null;
   market_estimate: number | null;
   range_low: number | null;
   range_high: number | null;

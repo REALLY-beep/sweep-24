@@ -227,7 +227,12 @@ export function createOlxLoop(
     let res: OlxPollResult | null = null;
     let failure: string | null = null;
     try {
-      res = await pollOlxOnce(db, adapter, { signal: controller.signal, pages: backfillDone ? 1 : 2, pageDelayMs });
+      res = await pollOlxOnce(db, adapter, {
+        signal: controller.signal,
+        pages: backfillDone ? 1 : 2,
+        pageDelayMs,
+        backfill: !backfillDone
+      });
     } catch (err) {
       failure = err instanceof Error ? err.message : String(err);
     }

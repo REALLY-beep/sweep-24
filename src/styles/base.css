@@ -692,6 +692,22 @@ p {
   font-size: 9px;
   white-space: nowrap;
 }
+.field--price {
+  flex: 0 1 auto;
+  gap: 7px;
+  padding-right: 8px;
+}
+.field--price .field__label {
+  padding-right: 8px;
+  border-right: 1px solid var(--line-faint);
+  font-size: 9px;
+  white-space: nowrap;
+}
+.field--price input {
+  width: 92px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
 .field--select select {
   appearance: none;
   -webkit-appearance: none;

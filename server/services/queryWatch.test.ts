@@ -149,6 +149,11 @@ describe("queryWatch: проверка поисков без модели", () =
       discount_pct: number | null;
       verdict: string;
       valuation_json: string;
+      caught_at: number;
+      latency_ms: number;
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
     }[];
     expect(rows).toHaveLength(1);
     const row = rows[0];
@@ -164,7 +169,12 @@ describe("queryWatch: проверка поисков без модели", () =
       range_low: null,
       range_high: null,
       discount_pct: null,
-      verdict: "unknown"
+      verdict: "unknown",
+      caught_at: NOW,
+      latency_ms: 120 * 24 * 3600 * 1000,
+      refreshed_at: NOW - 60_000,
+      discovery_latency_ms: null,
+      discovery_kind: "query"
     });
     const valuation = JSON.parse(row.valuation_json) as {
       method: string;
@@ -186,6 +196,11 @@ describe("queryWatch: проверка поисков без модели", () =
     expect(detail.category).toBe("electronics");
     expect(detail.verdict).toBe("unknown");
     expect(detail.alertCount).toBe(1);
+    // Возраст на момент обнаружения виден отдельно; перехват после обновления OLX для query-лота не измеряется
+    expect(detail.latencyMs).toBe(120 * 24 * 3600 * 1000);
+    expect(detail.refreshedAt).toBe(NOW - 60_000);
+    expect(detail.discoveryLatencyMs).toBeNull();
+    expect(detail.discoveryKind).toBe("query");
     expect((db.prepare("SELECT matches_total FROM watchlists WHERE id = ?").get(wl) as { matches_total: number }).matches_total).toBe(1);
     const alerts = db.prepare("SELECT listing_id, watchlist_id FROM alerts").all() as unknown as {
       listing_id: string;
@@ -197,6 +212,34 @@ describe("queryWatch: проверка поисков без модели", () =
     expect(again).toMatchObject({ status: "ok", inserted: 0, matched: 0 });
     expect(count(db, "listings")).toBe(1);
     expect(count(db, "alerts")).toBe(1);
+    db.close();
+  });
+
+  it("будущий last_refresh_time не сохраняется, а query-лот не даёт замера перехвата", async () => {
+    const db = openDb(":memory:");
+    addWatchlist(db, "ноутбук");
+    const future = queryOffer("150", "Ноутбук ASUS Vivobook 16", 250000, {
+      last_refresh_time: new Date(NOW + 60_000).toISOString()
+    });
+    const { adapter } = adapterWith(() => [future]);
+    const res = await checkQueryWatchlists(db, adapter, { now: NOW, queue: false });
+    expect(res).toMatchObject({ status: "ok", inserted: 1, matched: 1 });
+    const row = db
+      .prepare("SELECT caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind FROM listings")
+      .get() as unknown as {
+      caught_at: number;
+      latency_ms: number;
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
+    };
+    expect(row).toEqual({
+      caught_at: NOW,
+      latency_ms: 120 * 24 * 3600 * 1000,
+      refreshed_at: null,
+      discovery_latency_ms: null,
+      discovery_kind: "query"
+    });
     db.close();
   });
 

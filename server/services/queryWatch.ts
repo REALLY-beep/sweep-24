@@ -17,7 +17,7 @@ import { matchAndAlert } from "../domain/alerts";
 import { matchListing, type MatchableListing } from "../domain/matcher";
 import type { ParsedQuery } from "../domain/normalize";
 import { buildValuation } from "../domain/valuation";
-import { OlxBlockedError, type OlxKzAdapter, type RawOlxListing } from "../ingest/olx";
+import { OlxBlockedError, validRefreshedAt, type OlxKzAdapter, type RawOlxListing } from "../ingest/olx";
 
 export const QUERY_WATCH_DEFAULT_INTERVAL_MS = 5 * 60_000;
 const QUERY_WATCH_MAX_BACKOFF_MS = 15 * 60_000;
@@ -142,6 +142,11 @@ function insertGenericOffer(
     postedAt: offer.postedAt,
     caughtAt: now,
     latencyMs,
+    refreshedAt: validRefreshedAt(offer.refreshedAt, now),
+    // Произвольный query-поиск не измеряет перехват после обновления OLX:
+    // такой лот не должен попадать в средние/p95 как ложный ноль.
+    discoveryLatencyMs: null,
+    discoveryKind: "query",
     isRepost: false,
     valuation
   };

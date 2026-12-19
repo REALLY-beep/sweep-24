@@ -316,6 +316,9 @@ export function materializeDraft(db: Db, draft: DemoDraft, opts: MaterializeOpti
     postedAt,
     caughtAt: opts.caughtAt,
     latencyMs: latency,
+    refreshedAt: postedAt,
+    discoveryLatencyMs: latency,
+    discoveryKind: "category",
     isRepost: draft.isRepost,
     valuation
   };

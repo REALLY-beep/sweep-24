@@ -6,11 +6,13 @@ import {
   OlxBlockedError,
   OlxKzAdapter,
   OlxResponseError,
+  computeDiscoveryLatencyMs,
   extractRamFromText,
   extractStorageFromText,
   parseFormattedPriceLabel,
   parseOlxApiBatch,
-  pollOlxOnce
+  pollOlxOnce,
+  validRefreshedAt
 } from "./olx";
 
 const NOW = 1_800_000_000_000;
@@ -88,6 +90,33 @@ describe("парсер цены и памяти OLX", () => {
     expect(extractRamFromText("Pixel 8 8gb/128gb", 256)).toBeNull();
     expect(extractRamFromText("6гб/128", null)).toBe(6);
     expect(extractRamFromText("просто телефон", 128)).toBeNull();
+  });
+});
+
+describe("перехват после обновления OLX: расчёт", () => {
+  it("validRefreshedAt отклоняет отсутствующее, неположительное, будущее и нечисловое время", () => {
+    expect(validRefreshedAt(NOW - 1000, NOW)).toBe(NOW - 1000);
+    expect(validRefreshedAt(NOW, NOW)).toBe(NOW);
+    expect(validRefreshedAt(NOW + 1, NOW)).toBeNull();
+    expect(validRefreshedAt(0, NOW)).toBeNull();
+    expect(validRefreshedAt(-1, NOW)).toBeNull();
+    expect(validRefreshedAt(null, NOW)).toBeNull();
+    expect(validRefreshedAt(undefined, NOW)).toBeNull();
+    expect(validRefreshedAt(Number.NaN, NOW)).toBeNull();
+    expect(validRefreshedAt(Number.POSITIVE_INFINITY, NOW)).toBeNull();
+    expect(validRefreshedAt(NOW - 1000, Number.NaN)).toBeNull();
+  });
+
+  it("computeDiscoveryLatencyMs возвращает разницу или null, а не ложный ноль", () => {
+    expect(computeDiscoveryLatencyMs(NOW - 30_000, NOW)).toBe(30_000);
+    expect(computeDiscoveryLatencyMs(NOW, NOW)).toBe(0);
+    expect(computeDiscoveryLatencyMs(NOW + 1, NOW)).toBeNull();
+    expect(computeDiscoveryLatencyMs(null, NOW)).toBeNull();
+    expect(computeDiscoveryLatencyMs(undefined, NOW)).toBeNull();
+    expect(computeDiscoveryLatencyMs(0, NOW)).toBeNull();
+    expect(computeDiscoveryLatencyMs(-5, NOW)).toBeNull();
+    expect(computeDiscoveryLatencyMs(Number.NaN, NOW)).toBeNull();
+    expect(computeDiscoveryLatencyMs(NOW - 1000, Number.NaN)).toBeNull();
   });
 });
 
@@ -895,6 +924,211 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
     expect(row.market_estimate).toBeNull();
     expect(row.discount_pct).toBeNull();
     expect(row.verdict).toBe("unknown");
+    db.close();
+  });
+
+  it("категорийный опрос сохраняет refreshedAt и перехват после обновления OLX", async () => {
+    const db = memoryDb();
+    const offer = makeOffer({ id: 401 });
+    const { fetchImpl } = plannedFetch(() => jsonResponse(singleOrganic(offer)));
+    const res = await pollOlxOnce(db, makeAdapter(fetchImpl), { now: NOW, pages: 1, silent: true });
+    expect(res.inserted).toBe(1);
+    const row = db
+      .prepare(
+        "SELECT caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind FROM listings WHERE external_id = '401'"
+      )
+      .get() as unknown as {
+      caught_at: number;
+      latency_ms: number;
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
+    };
+    // created_time = NOW - 60 с, last_refresh_time = NOW - 30 с
+    expect(row).toEqual({
+      caught_at: NOW,
+      latency_ms: 60_000,
+      refreshed_at: NOW - 30_000,
+      discovery_latency_ms: 30_000,
+      discovery_kind: "category"
+    });
+    db.close();
+  });
+
+  it("первичный добор помечает замер как backfill, чтобы не искажать статистику", async () => {
+    const db = memoryDb();
+    const offer = makeOffer({ id: 402 });
+    const { fetchImpl } = plannedFetch(() => jsonResponse(singleOrganic(offer)));
+    const res = await pollOlxOnce(db, makeAdapter(fetchImpl), {
+      now: NOW,
+      pages: 1,
+      backfill: true,
+      silent: true
+    });
+    expect(res.inserted).toBe(1);
+    const row = db
+      .prepare("SELECT refreshed_at, discovery_latency_ms, discovery_kind FROM listings WHERE external_id = '402'")
+      .get() as unknown as {
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
+    };
+    expect(row).toEqual({
+      refreshed_at: NOW - 30_000,
+      discovery_latency_ms: 30_000,
+      discovery_kind: "backfill"
+    });
+    db.close();
+  });
+
+  it("будущий или отсутствующий last_refresh_time даёт null вместо ложного замера", async () => {
+    const db = memoryDb();
+    const future = makeOffer({ id: 403, last_refresh_time: new Date(NOW + 60_000).toISOString() });
+    const missing = makeOffer({ id: 404, last_refresh_time: undefined });
+    const adapter = new OlxKzAdapter({
+      apiUrl: API,
+      limit: 2,
+      fetchImpl: async () =>
+        jsonResponse({ data: [future, missing], metadata: { source: { organic: [0, 1] } } })
+    });
+    const res = await pollOlxOnce(db, adapter, { now: NOW, pages: 1, silent: true });
+    expect(res.inserted).toBe(2);
+    const rows = db
+      .prepare(
+        "SELECT external_id, refreshed_at, discovery_latency_ms, discovery_kind FROM listings ORDER BY external_id"
+      )
+      .all() as unknown as {
+      external_id: string;
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
+    }[];
+    expect(rows).toEqual([
+      { external_id: "403", refreshed_at: null, discovery_latency_ms: null, discovery_kind: "category" },
+      { external_id: "404", refreshed_at: null, discovery_latency_ms: null, discovery_kind: "category" }
+    ]);
+    db.close();
+  });
+
+  it("при двух страницах каждая получает своё время получения ответа", async () => {
+    const db = memoryDb();
+    const first = makeOffer({
+      id: 405,
+      created_time: new Date(NOW - 120_000).toISOString(),
+      last_refresh_time: new Date(NOW - 50_000).toISOString()
+    });
+    const second = makeOffer({
+      id: 406,
+      created_time: new Date(NOW - 60_000).toISOString(),
+      last_refresh_time: new Date(NOW - 40_000).toISOString()
+    });
+    const { fetchImpl } = plannedFetch((offset) =>
+      offset === 0 ? jsonResponse(singleOrganic(first)) : jsonResponse(singleOrganic(second))
+    );
+    // Date.now(): старт опроса → получение 1-й страницы → получение 2-й страницы → длительность обхода
+    const times = [NOW, NOW + 3000, NOW + 7000, NOW + 7100];
+    let call = 0;
+    const spy = vi.spyOn(Date, "now").mockImplementation(() => times[Math.min(call++, times.length - 1)]);
+    try {
+      const res = await pollOlxOnce(db, makeAdapter(fetchImpl), { pages: 2, pageDelayMs: 0, silent: true });
+      expect(res.inserted).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+    const rows = db
+      .prepare(
+        "SELECT external_id, caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind FROM listings ORDER BY external_id"
+      )
+      .all() as unknown as {
+      external_id: string;
+      caught_at: number;
+      latency_ms: number;
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
+    }[];
+    expect(rows).toEqual([
+      {
+        external_id: "405",
+        caught_at: NOW + 3000,
+        latency_ms: 123_000,
+        refreshed_at: NOW - 50_000,
+        discovery_latency_ms: 53_000,
+        discovery_kind: "category"
+      },
+      {
+        external_id: "406",
+        caught_at: NOW + 7000,
+        latency_ms: 67_000,
+        refreshed_at: NOW - 40_000,
+        discovery_latency_ms: 47_000,
+        discovery_kind: "category"
+      }
+    ]);
+    db.close();
+  });
+
+  it("обогащение generic-лота сохраняет первое обнаружение и диагностику query-поиска", async () => {
+    const db = memoryDb();
+    const genericOffer = makeOffer({
+      id: 960,
+      title: "Ноутбук ASUS Vivobook 16",
+      description: "<p>Состояние отличное, всё работает</p>",
+      created_time: new Date(NOW - 120 * 24 * 3600 * 1000).toISOString(),
+      last_refresh_time: new Date(NOW - 60_000).toISOString()
+    });
+    db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)").run(
+      "ноутбук",
+      JSON.stringify(parseQuery("ноутбук")),
+      NOW
+    );
+    const queryAdapter = new OlxKzAdapter({
+      apiUrl: API,
+      fetchImpl: async () => jsonResponse(singleOrganic(genericOffer))
+    });
+    const checked = await checkQueryWatchlists(db, queryAdapter, { now: NOW, queue: false });
+    expect(checked).toMatchObject({ status: "ok", inserted: 1 });
+
+    const phoneOffer = makeOffer({
+      id: 960,
+      title: "iPhone 13 128GB",
+      description: "<p>Состояние хорошее, без дефектов</p>",
+      created_time: new Date(NOW - 60_000).toISOString()
+    });
+    const phoneAdapter = new OlxKzAdapter({
+      apiUrl: API,
+      fetchImpl: async () => jsonResponse(singleOrganic(phoneOffer))
+    });
+    // Телефонная лента «встречает» тот же лот спустя час после первого обнаружения
+    const res = await pollOlxOnce(db, phoneAdapter, { now: NOW + 3600_000, pages: 1, silent: true });
+    expect(res).toMatchObject({ status: "ok", inserted: 0 });
+
+    const after = db
+      .prepare(
+        "SELECT caught_at, model_key, refreshed_at, discovery_latency_ms, discovery_kind, valuation_json FROM listings"
+      )
+      .get() as unknown as {
+      caught_at: number;
+      model_key: string | null;
+      refreshed_at: number | null;
+      discovery_latency_ms: number | null;
+      discovery_kind: string | null;
+      valuation_json: string;
+    };
+    expect(after.caught_at).toBe(NOW);
+    expect(after.model_key).toBe("iphone-13");
+    expect(after.refreshed_at).toBe(NOW - 60_000);
+    expect(after.discovery_latency_ms).toBeNull();
+    expect(after.discovery_kind).toBe("query");
+    // Возраст для оценки считается на момент первого обнаружения, а не обогащения:
+    // postedAt = NOW - 60 с, caught_at = NOW → 60 с, а не 3600 + 60 с.
+    const valuation = JSON.parse(after.valuation_json) as {
+      method: string;
+      reasons: { label: string; value: string }[];
+    };
+    expect(valuation.method).not.toBe("none");
+    const ageReason = valuation.reasons.find((r) => r.label === "Возраст на момент обнаружения");
+    expect(ageReason?.value).toContain("60 с");
     db.close();
   });
 });

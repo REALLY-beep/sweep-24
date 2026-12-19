@@ -26,6 +26,7 @@ import {
   searchListings,
   updateListing,
   updateWatchlist,
+  validateWatchlistName,
   validateWatchlistQuery
 } from "./services/queries";
 import { NOTIFICATION_LIMITS } from "../shared/notifications";
@@ -79,6 +80,7 @@ const LISTING_QUERY_KEYS = [
   "city",
   "model",
   "minDiscount",
+  "minPrice",
   "maxPrice",
   "sort",
   "favorite",
@@ -273,6 +275,8 @@ export function buildApp(opts: AppOptions): FastifyInstance {
 
     const minDiscount = parseNumberParam(raw.minDiscount, "minDiscount", -1000, 1000);
     if (!minDiscount.ok) return reply.code(400).send({ error: minDiscount.error });
+    const minPrice = parseNumberParam(raw.minPrice, "minPrice", 0, MAX_PRICE_FILTER);
+    if (!minPrice.ok) return reply.code(400).send({ error: minPrice.error });
     const maxPrice = parseNumberParam(raw.maxPrice, "maxPrice", 0, MAX_PRICE_FILTER);
     if (!maxPrice.ok) return reply.code(400).send({ error: maxPrice.error });
     const favorite = parseFlagParam(raw.favorite, "favorite");
@@ -301,6 +305,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       city: city || undefined,
       model: model || undefined,
       minDiscount: minDiscount.value,
+      minPrice: minPrice.value,
       maxPrice: maxPrice.value,
       sort,
       favorite: favorite.value,
@@ -383,6 +388,12 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (req.body.notify !== undefined && typeof req.body.notify !== "boolean") {
       return reply.code(400).send({ error: "Поле notify должно быть boolean" });
     }
+    let name: string | null | undefined;
+    if ("name" in req.body) {
+      const validatedName = validateWatchlistName(req.body.name);
+      if (!validatedName.ok) return reply.code(400).send({ error: validatedName.error });
+      name = validatedName.clean;
+    }
     if (req.body.minDiscountPct !== undefined) {
       const value = req.body.minDiscountPct;
       if (
@@ -398,6 +409,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       }
     }
     const res = createWatchlist(db, validated.clean, Date.now(), {
+      name,
       notify: req.body.notify as boolean | undefined,
       minDiscountPct: req.body.minDiscountPct as number | null | undefined
     });
@@ -425,11 +437,16 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (!isRecord(req.body)) {
       return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
     }
-    const allowed = new Set(["active", "notify", "minDiscountPct"]);
+    const allowed = new Set(["name", "active", "notify", "minDiscountPct"]);
     for (const key of Object.keys(req.body)) {
       if (!allowed.has(key)) return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
     }
-    const patch: { active?: boolean; notify?: boolean; minDiscountPct?: number | null } = {};
+    const patch: { name?: string | null; active?: boolean; notify?: boolean; minDiscountPct?: number | null } = {};
+    if ("name" in req.body) {
+      const validatedName = validateWatchlistName(req.body.name);
+      if (!validatedName.ok) return reply.code(400).send({ error: validatedName.error });
+      patch.name = validatedName.clean;
+    }
     if ("active" in req.body) {
       if (typeof req.body.active !== "boolean") return reply.code(400).send({ error: "Поле active должно быть boolean" });
       patch.active = req.body.active;
@@ -454,7 +471,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       patch.minDiscountPct = value as number | null;
     }
     if (Object.keys(patch).length === 0) {
-      return reply.code(400).send({ error: "Укажите хотя бы одно поле: active, notify или minDiscountPct" });
+      return reply.code(400).send({ error: "Укажите хотя бы одно поле: name, active, notify или minDiscountPct" });
     }
     if (!updateWatchlist(db, id, patch)) return reply.code(404).send({ error: "Поиск не найден" });
     return { ok: true };

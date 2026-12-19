@@ -88,6 +88,7 @@ function buildListingQuery(p: ListingSearch): string {
   if (p.city) qs.set("city", p.city);
   if (p.model) qs.set("model", p.model);
   if (p.minDiscount != null) qs.set("minDiscount", String(p.minDiscount));
+  if (p.minPrice != null) qs.set("minPrice", String(p.minPrice));
   if (p.maxPrice != null) qs.set("maxPrice", String(p.maxPrice));
   if (p.sort) qs.set("sort", p.sort);
   if (p.favorite) qs.set("favorite", "1");
@@ -119,7 +120,10 @@ export const api = {
       body: JSON.stringify({ query })
     }),
   watchlists: (signal?: AbortSignal) => request<{ items: WatchlistDTO[] }>("/watchlists", { signal }),
-  createWatchlist: (query: string, rules?: { notify?: boolean; minDiscountPct?: number | null }) =>
+  createWatchlist: (
+    query: string,
+    rules?: { name?: string | null; notify?: boolean; minDiscountPct?: number | null }
+  ) =>
     request<CreateWatchlistResponse>("/watchlists", {
       method: "POST",
       body: JSON.stringify({ query, ...(rules ?? {}) })
@@ -131,7 +135,7 @@ export const api = {
     }),
   patchWatchlist: (
     id: number,
-    patch: { active?: boolean; notify?: boolean; minDiscountPct?: number | null }
+    patch: { name?: string | null; active?: boolean; notify?: boolean; minDiscountPct?: number | null }
   ) =>
     request<{ ok: true }>(`/watchlists/${id}`, {
       method: "PATCH",

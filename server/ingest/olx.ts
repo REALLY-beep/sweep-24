@@ -717,6 +717,30 @@ export interface OlxPollOptions {
   pages?: number;
   /** Пауза между страницами ленты, мс (по умолчанию 1200) */
   pageDelayMs?: number;
+  /** true — это первичный добор после запуска: замер перехвата помечается backfill и не идёт в статистику */
+  backfill?: boolean;
+}
+
+/** Валидный last_refresh_time для замера: конечный, положительный и не позже обнаружения. */
+export function validRefreshedAt(
+  refreshedAt: number | null | undefined,
+  detectedAt: number
+): number | null {
+  if (refreshedAt == null || !Number.isFinite(refreshedAt) || refreshedAt <= 0) return null;
+  if (!Number.isFinite(detectedAt) || refreshedAt > detectedAt) return null;
+  return refreshedAt;
+}
+
+/**
+ * Перехват после обновления OLX: detectedAt − refreshedAt.
+ * Отсутствующий, невалидный или «будущий» refreshedAt даёт null, а не ложный 0.
+ */
+export function computeDiscoveryLatencyMs(
+  refreshedAt: number | null | undefined,
+  detectedAt: number
+): number | null {
+  const valid = validRefreshedAt(refreshedAt, detectedAt);
+  return valid == null ? null : Math.max(0, detectedAt - valid);
 }
 
 function abortError(): Error {
@@ -771,7 +795,9 @@ function enrichGenericPhoneListing(
   return withTransaction(db, () => {
     const current = getListingRow(db, existing.id);
     if (!current || !needsPhoneEnrichment(current)) return 0;
-    const latencyMs = Math.max(0, now - r.postedAt);
+    // Сохраняем момент первого обнаружения (caught_at) и считаем возраст лота на него,
+    // а не на момент обогащения телефонной лентой.
+    const latencyMs = Math.max(0, current.caught_at - r.postedAt);
     const comps = r.modelKey ? getComps(db, r.modelKey, current.id, now - COMPS_RETRO_MS, "olx") : [];
     const valuation = buildValuation(
       {
@@ -847,6 +873,10 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
   const pages = Math.min(2, Math.max(1, Math.floor(opts.pages ?? 1)));
   try {
     const merged: RawOlxListing[] = [];
+    // Время получения ответа страницы для каждого лота: в бою это момент после ответа OLX,
+    // а при подмене now (тесты/детерминированные вызовы) — переданное now.
+    const detectedAtByExternal = new Map<string, number>();
+    const discoveryKind = opts.backfill === true ? "backfill" : "category";
     const seen = new Set<string>();
     let organicCount = 0;
     // Страницы обрабатываются независимо: если первая получена, а вторая упала,
@@ -874,11 +904,13 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         pageError = err;
         break;
       }
+      const receivedAt = opts.now != null ? now : Date.now();
       pagesFetched++;
       organicCount += batch.organicCount;
       for (const offer of batch.offers) {
         if (seen.has(offer.externalId)) continue;
         seen.add(offer.externalId);
+        detectedAtByExternal.set(offer.externalId, receivedAt);
         merged.push(offer);
       }
       if (batch.organicCount < adapter.pageSize) break;
@@ -906,7 +938,10 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
       }
       // История переживает ретеншн: старый удалённый лот не воскрешаем как новый.
       if (seenStmt.get(r.externalId)) continue;
-      const latencyMs = Math.max(0, now - r.postedAt);
+      const detectedAt = detectedAtByExternal.get(r.externalId) ?? now;
+      const latencyMs = Math.max(0, detectedAt - r.postedAt);
+      const refreshedAt = validRefreshedAt(r.refreshedAt, detectedAt);
+      const discoveryLatencyMs = computeDiscoveryLatencyMs(refreshedAt, detectedAt);
       const comps = r.modelKey ? getComps(db, r.modelKey, "", now - COMPS_RETRO_MS, "olx") : [];
       const valuation = buildValuation(
         {
@@ -950,8 +985,11 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         sellerNew: r.sellerNew,
         hasPhoto: r.hasPhoto,
         postedAt: r.postedAt,
-        caughtAt: now,
+        caughtAt: detectedAt,
         latencyMs,
+        refreshedAt,
+        discoveryLatencyMs,
+        discoveryKind,
         isRepost: false,
         phoneProcessedAt: now,
         valuation

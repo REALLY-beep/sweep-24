@@ -83,6 +83,18 @@ export function toSec(ms: number): string {
   return (ms / 1000).toFixed(1);
 }
 
+/** Длительность человекочитаемо: «8.4 с», «13 мин 21 с», «2 ч 05 мин», «3 дн 4 ч» */
+export function formatDurationMs(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${(ms / 1000).toFixed(1)}${NBSP}с`;
+  const totalMin = Math.floor(totalSec / 60);
+  if (totalMin < 60) return `${totalMin}${NBSP}мин ${totalSec % 60}${NBSP}с`;
+  const h = Math.floor(totalMin / 60);
+  if (h < 24) return `${h}${NBSP}ч ${totalMin % 60}${NBSP}мин`;
+  return `${Math.floor(h / 24)}${NBSP}дн ${h % 24}${NBSP}ч`;
+}
+
 export function cx(...parts: (string | false | null | undefined)[]): string {
   return parts.filter(Boolean).join(" ");
 }

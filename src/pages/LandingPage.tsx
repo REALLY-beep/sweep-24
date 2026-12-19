@@ -134,13 +134,15 @@ export function LandingPage() {
   const discountDigits = best ? `−${Math.abs(best.discountPct).toFixed(1)}%` : "—";
   const listings24h = s ? formatNumber(s.listings24h) : "—";
   const deals24h = s ? formatNumber(s.deals24h) : "—";
-  // Средний перехват в боевом режиме может включать более старые объявления с первых двух страниц ленты, поэтому минуты показываем как минуты
-  const latencyShort = s
-    ? s.avgLatencySec >= 120
-      ? String(Math.round(s.avgLatencySec / 60))
-      : s.avgLatencySec.toFixed(1)
-    : "—";
-  const latencyUnit = s && s.avgLatencySec >= 120 ? "мин" : "с";
+  // Средний перехват после обновления OLX; если пригодных замеров нет — прочерк, а не 0
+  const avgLatencySec = s?.avgLatencySec ?? null;
+  const latencyShort =
+    avgLatencySec == null
+      ? "—"
+      : avgLatencySec >= 120
+        ? String(Math.round(avgLatencySec / 60))
+        : avgLatencySec.toFixed(1);
+  const latencyUnit = avgLatencySec == null ? "" : avgLatencySec >= 120 ? "мин" : "с";
   const alerts24h = s ? formatNumber(s.alerts24h) : "—";
 
   return (
@@ -243,7 +245,9 @@ export function LandingPage() {
                     <span className="device__cell-val device__cell-val--red">{deals24h}</span>
                   </div>
                   <div className="device__cell">
-                    <span className="screen__caption">ПЕРЕХВАТ</span>
+                    <span className="screen__caption" title="Среднее время от обновления объявления на OLX до обнаружения пультом">
+                      ПЕРЕХВАТ ПОСЛЕ ОБНОВЛ.
+                    </span>
                     <span className="device__cell-val">
                       {latencyShort}
                       <small>{latencyUnit}</small>

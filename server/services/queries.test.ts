@@ -4,13 +4,18 @@ import { seedDemo } from "../domain/seed";
 import { buildValuation, type Valuation } from "../domain/valuation";
 import { recordSweep } from "../ingest/simulator";
 import {
+  MAX_WATCHLIST_NAME_LENGTH,
   createWatchlist,
   getAlerts,
   getCoverage,
   getListingDetail,
   getStats,
+  getWatchlists,
   searchListings,
-  setWatchlistActive
+  setWatchlistActive,
+  updateWatchlist,
+  validateWatchlistName,
+  watchlistDisplayName
 } from "./queries";
 
 const NOW = 1_800_000_000_000;
@@ -29,8 +34,14 @@ function insertCustomListing(
     title?: string;
     city?: string;
     description?: string;
+    latencyMs?: number;
+    postedAt?: number;
+    refreshedAt?: number | null;
+    discoveryLatencyMs?: number | null;
+    discoveryKind?: "category" | "query" | "backfill" | null;
   }
 ): Valuation {
+  const latencyMs = opts.latencyMs ?? 8000;
   const valuation = buildValuation(
     {
       modelKey: opts.modelKey,
@@ -44,7 +55,7 @@ function insertCustomListing(
       sellerNew: false,
       sellerRating: 4.8,
       sellerListings: 4,
-      latencyMs: 8000
+      latencyMs
     },
     []
   );
@@ -68,9 +79,12 @@ function insertCustomListing(
     sellerListings: 4,
     sellerNew: false,
     hasPhoto: true,
-    postedAt: opts.caughtAt - 5000,
+    postedAt: opts.postedAt ?? opts.caughtAt - 5000,
     caughtAt: opts.caughtAt,
-    latencyMs: 8000,
+    latencyMs,
+    refreshedAt: opts.refreshedAt ?? null,
+    discoveryLatencyMs: opts.discoveryLatencyMs ?? null,
+    discoveryKind: opts.discoveryKind ?? null,
     valuation
   });
   return valuation;
@@ -286,16 +300,16 @@ describe("поиск по ленте", () => {
     const fresh = openDb(":memory:");
     // 24 скользящих часовых корзины от NOW - 24 ч: NOW - 10 мин попадает в последнюю (23),
     // NOW - 3 ч — в корзину 21 с началом NOW - 3 ч.
-    insertCustomListing(fresh, { id: "demo-deal", source: "demo", caughtAt: NOW - 10 * 60_000, price: 200000, modelKey: "iphone-13", city: "Алматы" });
-    insertCustomListing(fresh, { id: "demo-fair", source: "demo", caughtAt: NOW - 10 * 60_000, price: 200000, modelKey: "iphone-13", city: "Алматы" });
-    insertCustomListing(fresh, { id: "olx-deal", source: "olx", caughtAt: NOW - 10 * 60_000, price: 200000, modelKey: "iphone-13", city: "Алматы" });
-    insertCustomListing(fresh, { id: "olx-fair", source: "olx", caughtAt: NOW - 3 * 3600_000, price: 200000, modelKey: "iphone-13", city: "Шымкент" });
-    insertCustomListing(fresh, { id: "olx-old", source: "olx", caughtAt: NOW - 25 * 3600_000, price: 200000, modelKey: "iphone-13", city: "Алматы" });
-    fresh.prepare("UPDATE listings SET verdict = 'deal', latency_ms = 4000 WHERE id = 'demo-deal'").run();
-    fresh.prepare("UPDATE listings SET verdict = 'fair', latency_ms = 12000 WHERE id = 'demo-fair'").run();
-    fresh.prepare("UPDATE listings SET verdict = 'deal', latency_ms = 2000 WHERE id = 'olx-deal'").run();
-    fresh.prepare("UPDATE listings SET verdict = 'fair', latency_ms = 6000 WHERE id = 'olx-fair'").run();
-    fresh.prepare("UPDATE listings SET verdict = 'deal', latency_ms = 1000 WHERE id = 'olx-old'").run();
+    insertCustomListing(fresh, { id: "demo-deal", source: "demo", caughtAt: NOW - 10 * 60_000, price: 200000, modelKey: "iphone-13", city: "Алматы", refreshedAt: NOW - 10 * 60_000 - 4000, discoveryLatencyMs: 4000, discoveryKind: "category" });
+    insertCustomListing(fresh, { id: "demo-fair", source: "demo", caughtAt: NOW - 10 * 60_000, price: 200000, modelKey: "iphone-13", city: "Алматы", refreshedAt: NOW - 10 * 60_000 - 12000, discoveryLatencyMs: 12000, discoveryKind: "category" });
+    insertCustomListing(fresh, { id: "olx-deal", source: "olx", caughtAt: NOW - 10 * 60_000, price: 200000, modelKey: "iphone-13", city: "Алматы", refreshedAt: NOW - 10 * 60_000 - 2000, discoveryLatencyMs: 2000, discoveryKind: "category" });
+    insertCustomListing(fresh, { id: "olx-fair", source: "olx", caughtAt: NOW - 3 * 3600_000, price: 200000, modelKey: "iphone-13", city: "Шымкент", refreshedAt: NOW - 3 * 3600_000 - 6000, discoveryLatencyMs: 6000, discoveryKind: "category" });
+    insertCustomListing(fresh, { id: "olx-old", source: "olx", caughtAt: NOW - 25 * 3600_000, price: 200000, modelKey: "iphone-13", city: "Алматы", refreshedAt: NOW - 25 * 3600_000 - 1000, discoveryLatencyMs: 1000, discoveryKind: "category" });
+    fresh.prepare("UPDATE listings SET verdict = 'deal' WHERE id = 'demo-deal'").run();
+    fresh.prepare("UPDATE listings SET verdict = 'fair' WHERE id = 'demo-fair'").run();
+    fresh.prepare("UPDATE listings SET verdict = 'deal' WHERE id = 'olx-deal'").run();
+    fresh.prepare("UPDATE listings SET verdict = 'fair' WHERE id = 'olx-fair'").run();
+    fresh.prepare("UPDATE listings SET verdict = 'deal' WHERE id = 'olx-old'").run();
 
     const demo = getCoverage(fresh, "demo", NOW);
     expect(demo.deals24h).toBe(1);
@@ -321,6 +335,10 @@ describe("поиск по ленте", () => {
     expect(stats.deals24h).toBe(2);
     expect(stats.hourly[23]).toMatchObject({ hourStart: NOW - 3600_000, count: 3, deals: 2 });
     expect(stats.hourly[21]).toMatchObject({ hourStart: NOW - 3 * 3600_000, count: 1, deals: 0 });
+    // В getStats попадают только пригодные замеры перехвата 24-часового окна: (4+12+2+6)/4 = 6 с, p95 = 12 с
+    expect(stats.avgLatencySec).toBe(6);
+    expect(stats.p95LatencySec).toBe(12);
+    expect(stats.latencySampleCount).toBe(4);
     fresh.close();
   });
 
@@ -420,5 +438,220 @@ describe("поиск по ленте", () => {
     const after = Number((fresh.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n);
     expect(after).toBe(before);
     fresh.close();
+  });
+
+  it("фильтр minPrice работает отдельно и вместе с maxPrice", () => {
+    const fresh = openDb(":memory:");
+    insertCustomListing(fresh, { id: "cheap", caughtAt: NOW - 3000, price: 90000, modelKey: "iphone-13" });
+    insertCustomListing(fresh, { id: "mid", caughtAt: NOW - 2000, price: 120000, modelKey: "iphone-13" });
+    insertCustomListing(fresh, { id: "top", caughtAt: NOW - 1000, price: 160000, modelKey: "iphone-13" });
+    const ids = (res: { items: { id: string }[] }) => res.items.map((l) => l.id).sort();
+
+    expect(ids(searchListings(fresh, { minPrice: 100000, now: NOW, limit: 10 }))).toEqual(["mid", "top"]);
+    expect(ids(searchListings(fresh, { maxPrice: 120000, now: NOW, limit: 10 }))).toEqual(["cheap", "mid"]);
+    expect(ids(searchListings(fresh, { minPrice: 100000, maxPrice: 150000, now: NOW, limit: 10 }))).toEqual(["mid"]);
+    // Границы включительные
+    expect(ids(searchListings(fresh, { minPrice: 120000, now: NOW, limit: 10 }))).toEqual(["mid", "top"]);
+    expect(ids(searchListings(fresh, { minPrice: 0, maxPrice: 90000, now: NOW, limit: 10 }))).toEqual(["cheap"]);
+    expect(ids(searchListings(fresh, { minPrice: 200000, now: NOW, limit: 10 }))).toEqual([]);
+    // Перевёрнутый диапазон даёт пустую выдачу, а не ошибку
+    expect(ids(searchListings(fresh, { minPrice: 150000, maxPrice: 100000, now: NOW, limit: 10 }))).toEqual([]);
+    // NaN игнорируется и не отсекает выдачу
+    expect(ids(searchListings(fresh, { minPrice: Number.NaN, now: NOW, limit: 10 }))).toEqual(["cheap", "mid", "top"]);
+    fresh.close();
+  });
+
+  it("validateWatchlistName нормализует пробелы, допускает пустое имя и ограничивает длину", () => {
+    expect(validateWatchlistName(undefined)).toEqual({ ok: true, clean: null });
+    expect(validateWatchlistName(null)).toEqual({ ok: true, clean: null });
+    expect(validateWatchlistName("")).toEqual({ ok: true, clean: null });
+    expect(validateWatchlistName("   \t\n ")).toEqual({ ok: true, clean: null });
+    expect(validateWatchlistName("  Мой   поиск  ")).toEqual({ ok: true, clean: "Мой поиск" });
+    expect(validateWatchlistName("а".repeat(MAX_WATCHLIST_NAME_LENGTH))).toEqual({
+      ok: true,
+      clean: "а".repeat(MAX_WATCHLIST_NAME_LENGTH)
+    });
+    expect(validateWatchlistName("а".repeat(MAX_WATCHLIST_NAME_LENGTH + 1))).toMatchObject({ ok: false });
+    for (const bad of [42, true, ["x"], { toString: "x" }, "[object Object]"]) {
+      expect(validateWatchlistName(bad), JSON.stringify(bad)).toMatchObject({ ok: false });
+    }
+  });
+
+  it("createWatchlist сохраняет название, а без названия отдаёт query как имя", () => {
+    const fresh = openDb(":memory:");
+    const named = createWatchlist(fresh, "pixel 8a до 150к", NOW, { name: "  Pixel   до 150  " });
+    expect(named.ok).toBe(true);
+    if (!named.ok) throw new Error("unreachable");
+    expect(named.data.watchlist).toMatchObject({
+      query: "pixel 8a до 150к",
+      name: "Pixel до 150",
+      active: true
+    });
+
+    const unnamed = createWatchlist(fresh, "samsung s23 ultra", NOW);
+    expect(unnamed.ok).toBe(true);
+    if (!unnamed.ok) throw new Error("unreachable");
+    expect(unnamed.data.watchlist.name).toBe("samsung s23 ultra");
+
+    const blank = createWatchlist(fresh, "redmi note 13", NOW, { name: "   " });
+    expect(blank.ok).toBe(true);
+    if (!blank.ok) throw new Error("unreachable");
+    expect(blank.data.watchlist.name).toBe("redmi note 13");
+    const raw = fresh.prepare("SELECT name FROM watchlists WHERE id = ?").get(blank.data.watchlist.id) as {
+      name: string | null;
+    };
+    expect(raw.name).toBeNull();
+
+    const list = getWatchlists(fresh);
+    expect(list.find((w) => w.id === named.data.watchlist.id)?.name).toBe("Pixel до 150");
+
+    const tooLong = createWatchlist(fresh, "iphone 13 pro", NOW, { name: "x".repeat(MAX_WATCHLIST_NAME_LENGTH + 1) });
+    expect(tooLong.ok).toBe(false);
+    expect(Number((fresh.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n)).toBe(3);
+    fresh.close();
+  });
+
+  it("название поиска попадает в алерты и карточку лота и обновляется через updateWatchlist", () => {
+    const fresh = openDb(":memory:");
+    insertCustomListing(fresh, { id: "named-lot", caughtAt: NOW - 1000, price: 150000, modelKey: "iphone-13", storageGb: 128 });
+    const created = createWatchlist(fresh, "iphone 13 128", NOW, { name: "Мой iPhone" });
+    expect(created.ok).toBe(true);
+    if (!created.ok) throw new Error("unreachable");
+    const id = created.data.watchlist.id;
+
+    expect(getListingDetail(fresh, "named-lot")?.matchedWatchlists).toContainEqual({
+      id,
+      query: "iphone 13 128",
+      name: "Мой iPhone"
+    });
+    expect(getAlerts(fresh, 10).find((a) => a.watchlistId === id)).toMatchObject({
+      watchlistQuery: "iphone 13 128",
+      watchlistName: "Мой iPhone"
+    });
+
+    expect(updateWatchlist(fresh, id, { name: "  Новое   имя " })).toBe(true);
+    expect(getWatchlists(fresh).find((w) => w.id === id)?.name).toBe("Новое имя");
+    expect(getListingDetail(fresh, "named-lot")?.matchedWatchlists[0].name).toBe("Новое имя");
+    expect(getAlerts(fresh, 10).find((a) => a.watchlistId === id)?.watchlistName).toBe("Новое имя");
+
+    expect(updateWatchlist(fresh, id, { name: "   " })).toBe(true);
+    expect(getWatchlists(fresh).find((w) => w.id === id)?.name).toBe("iphone 13 128");
+    expect(getListingDetail(fresh, "named-lot")?.matchedWatchlists[0].name).toBe("iphone 13 128");
+    expect(getAlerts(fresh, 10).find((a) => a.watchlistId === id)?.watchlistName).toBe("iphone 13 128");
+
+    expect(watchlistDisplayName(null, "query")).toBe("query");
+    expect(watchlistDisplayName("  Имя ", "query")).toBe("Имя");
+
+    // Поиск без названия тоже отдаёт в алертах query как имя
+    insertCustomListing(fresh, { id: "plain-lot", caughtAt: NOW - 500, price: 150000, modelKey: "iphone-13", storageGb: 128 });
+    const plain = createWatchlist(fresh, "iphone 13 128", NOW);
+    expect(plain.ok).toBe(true);
+    if (!plain.ok) throw new Error("unreachable");
+    expect(getAlerts(fresh, 20).find((a) => a.watchlistId === plain.data.watchlist.id)).toMatchObject({
+      watchlistQuery: "iphone 13 128",
+      watchlistName: "iphone 13 128"
+    });
+    fresh.close();
+  });
+});
+
+describe("перехват после обновления OLX: статистика и диагностика", () => {
+  it("DTO отдаёт возраст лота, refreshedAt и перехват после обновления раздельно", () => {
+    const db = openDb(":memory:");
+    const caught = NOW - 60_000;
+    insertCustomListing(db, {
+      id: "old-refresh",
+      caughtAt: caught,
+      price: 60000,
+      modelKey: "iphone-13",
+      latencyMs: 801200,
+      postedAt: caught - 801200,
+      refreshedAt: caught - 8400,
+      discoveryLatencyMs: 8400,
+      discoveryKind: "category"
+    });
+    insertCustomListing(db, { id: "legacy-lot", caughtAt: caught, price: 120000, modelKey: "iphone-13" });
+
+    const items = searchListings(db, { limit: 10, now: NOW }).items;
+    const old = items.find((l) => l.id === "old-refresh")!;
+    expect(old).toMatchObject({
+      latencyMs: 801200,
+      caughtAt: caught,
+      refreshedAt: caught - 8400,
+      discoveryLatencyMs: 8400,
+      discoveryKind: "category"
+    });
+    const legacy = items.find((l) => l.id === "legacy-lot")!;
+    expect(legacy).toMatchObject({ refreshedAt: null, discoveryLatencyMs: null, discoveryKind: null });
+    expect(getListingDetail(db, "old-refresh")?.discoveryLatencyMs).toBe(8400);
+    db.close();
+  });
+
+  it("getStats/getCoverage учитывают только пригодные замеры обычного опроса", () => {
+    const db = openDb(":memory:");
+    const caught = NOW - 10 * 60_000;
+    const created = { caughtAt: caught, price: 200000, modelKey: "iphone-13" };
+    // category с валидным замером: 4 с и 0 с
+    insertCustomListing(db, { ...created, id: "cat-1", city: "Алматы", refreshedAt: caught - 4000, discoveryLatencyMs: 4000, discoveryKind: "category" });
+    insertCustomListing(db, { ...created, id: "cat-2", city: "Алматы", refreshedAt: caught, discoveryLatencyMs: 0, discoveryKind: "category" });
+    // query-лот: перехват после обновления не измеряется
+    insertCustomListing(db, { ...created, id: "query-lot", city: "Шымкент", refreshedAt: caught - 60_000, discoveryLatencyMs: null, discoveryKind: "query", latencyMs: 1000 });
+    // backfill: даже с числом не попадает в статистику
+    insertCustomListing(db, { ...created, id: "backfill-lot", city: "Астана", refreshedAt: caught - 2000, discoveryLatencyMs: 2000, discoveryKind: "backfill" });
+    // legacy-запись: discovery-поля null, старый latency_ms не используется
+    insertCustomListing(db, { ...created, id: "legacy-lot", city: "Алматы", latencyMs: 801200 });
+    db.prepare("UPDATE listings SET verdict = 'deal' WHERE id = 'cat-1'").run();
+    db.prepare("UPDATE listings SET verdict = 'fair' WHERE id IN ('cat-2', 'query-lot', 'backfill-lot', 'legacy-lot')").run();
+
+    const stats = getStats(db, "olx", NOW);
+    expect(stats.listings24h).toBe(5);
+    expect(stats.deals24h).toBe(1);
+    expect(stats.latencySampleCount).toBe(2);
+    expect(stats.avgLatencySec).toBe(2);
+    expect(stats.p95LatencySec).toBe(4);
+
+    const cov = getCoverage(db, "olx", NOW);
+    expect(cov.deals24h).toBe(1);
+    expect(cov.avgLatencySec).toBe(2);
+    expect(cov.cities.find((c) => c.name === "Алматы")).toMatchObject({ listings24h: 3, deals24h: 1, avgLatencySec: 2 });
+    expect(cov.cities.find((c) => c.name === "Шымкент")).toMatchObject({ listings24h: 1, deals24h: 0, avgLatencySec: null });
+    expect(cov.cities.find((c) => c.name === "Астана")).toMatchObject({ listings24h: 1, deals24h: 0, avgLatencySec: null });
+    db.close();
+  });
+
+  it("без пригодных замеров avg/p95 равны null, а не нулю; отрицательный замер и null отбрасываются", () => {
+    const db = openDb(":memory:");
+    const empty = getStats(db, "olx", NOW);
+    expect(empty.avgLatencySec).toBeNull();
+    expect(empty.p95LatencySec).toBeNull();
+    expect(empty.latencySampleCount).toBe(0);
+    expect(getCoverage(db, "olx", NOW).avgLatencySec).toBeNull();
+
+    insertCustomListing(db, {
+      id: "edge",
+      caughtAt: NOW - 1000,
+      price: 200000,
+      modelKey: "iphone-13",
+      refreshedAt: NOW - 2000,
+      discoveryLatencyMs: 1000,
+      discoveryKind: "category"
+    });
+    // Отрицательный замер не пригоден
+    db.prepare("UPDATE listings SET discovery_latency_ms = -1 WHERE id = 'edge'").run();
+    let stats = getStats(db, "olx", NOW);
+    expect(stats).toMatchObject({ avgLatencySec: null, p95LatencySec: null, latencySampleCount: 0 });
+    expect(getCoverage(db, "olx", NOW).avgLatencySec).toBeNull();
+
+    // Null — нет замера
+    db.prepare("UPDATE listings SET discovery_latency_ms = NULL WHERE id = 'edge'").run();
+    stats = getStats(db, "olx", NOW);
+    expect(stats).toMatchObject({ avgLatencySec: null, p95LatencySec: null, latencySampleCount: 0 });
+
+    // Ноль — валидный замер (обнаружено в момент обновления OLX)
+    db.prepare("UPDATE listings SET discovery_latency_ms = 0 WHERE id = 'edge'").run();
+    stats = getStats(db, "olx", NOW);
+    expect(stats).toMatchObject({ avgLatencySec: 0, p95LatencySec: 0, latencySampleCount: 1 });
+    expect(getCoverage(db, "olx", NOW).avgLatencySec).toBe(0);
+    db.close();
   });
 });

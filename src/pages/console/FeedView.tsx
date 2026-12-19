@@ -3,7 +3,15 @@ import { useSearchParams } from "react-router-dom";
 import { Bell, MapPin, Plus, RefreshCw, Search, Star, TriangleAlert, X } from "lucide-react";
 import type { ListingDTO, ListingDetailDTO, Verdict } from "../../../shared/types";
 import { api, type ListingSearch } from "../../lib/api";
-import { cx, formatDiscountToMarket, formatTenge, formatTimeSec, shortAgo, toSec } from "../../lib/format";
+import {
+  cx,
+  formatDiscountToMarket,
+  formatDurationMs,
+  formatTenge,
+  formatTimeSec,
+  shortAgo
+} from "../../lib/format";
+import { normalizePriceInput, priceParam } from "../../lib/priceFilter";
 import { STATUS_LABEL } from "../../lib/labels";
 import { usePolling } from "../../lib/usePolling";
 import { useMediaQuery, useNow } from "../../lib/useNow";
@@ -18,6 +26,8 @@ interface Filters {
   q: string;
   verdict: Verdict | "all";
   city: string;
+  minPrice: string;
+  maxPrice: string;
   sort: SortKey;
   alerted: boolean;
   favorite: boolean;
@@ -27,6 +37,8 @@ const DEFAULT_FILTERS: Filters = {
   q: "",
   verdict: "all",
   city: "",
+  minPrice: "",
+  maxPrice: "",
   sort: "caught",
   alerted: false,
   favorite: false
@@ -92,7 +104,7 @@ export function FeedView() {
       .then((res) => {
         if (cancelled) return;
         const found = res.items.find((w) => w.id === watchlistId);
-        setWatchlistLabel(found ? found.query : null);
+        setWatchlistLabel(found ? found.name : null);
       })
       .catch(() => {
         if (!cancelled) setWatchlistLabel(null);
@@ -104,16 +116,30 @@ export function FeedView() {
 
   useEffect(() => {
     setPagesLoaded(1);
-  }, [debouncedQ, filters.verdict, filters.city, filters.sort, filters.alerted, filters.favorite, watchlistId]);
+  }, [
+    debouncedQ,
+    filters.verdict,
+    filters.city,
+    filters.minPrice,
+    filters.maxPrice,
+    filters.sort,
+    filters.alerted,
+    filters.favorite,
+    watchlistId
+  ]);
 
   function setF<K extends keyof Filters>(key: K, value: Filters[K]) {
     setFilters((f) => ({ ...f, [key]: value }));
   }
 
+  const minPrice = priceParam(filters.minPrice);
+  const maxPrice = priceParam(filters.maxPrice);
   const params: ListingSearch = {
     q: debouncedQ || undefined,
     verdict: filters.verdict,
     city: filters.city || undefined,
+    minPrice,
+    maxPrice,
     sort: filters.sort,
     alerted: filters.alerted || undefined,
     favorite: filters.favorite || undefined,
@@ -322,6 +348,8 @@ export function FeedView() {
     watchlistId != null ||
     filters.verdict !== "all" ||
     Boolean(filters.city) ||
+    filters.minPrice !== "" ||
+    filters.maxPrice !== "" ||
     filters.sort !== "caught" ||
     filters.alerted ||
     filters.favorite ||
@@ -329,6 +357,8 @@ export function FeedView() {
   const otherFiltersActive =
     filters.verdict !== "all" ||
     Boolean(filters.city) ||
+    filters.minPrice !== "" ||
+    filters.maxPrice !== "" ||
     filters.sort !== "caught" ||
     filters.alerted ||
     filters.favorite ||
@@ -515,7 +545,20 @@ export function FeedView() {
                       {l.district ? ` · ${l.district}` : ""}
                     </span>
                     <span className="signal__meta-item signal__meta-item--time">{shortAgo(l.caughtAt, now)} назад</span>
-                    <span className="signal__meta-item">перехват {toSec(l.latencyMs)} с</span>
+                    <span
+                      className="signal__meta-item"
+                      title="Возраст объявления на момент обнаружения"
+                    >
+                      возраст {formatDurationMs(l.latencyMs)}
+                    </span>
+                    {l.discoveryLatencyMs != null && (
+                      <span
+                        className="signal__meta-item"
+                        title="Сколько прошло от обновления объявления на OLX до его обнаружения пультом"
+                      >
+                        после обновления OLX {formatDurationMs(l.discoveryLatencyMs)}
+                      </span>
+                    )}
                     {l.category && l.category !== "phones" && (
                       <span className="signal__cat">{categoryLabel(l.category)}</span>
                     )}
@@ -665,6 +708,28 @@ export function FeedView() {
                   <X size={13} aria-hidden="true" />
                 </button>
               )}
+            </label>
+            <label className="field field--price">
+              <span className="field__label mono-label">ЦЕНА ОТ</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={filters.minPrice}
+                onChange={(e) => setF("minPrice", normalizePriceInput(e.target.value))}
+                placeholder="0"
+                aria-label="Минимальная цена, ₸"
+              />
+            </label>
+            <label className="field field--price">
+              <span className="field__label mono-label">ДО</span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={filters.maxPrice}
+                onChange={(e) => setF("maxPrice", normalizePriceInput(e.target.value))}
+                placeholder="∞"
+                aria-label="Максимальная цена, ₸"
+              />
             </label>
             <label className="field field--select">
               <span className="field__label mono-label">ГОРОД</span>

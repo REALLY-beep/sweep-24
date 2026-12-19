@@ -14,6 +14,8 @@ export type { AccessLevel, AccessStateDTO, CapabilityDTO, CapabilityId, Capabili
 export type RiskSeverity = "low" | "medium" | "high";
 export type ConditionKey = "like_new" | "good" | "used" | "damaged";
 export type ListingStatus = "new" | "contacted" | "bought" | "declined";
+/** Источник замера перехвата: обычный категорийный опрос, первичный добор или произвольный query-поиск. */
+export type DiscoveryKind = "category" | "query" | "backfill";
 
 export interface RiskFlagDTO {
   code: string;
@@ -47,7 +49,14 @@ export interface ListingDTO {
   hasPhoto: boolean;
   postedAt: number;
   caughtAt: number;
+  /** Возраст объявления (от публикации) в момент обнаружения, мс. */
   latencyMs: number;
+  /** OLX last_refresh_time на момент обнаружения (мс); null — неизвестно или невалидно. */
+  refreshedAt: number | null;
+  /** Перехват после обновления OLX (мс); null — нет пригодного замера (legacy, query-поиск, невалидный refreshedAt). */
+  discoveryLatencyMs: number | null;
+  /** Источник замера перехвата; null — legacy-запись. */
+  discoveryKind: DiscoveryKind | null;
   marketEstimate: number | null;
   rangeLow: number | null;
   rangeHigh: number | null;
@@ -67,7 +76,7 @@ export interface ListingDTO {
 
 export interface ListingDetailDTO extends ListingDTO {
   valuation: Valuation | null;
-  matchedWatchlists: { id: number; query: string }[];
+  matchedWatchlists: { id: number; query: string; name: string }[];
 }
 
 export interface ListingQuery {
@@ -76,6 +85,7 @@ export interface ListingQuery {
   city?: string;
   model?: string;
   minDiscount?: number;
+  minPrice?: number;
   maxPrice?: number;
   sort?: "caught" | "discount" | "score" | "price_asc" | "price_desc";
   favorite?: boolean;
@@ -115,8 +125,12 @@ export interface StatsDTO {
   suspicious24h: number;
   alerts24h: number;
   watchlistsActive: number;
-  avgLatencySec: number;
-  p95LatencySec: number;
+  /** Средний перехват после обновления OLX за 24 ч; null — нет пригодных замеров. */
+  avgLatencySec: number | null;
+  /** 95-й перцентиль перехвата после обновления OLX за 24 ч; null — нет пригодных замеров. */
+  p95LatencySec: number | null;
+  /** Сколько лотов за 24 ч дали пригодный замер перехвата (без backfill и query-лотов). */
+  latencySampleCount: number;
   medianDiscountPct: number | null;
   bestDeal: { id: string; title: string; price: number; discountPct: number; city: string } | null;
   hourly: HourBucket[];
@@ -128,6 +142,8 @@ export interface StatsDTO {
 export interface WatchlistDTO {
   id: number;
   query: string;
+  /** Название поиска; если не задано — совпадает с query. */
+  name: string;
   parsed: ParsedQuery;
   active: boolean;
   /** Отправлять ли совпадения этого поиска во внешний канал (in-app алерты остаются всегда). */
@@ -158,6 +174,8 @@ export interface AlertDTO {
   listingId: string;
   watchlistId: number;
   watchlistQuery: string;
+  /** Отображаемое название поиска (name или query, если название не задано). */
+  watchlistName: string;
   createdAt: number;
   listing: ListingDTO;
 }

@@ -6,6 +6,7 @@ import {
   cx,
   formatDateTime,
   formatDiscountToMarket,
+  formatDurationMs,
   formatNumber,
   formatTenge,
   formatTimeSec,
@@ -180,11 +181,19 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
           <span className="screen__caption">К РЫНКУ</span>
         </div>
         <div className="strip__cell">
-          <span className="screen__digits strip__digits">
-            {toSec(l.latencyMs)}
-            <small>с</small>
+          <span className={cx("screen__digits strip__digits", l.verdict === "deal" && "strip__digits--red")}>
+            {l.discoveryLatencyMs != null ? (
+              <>
+                {toSec(l.discoveryLatencyMs)}
+                <small>с</small>
+              </>
+            ) : (
+              "—"
+            )}
           </span>
-          <span className="screen__caption">ПЕРЕХВАТ</span>
+          <span className="screen__caption" title="Сколько прошло от обновления объявления на OLX до обнаружения пультом">
+            ПОСЛЕ ОБНОВЛЕНИЯ
+          </span>
         </div>
       </div>
 
@@ -337,9 +346,20 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
             </dd>
           </div>
           <div>
-            <dt>Перехвачено</dt>
+            <dt>Обнаружено</dt>
             <dd>
-              {formatTimeSec(l.caughtAt)} <span className="mono">· через {toSec(l.latencyMs)} с после публикации</span>
+              {formatTimeSec(l.caughtAt)}{" "}
+              <span className="mono">· объявлению было {formatDurationMs(l.latencyMs)}</span>
+            </dd>
+          </div>
+          <div>
+            <dt>После обновления OLX</dt>
+            <dd>
+              {l.discoveryLatencyMs != null ? (
+                <span className="mono">{formatDurationMs(l.discoveryLatencyMs)}</span>
+              ) : (
+                <span className="mono">— нет замера</span>
+              )}
             </dd>
           </div>
           <div>
@@ -361,8 +381,12 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
           <span className="mono-label">СОВПАЛО С ПОИСКАМИ:</span>
           <div className="insp__matched-list">
             {l.matchedWatchlists.map((w) => (
-              <span key={w.id} className="match-chip">
-                <Bell size={11} aria-hidden="true" /> {w.query}
+              <span
+                key={w.id}
+                className="match-chip"
+                title={w.name !== w.query ? `Ключевые слова: ${w.query}` : undefined}
+              >
+                <Bell size={11} aria-hidden="true" /> {w.name}
               </span>
             ))}
           </div>
