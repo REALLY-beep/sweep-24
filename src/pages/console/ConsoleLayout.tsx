@@ -8,6 +8,7 @@ import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { cx, formatClock, formatDate } from "../../lib/format";
 import { Barcode, Brand, Led } from "../../components/ui";
+import { BetaBadge } from "../../components/BetaBadge";
 import { ThemeToggle } from "../../components/ThemeToggle";
 import { Onboarding } from "../../components/Onboarding";
 import { StatusModal } from "../../components/StatusModal";
@@ -139,7 +140,10 @@ export function ConsoleLayout() {
           <Brand to="/" />
         </div>
         <div className="sidebar__tag mono-label">
-          МОДЕЛЬ SWEEP-24{IS_PERSONAL_BUILD && " · PERSONAL BUILD"} · {BUILD_CHANNEL_LABEL} {APP_VERSION}
+          <span>
+            МОДЕЛЬ SWEEP-24{IS_PERSONAL_BUILD && " · PERSONAL BUILD"} · {BUILD_CHANNEL_LABEL} {APP_VERSION}
+          </span>
+          <BetaBadge size="sm" />
         </div>
 
         <nav className="nav" aria-label="Разделы пульта">
@@ -232,7 +236,10 @@ export function ConsoleLayout() {
       <div className="console-main">
         <header className="topbar">
           <div className="topbar__title">
-            <span className="mono-label topbar__index">{meta.index}</span>
+            <span className="kicker-row">
+              <span className="mono-label topbar__index">{meta.index}</span>
+              <BetaBadge size="sm" />
+            </span>
             <h1>{meta.title}</h1>
             <p className="topbar__sub">{meta.sub}</p>
           </div>
@@ -274,7 +281,9 @@ export function ConsoleLayout() {
         </main>
 
         <footer className="console-foot mono-label">
-          <span>SWEEP (24) · SWEEP-24 · {BUILD_CHANNEL_LABEL} · {APP_VERSION}</span>
+          <span>
+            SWEEP (24) · SWEEP-24 · {BUILD_CHANNEL_LABEL} · {APP_VERSION} <BetaBadge size="sm" />
+          </span>
           <span>
             ИСТОЧНИК:{" "}
             {ingestMode === "olx"

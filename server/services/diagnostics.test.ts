@@ -49,21 +49,25 @@ describe("getDiagnostics", () => {
       seedDemo(db, NOW, seededRnd(24));
       const dto = getDiagnostics(db, {
         mode: "demo",
-        version: "0.5.0",
+        version: "0.6.0",
         startedAt: NOW - 42_000,
         now: NOW
       });
       expect(dto.mode).toBe("demo");
-      expect(dto.version).toBe("0.5.0");
+      expect(dto.version).toBe("0.6.0");
+      expect(dto.channel).toBe("public");
+      expect(dto.access.level).toBe("beta");
+      expect(dto.access.label).toBe("БЕТА");
+      expect(dto.access.version).toBe("0.6.0");
       expect(dto.uptimeSec).toBe(42);
       expect(dto.status).toBe("ok");
       expect(dto.ok).toBe(true);
       expect(dto.summary).toMatch(/Все основные проверки пройдены/);
-      expect(dto.checks.map((c) => c.id)).toEqual(["api", "database", "storage", "ingest", "telegram", "mode"]);
+      expect(dto.checks.map((c) => c.id)).toEqual(["api", "database", "storage", "ingest", "telegram", "mode", "access"]);
 
       const api = check(dto, "api");
       expect(api.status).toBe("ok");
-      expect(api.detail).toContain("0.5.0");
+      expect(api.detail).toContain("0.6.0");
       expect(api.detail).toContain("демо-стенд");
 
       const database = check(dto, "database");
@@ -87,12 +91,55 @@ describe("getDiagnostics", () => {
       expect(mode.status).toBe("info");
       expect(mode.summary).toMatch(/Демо-стенд/);
 
+      const access = check(dto, "access");
+      expect(access.status).toBe("info");
+      expect(access.summary).toBe("БЕТА · ПУБЛИЧНАЯ СБОРКА");
+      expect(access.detail).toContain("Версия 0.6.0, канал public");
+      expect(access.detail).toContain("Включено возможностей: 11 из 16 (запланировано: 5)");
+
       expect(dto.report).toContain("SWEEP (24) — статус работы");
-      expect(dto.report).toContain("Версия: 0.5.0");
+      expect(dto.report).toContain("Версия: 0.6.0");
+      expect(dto.report).toContain("Канал сборки: public (ПУБЛИЧНАЯ СБОРКА)");
+      expect(dto.report).toContain("Доступ: БЕТА — Бета-версия.");
       expect(dto.report).toContain("Итог: ВСЁ РАБОТАЕТ");
       expect(dto.report).toContain("[OK] Ядро пульта и API: API отвечает");
       expect(dto.report).toContain("[ИНФО] Telegram-уведомления");
+      expect(dto.report).toContain("[ИНФО] Режим доступа и сборка: БЕТА · ПУБЛИЧНАЯ СБОРКА");
       expect(dto.report).toContain("Режим: demo (синтетический стенд)");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("режим доступа и канал сборки попадают в диагностику и отчёт", () => {
+    const db = openDb(":memory:");
+    try {
+      const dto = getDiagnostics(db, {
+        mode: "demo",
+        version: "0.6.0",
+        channel: "personal",
+        accessLevel: "pro",
+        startedAt: NOW - 5_000,
+        now: NOW
+      });
+      expect(dto.channel).toBe("personal");
+      expect(dto.access.level).toBe("pro");
+      expect(dto.access.label).toBe("PRO");
+      expect(dto.access.channelLabel).toBe("ЛИЧНАЯ СБОРКА");
+      expect(dto.access.version).toBe("0.6.0");
+      expect(dto.access.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+
+      const access = check(dto, "access");
+      expect(access.summary).toBe("PRO · ЛИЧНАЯ СБОРКА");
+      expect(access.detail).toContain("Расширенный доступ");
+      expect(access.detail).toContain("Версия 0.6.0, канал personal");
+      expect(access.detail).toContain("Включено возможностей: 11 из 16 (запланировано: 5)");
+      // Запланированные возможности остаются выключенными даже в PRO.
+      expect(dto.access.capabilities.find((c) => c.id === "cloud.monitoring")?.enabled).toBe(false);
+
+      expect(dto.report).toContain("Канал сборки: personal (ЛИЧНАЯ СБОРКА)");
+      expect(dto.report).toContain("Доступ: PRO — Расширенный доступ.");
+      expect(dto.report).toContain("[ИНФО] Режим доступа и сборка: PRO · ЛИЧНАЯ СБОРКА");
     } finally {
       db.close();
     }

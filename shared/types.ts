@@ -1,7 +1,15 @@
 import type { ParsedQuery, ParsedToken } from "../server/domain/normalize";
 import type { Confidence, Valuation, ValuationReason, Verdict } from "../server/domain/valuation";
+import type {
+  AccessLevel,
+  AccessStateDTO,
+  CapabilityDTO,
+  CapabilityId,
+  CapabilityStage
+} from "./capabilities";
 
 export type { ParsedQuery, ParsedToken, Confidence, Valuation, ValuationReason, Verdict };
+export type { AccessLevel, AccessStateDTO, CapabilityDTO, CapabilityId, CapabilityStage };
 
 export type RiskSeverity = "low" | "medium" | "high";
 export type ConditionKey = "like_new" | "good" | "used" | "damaged";
@@ -202,6 +210,10 @@ export interface DiagnosticsDTO {
   checkedAt: number;
   mode: "demo" | "olx";
   version: string;
+  /** Канал сборки: public или personal. */
+  channel: string;
+  /** Режим доступа и включённые возможности (нейтральная модель beta/free/pro). */
+  access: AccessStateDTO;
   uptimeSec: number;
   summary: string;
   checks: DiagnosticCheckDTO[];

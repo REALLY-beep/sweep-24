@@ -1,7 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import type { AccessStateDTO, DiagnosticsDTO } from "../shared/types";
 import { getMeta, insertListing, openDb, type Db } from "./db";
 import { seededRnd } from "./domain/demo";
 import { parseQuery } from "./domain/normalize";
@@ -296,6 +298,10 @@ describe("встроенный сервер: статика, CSP, API и ост�
     expect(instance!.host).toBe("127.0.0.1");
     expect(instance!.port).toBeGreaterThan(0);
     expect(instance!.url).toBe(`http://127.0.0.1:${instance!.port}`);
+    expect(instance!.channel).toBe("public");
+    expect(instance!.access.level).toBe("beta");
+    expect(instance!.access.label).toBe("БЕТА");
+    expect(instance!.isIngestRunning()).toBe(true);
     expect(logs.some((l) => l.includes("демо-база создана"))).toBe(true);
     expect(logs.some((l) => l.includes("[sweep] ядро запущено"))).toBe(true);
     expect(logs.some((l) => l.includes("ВНИМАНИЕ"))).toBe(false);
@@ -482,6 +488,9 @@ describe("раздельные базы demo и olx, предупреждени�
     expect(logs.some((l) => l.includes("ВНИМАНИЕ: в демо-базе") && l.includes("боевые объявления"))).toBe(true);
     expect(logs.some((l) => l.includes("демо-база создана"))).toBe(false);
     expect(logs.some((l) => l.includes("режим DEMO"))).toBe(false);
+    expect(inst.isIngestRunning()).toBe(false);
+    inst.startIngest();
+    expect(inst.isIngestRunning()).toBe(false);
     const rows = inst.db.prepare("SELECT source FROM listings").all() as unknown as { source: string }[];
     expect(rows.map((r) => r.source)).toEqual(["olx"]);
     expect((inst.db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE query = 'мой поиск iphone 13 pro 256'").get() as { n: number }).n).toBe(1);
@@ -567,6 +576,9 @@ describe("раздельные базы demo и olx, предупреждени�
     ).toBe(true);
     expect(logs.some((l) => l.includes("демо-база создана"))).toBe(false);
     expect(logs.some((l) => l.includes("режим DEMO"))).toBe(false);
+    expect(inst.isIngestRunning()).toBe(false);
+    inst.startIngest();
+    expect(inst.isIngestRunning()).toBe(false);
     expect(Number((inst.db.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n)).toBe(0);
     expect(
       Number((inst.db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE query = 'сохранённый поиск'").get() as { n: number }).n)
@@ -746,5 +758,155 @@ describe("раздельные базы demo и olx, предупреждени�
     expect(notes[0]).toContain("частичный обход");
     expect(logs.some((l) => l.includes("Следующая попытка"))).toBe(true);
     expect(listingCount).toBe(2);
+  });
+
+  it("демо-ядро: stopIngest останавливает поток, но API и база продолжают работать; startIngest возобновляет поток", async () => {
+    const inst = await startRadar({
+      root: tmpDir,
+      distDir: null,
+      envFile: false,
+      dbPath: path.join(tmpDir, "lifecycle-demo.db"),
+      port: 0,
+      host: "127.0.0.1",
+      mode: "demo",
+      tickMs: 60_000,
+      version: "0.6.0",
+      channel: "personal",
+      accessLevel: "free",
+      log: () => undefined
+    });
+    instances.push(inst);
+    expect(inst.channel).toBe("personal");
+    expect(inst.access.level).toBe("free");
+    expect(inst.access.version).toBe("0.6.0");
+    expect(inst.isIngestRunning()).toBe(true);
+
+    await inst.stopIngest();
+    expect(inst.isIngestRunning()).toBe(false);
+    await inst.stopIngest();
+    expect(inst.isIngestRunning()).toBe(false);
+
+    // HTTP-ядро и база живут отдельно от конвейера сбора.
+    const health = await fetch(`${inst.url}/api/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: true, mode: "demo" });
+
+    const accessRes = await fetch(`${inst.url}/api/access`);
+    expect(accessRes.status).toBe(200);
+    const access = (await accessRes.json()) as AccessStateDTO;
+    expect(access).toMatchObject({ level: "free", label: "FREE", channel: "personal", version: "0.6.0" });
+
+    const diagRes = await fetch(`${inst.url}/api/diagnostics`);
+    expect(diagRes.status).toBe(200);
+    const diag = (await diagRes.json()) as DiagnosticsDTO;
+    expect(diag).toMatchObject({ channel: "personal", version: "0.6.0" });
+    expect(diag.access.level).toBe("free");
+    expect(diag.checks.find((c) => c.id === "access")?.summary).toBe("FREE · ЛИЧНАЯ СБОРКА");
+    expect(Number((inst.db.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n)).toBeGreaterThan(0);
+
+    inst.startIngest();
+    expect(inst.isIngestRunning()).toBe(true);
+    inst.startIngest();
+    expect(inst.isIngestRunning()).toBe(true);
+    await inst.stopIngest();
+    expect(inst.isIngestRunning()).toBe(false);
+
+    await inst.close();
+    instances.pop();
+    expect(inst.isIngestRunning()).toBe(false);
+    await expect(fetch(`${inst.url}/api/health`)).rejects.toThrow();
+    await inst.close();
+  });
+
+  it("OLX-ядро: stopIngest останавливает опрос без закрытия API, startIngest запускает его снова", async () => {
+    let calls = 0;
+    const inst = await startRadar({
+      root: tmpDir,
+      distDir: null,
+      envFile: false,
+      dbPath: path.join(tmpDir, "lifecycle-olx.db"),
+      port: 0,
+      host: "127.0.0.1",
+      mode: "olx",
+      olxPollMs: 60_000,
+      fetchImpl: async () => {
+        calls++;
+        throw new Error("offline-test");
+      },
+      log: () => undefined
+    });
+    instances.push(inst);
+    expect(inst.isIngestRunning()).toBe(true);
+    await waitFor(() => calls >= 1);
+
+    await inst.stopIngest();
+    expect(inst.isIngestRunning()).toBe(false);
+    const callsAfterStop = calls;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(calls).toBe(callsAfterStop);
+
+    const health = await fetch(`${inst.url}/api/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: true, mode: "olx" });
+
+    inst.startIngest();
+    expect(inst.isIngestRunning()).toBe(true);
+    await waitFor(() => calls > callsAfterStop);
+    await inst.stopIngest();
+    expect(inst.isIngestRunning()).toBe(false);
+
+    inst.startIngest();
+    expect(inst.isIngestRunning()).toBe(true);
+    await inst.close();
+    instances.pop();
+    expect(inst.isIngestRunning()).toBe(false);
+  });
+
+  it("сбой запуска ingest закрывает ядро и освобождает порт", async () => {
+    const port = await new Promise<number>((resolve, reject) => {
+      const probe = net.createServer();
+      probe.once("error", reject);
+      probe.listen(0, "127.0.0.1", () => {
+        const address = probe.address();
+        const chosen = typeof address === "object" && address ? address.port : 0;
+        probe.close(() => resolve(chosen));
+      });
+    });
+    const dbFile = path.join(tmpDir, "failed-ingest.db");
+    await expect(
+      startRadar({
+        root: tmpDir,
+        distDir: null,
+        envFile: false,
+        dbPath: dbFile,
+        port,
+        host: "127.0.0.1",
+        mode: "demo",
+        tickMs: 20,
+        log: (message) => {
+          if (message.includes("режим DEMO")) throw new Error("log-broken");
+        }
+      })
+    ).rejects.toThrow("log-broken");
+
+    // Порт и база освобождены: повторный запуск на том же порту и файле проходит.
+    const inst = await startRadar({
+      root: tmpDir,
+      distDir: null,
+      envFile: false,
+      dbPath: dbFile,
+      port,
+      host: "127.0.0.1",
+      mode: "demo",
+      tickMs: 60_000,
+      log: () => undefined
+    });
+    instances.push(inst);
+    expect(inst.port).toBe(port);
+    expect(inst.isIngestRunning()).toBe(true);
+    const health = await fetch(`${inst.url}/api/health`);
+    expect(health.status).toBe(200);
+    await inst.close();
+    instances.pop();
   });
 });

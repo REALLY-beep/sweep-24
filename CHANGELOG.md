@@ -5,6 +5,33 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] — 2026-12-19
+
+### Added
+
+- **Public beta badge:** the visible «БЕТА» mark is shown in the console sidebar, page top bar and footer, on the landing page (navigation, hero and footer), in the first onboarding step and in the «Статус работы» header, diagnostics banner and footer. The badge title explains that all implemented capabilities are open during the public beta.
+- **Neutral capability model** (`shared/capabilities.ts`, `server/services/capabilities.ts`):
+  - `AccessLevel` is `beta | free | pro`; `buildAccessState()` produces a neutral `AccessStateDTO` (level, label, title, description, `beta` flag, channel, channel label, version and a list of capability DTOs).
+  - 16 capability IDs: 11 implemented core/desktop capabilities and 5 planned ones (`desktop.background`, `cloud.monitoring`, `cloud.sync`, `bot.official`, `mini-app`). Implemented capabilities are enabled in `beta`/`free`/`pro`; planned capabilities stay `enabled: false` in every level because only `stage: "implemented"` can be enabled.
+  - `GET /api/access` returns the resolved access state without parameters, network calls or side effects. `buildApp()` and `startRadar()` accept optional `channel` and `accessLevel`; the defaults are `public` (from `package.json`) and `beta`. There is no authentication, gating or billing logic in v0.6.
+- **Diagnostics access/build details:** `DiagnosticsDTO` now carries `channel` and `access`, and the diagnostic report includes «Канал сборки: …», «Доступ: …» plus a seventh informational check «Режим доступа и сборка» (`access`) showing the level, channel, version and enabled/planned capability counts. The «Статус работы» banner and footer display access mode, build channel and version; `api.access()` was added to the frontend API client.
+- **Core/ingest lifecycle separation** (`server/runtime.ts`): `RadarInstance` now exposes `channel`, `access`, `isIngestRunning()`, `startIngest()` and `stopIngest()`. The HTTP core and database remain available while ingest is stopped, ingest starts only after the port is listening and can be restarted safely; `close()` remains idempotent and stops ingest, the HTTP server and the database. If ingest fails to start, the core is closed cleanly.
+- **Desktop lifecycle preparation** (`desktop/main.cjs`): explicit `stopCore()` separates stopping the core from window/process lifecycle. Current Windows behaviour is preserved — closing the last window still quits the application and stops the core; there is no tray or background mode in v0.6. The desktop app passes `version: app.getVersion()` and the build channel (`SWEEP_CHANNEL` from the environment or `%APPDATA%\SWEEP 24\.env`, otherwise `desktop/package.json`) to `startRadar()` and logs access/build info at startup.
+- Manual section «07 / Доступ и сборка» explaining the public beta, the neutral capability model and the core/window lifecycle boundary; updated status section, hero facts, «В КОРОБКЕ» list and onboarding first step.
+- Tests: `server/services/capabilities.test.ts` (7) for the capability contract, levels, channel labels, defaults and `isCapabilityEnabled`; extended diagnostics tests (now 9), status API tests (now 8, including `/api/access` and custom access/channel/version) and runtime tests (now 20, including demo/OLX ingest stop/start, access/channel propagation and cleanup after a failed ingest start). The suite is now **222 tests in 16 files**.
+
+### Changed
+
+- Version bumped to 0.6.0 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.6.0-win32-x64.zip`.
+- README (English and Russian), manual, onboarding and contributing guide now describe the public beta, the `shared/capabilities.ts` contract, `GET /api/access`, diagnostics access/channel/version fields and the lifecycle boundary. The contributing ground rule was clarified: no access restrictions or gating of implemented features in the public repository, which stays fully functional under the MIT license, and the neutral capability contract keeps all implemented capabilities enabled.
+- `SWEEP_CHANNEL` is documented in `.env.example` as an optional desktop build-channel label (`public` by default, `personal` for developer builds); it does not change capabilities in beta.
+
+### Fixed
+
+- The desktop build channel is resolved after loading `%APPDATA%\SWEEP 24\.env`, so `SWEEP_CHANNEL` set in `.env` takes effect consistently with other desktop variables.
+- Startup failures while starting the ingest pipeline after the HTTP port is bound now close the server and database instead of leaving a partially started core.
+- The landing navigation beta badge is hidden at medium and narrow widths (≤1020 px, with slimmer navigation gaps) to avoid horizontal overflow; the hero and footer badges remain visible at all supported widths.
+
 ## [0.5.0] — 2026-12-19
 
 ### Added

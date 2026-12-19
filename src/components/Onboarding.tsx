@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { cx } from "../lib/format";
 import { markOnboardingSeen } from "../lib/onboarding";
+import { BetaBadge } from "./BetaBadge";
 import { Led, RadarGlyph, Screw, VerdictBadge } from "./ui";
 
 interface TourStep {
@@ -28,11 +29,11 @@ const STEPS: TourStep[] = [
   {
     label: "Знакомство",
     title: "Добро пожаловать в SWEEP (24)",
-    lead: "Это пульт перехвата выгодных объявлений. Он следит за лентой OLX.kz, сам оценивает цену телефона по рынку и показывает лоты, которые заметно дешевле.",
+    lead: "Это пульт перехвата выгодных объявлений. Он следит за лентой OLX.kz, сам оценивает цену телефона по рынку и показывает лоты, которые заметно дешевле. Пульт сейчас в публичной бете: все реализованные возможности открыты, а развитие идёт на обратной связи.",
     points: [
       "Один обход — все лоты: пульт проверяет новые объявления каждые 25 секунд.",
       "Ничего не покупает и не пишет продавцам — только подсказывает, что стоит посмотреть.",
-      "Настольное приложение работает, пока компьютер включён и пульт запущен."
+      "Настольное приложение работает, пока компьютер включён и пульт запущен; закрытие окна завершает приложение — фоновый режим и трей пока не входят в бету."
     ]
   },
   {
@@ -314,8 +315,11 @@ export function Onboarding({
 
         <header className="onboarding__head">
           <div className="onboarding__heading">
-            <span className="mono-label onboarding__kicker">
-              ПЕРВЫЙ ЗАПУСК · ШАГ {String(step + 1).padStart(2, "0")} / {String(total).padStart(2, "0")}
+            <span className="kicker-row">
+              <span className="mono-label onboarding__kicker">
+                ПЕРВЫЙ ЗАПУСК · ШАГ {String(step + 1).padStart(2, "0")} / {String(total).padStart(2, "0")}
+              </span>
+              <BetaBadge size="sm" />
             </span>
             <h2 id="onboarding-title" className="onboarding__title">
               <Icon size={22} aria-hidden="true" />
@@ -356,6 +360,15 @@ export function Onboarding({
                 <li key={point}>{point}</li>
               ))}
             </ul>
+            {step === 0 && (
+              <p className="onboarding__mode onboarding__mode--beta">
+                <BetaBadge size="sm" />
+                <span>
+                  Публичная бета: все реализованные возможности открыты. Режим доступа, канал сборки и версию можно
+                  посмотреть в окне «Статус работы».
+                </span>
+              </p>
+            )}
           </div>
         </div>
 

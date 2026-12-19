@@ -5,11 +5,11 @@
 [![CI](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Node](https://img.shields.io/badge/node-%3E%3D24-black)
-![Version](https://img.shields.io/badge/version-0.5.0-black)
+![Version](https://img.shields.io/badge/version-0.6.0-black)
 
 **Русская версия:** [README.ru.md](README.ru.md)
 
-SWEEP (24) is an open-source listing monitor for OLX.kz: a Windows desktop app and a self-hosted web console. It polls the public "Mobile phones" feed across Kazakhstan every 25 seconds, estimates each lot against the market, flags suspicious bait listings, matches natural-language saved searches and sends alerts to the feed and to Telegram.
+SWEEP (24) is an open-source listing monitor for OLX.kz: a Windows desktop app and a self-hosted web console. It polls the public "Mobile phones" feed across Kazakhstan every 25 seconds, estimates each lot against the market, flags suspicious bait listings, matches natural-language saved searches and sends alerts to the feed and to Telegram. The current 0.6 line is a **public beta**: the console, landing, onboarding and status window carry a visible «БЕТА» badge, and all implemented capabilities are open.
 
 > **Disclaimer.** SWEEP (24) is an independent project. It is not an official OLX product and is not affiliated with OLX Group. In live mode the sweep reads the public OLX.kz JSON feed at a moderate pace, does not solve or bypass CAPTCHAs, and never messages sellers automatically. In demo mode every listing, seller, price and crawl event is **synthetic** — the generator runs locally and does not contact olx.kz.
 
@@ -23,8 +23,9 @@ SWEEP (24) is an open-source listing monitor for OLX.kz: a Windows desktop app a
 |---|---|---|
 | **Desktop app** | Windows x64 Electron app: a standalone window, embedded Fastify core + SQLite, data in `%APPDATA%\SWEEP 24`. Live mode by default; strict CSP and an external-link allowlist. | `SWEEP-24.exe` from Releases |
 | **Interception feed** | Fresh lots with verdict, discount to market, city, catch time and 0–100 score. Filters by verdict, city, sort order, favorites and "matched my searches"; CRM statuses. Demo mode adds an "Inject lot" button and manual sweep. | `/console` |
-| **First-run tutorial** | Five-step mini tutorial shown on the first console launch (welcome and mode, feed verdicts, searches, coverage and status, manual); remembered in `localStorage` and reopenable via the "Обучение" button in the top bar or from the manual. Step 4 introduces the «Статус работы» button and its live indicator. | `/console` |
-| **Work status & diagnostics** | The «Статус работы» button in the top bar shows the live feed state and opens a window with local self-diagnostics (API/core, SQLite `quick_check`, data folder and free space, last sweep/blocks/errors, Telegram, mode, version), a verdict («Всё работает» / «Есть замечания» / «Есть проблемы»), «Проверить снова» with no extra OLX requests, a copyable report and a logs-folder shortcut. | Top bar, `/console` |
+| **First-run tutorial** | Five-step mini tutorial shown on the first console launch (welcome and mode, feed verdicts, searches, coverage and status, manual); remembered in `localStorage` and reopenable via the "Обучение" button in the top bar or from the manual. Step 1 explains the public beta and that closing the desktop window ends the app; step 4 introduces the «Статус работы» button and its live indicator. | `/console` |
+| **Public beta & access model** | Visible «БЕТА» badge in the console, landing, onboarding and status window. Neutral capability contract (`shared/capabilities.ts`: levels `beta` / `free` / `pro`, 11 implemented + 5 planned capabilities) exposed by `GET /api/access`. In beta every implemented capability is enabled and all planned ones stay disabled; there are no accounts, restrictions or payment flows. | Console, landing, `/api/access` |
+| **Work status & diagnostics** | The «Статус работы» button in the top bar shows the live feed state and opens a window with local self-diagnostics (API/core, SQLite `quick_check`, data folder and free space, last sweep/blocks/errors, Telegram, mode, access mode, build channel, version), a verdict («Всё работает» / «Есть замечания» / «Есть проблемы»), «Проверить снова» with no extra OLX requests, a copyable report and a logs-folder shortcut. | Top bar, `/console` |
 | **Soft auto-update** | Desktop only: checks the latest stable GitHub release, downloads the portable ZIP with progress and cancel, verifies SHA-256, extracts to a staging folder, switches the app folder on restart and confirms startup; rolls back the previous version and database snapshot automatically on failure. The web version only shows update availability and a GitHub link. | «Статус работы» → Updates |
 | **Valuation** | Market estimate from a model/storage/condition prior blended with the median of comparable lots, adjusted for battery health and completeness. The inspector explains every step, the range and confidence. | Lot inspector |
 | **Risk flags** | Six flags (`too_cheap`, `prepay`, `no_photo`, `new_seller`, `damage_text`, `no_model`) separate real deals from bait; a high-severity flag forces the "CHECK" verdict even for a huge discount. | Lot inspector |
@@ -32,7 +33,7 @@ SWEEP (24) is an open-source listing monitor for OLX.kz: a Windows desktop app a
 | **Alerts** | Matches with active searches go to the alert log and the feed; when `TELEGRAM_*` is configured they are also sent to Telegram. | `/console/watchlists`, `/console` |
 | **Coverage** | 24-hour activity chart, 20-city table (lots, deals, average catch time, last successful sweep, status) and crawl log with `ok` / `blocked` / `error` marks. | `/console/coverage` |
 | **CRM without spreadsheets** | Favorites and statuses (`new` / `contacted` / `bought` / `declined`) are stored in SQLite from the feed and the inspector. | `/console` |
-| **Manual** | Technical passport: pipeline, valuation formula, verdict/flag tables, query syntax and limitations. | `/console/manual` |
+| **Manual** | Technical passport: pipeline, valuation formula, verdict/flag tables, query syntax, limitations, diagnostics, and the public beta / access model with the lifecycle boundary. | `/console/manual` |
 | **Themes** | Light and dark themes in one palette (black / warm paper + red accent), persisted in `localStorage` and applied before first paint. | Landing and console |
 
 Catalog: **40 models × 10 brands** (Apple, Samsung, Xiaomi/Redmi/Poco, Google Pixel, OnePlus, Realme, Tecno, Infinix, Honor, Nothing) and **20 cities of Kazakhstan** in the ontology and coverage table (Almaty, Astana, Shymkent, Karaganda, Aktobe, Taraz, Pavlodar, Ust-Kamenogorsk, Semey, Atyrau, Kostanay, Kyzylorda, Aktau, Uralsk, Petropavlovsk, Turkestan, Taldykorgan, Temirtau, Kokshetau, Ekibastuz). In live mode the OLX feed is nationwide, so lots from smaller towns (Kaskelen, Temirtau, Otegen Batyr, etc.) are kept with the city exactly as OLX reports it.
@@ -41,18 +42,18 @@ Catalog: **40 models × 10 brands** (Apple, Samsung, Xiaomi/Redmi/Poco, Google P
 
 Download the latest archive from [GitHub Releases](https://github.com/REALLY-beep/sweep-24/releases):
 
-- `SWEEP-24-0.5.0-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
-- `SWEEP-24-0.5.0-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
+- `SWEEP-24-0.6.0-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
+- `SWEEP-24-0.6.0-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
 
-The ZIP is built and checked by the Release workflow on Windows (tag push `v0.5.0`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
+The ZIP is built and checked by the Release workflow on Windows (tag push `v0.6.0`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
 
 Verify and run on Windows (PowerShell):
 
 ```powershell
-((Get-Content .\SWEEP-24-0.5.0-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
-  if ((Get-FileHash .\SWEEP-24-0.5.0-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
+((Get-Content .\SWEEP-24-0.6.0-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
+  if ((Get-FileHash .\SWEEP-24-0.6.0-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
 }
-Expand-Archive .\SWEEP-24-0.5.0-win32-x64.zip -DestinationPath .\SWEEP-24
+Expand-Archive .\SWEEP-24-0.6.0-win32-x64.zip -DestinationPath .\SWEEP-24
 .\SWEEP-24\SWEEP-24.exe
 ```
 
@@ -62,12 +63,13 @@ What to know:
 - **Live mode is on by default.** The app requests `https://www.olx.kz/api/v1/offers/?offset=0&limit=50&category_id=85` through Chromium's network stack (`electron net.fetch`), the same stack a browser tab uses. The first sweep after launch requests up to two pages (up to 100 listings) to pick up fresh lots beyond the first page; the 24-hour age cutoff is a freshness filter, not a complete 24-hour backfill. Subsequent sweeps request one page every 25 seconds. Pages are processed independently: if the second page fails, the first page is still stored and the two-page attempt repeats on the next sweep.
 - **Data lives in `%APPDATA%\SWEEP 24`:** `sweep.db` (live database), `sweep-demo.db` (separate demo database), `window-state.json`, `logs\main.log` (rotated at 512 KB, two backups `main.log.1` / `main.log.2`), `updates\` (downloaded update artifacts, temporary database snapshots and update logs) and an optional `.env`. Databases and settings persist between runs and never mix. Updates never move or replace this folder.
 - **Demo mode:** create `%APPDATA%\SWEEP 24\.env` with the line `INGEST_MODE=demo`. The app switches to the synthetic stream and `sweep-demo.db`; the UI clearly marks data as demo. Remove the line (or set `INGEST_MODE=olx`) to return to live mode.
-- **First launch:** the console opens with a five-step mini tutorial (Russian UI): welcome, signal feed and verdicts, natural-language searches, coverage and status, manual. Completion is stored in `localStorage` (`sweep-24-onboarding`), so the tutorial appears only once; reopen it anytime with the "Обучение" button in the top bar or the button in the Manual.
-- **Work status («Статус работы»):** the button in the top-right corner of the console shows whether the feed is live right now and opens the status window. Section 1 runs local diagnostics — API/core and version, SQLite `PRAGMA quick_check`, data-folder write access and free space, last sweep/blocks/errors from the crawl log, Telegram configuration and active mode — and makes no extra OLX.kz requests. «Проверить снова» repeats only these local checks; the report can be copied in one click and attached to a bug report.
+- **First launch:** the console opens with a five-step mini tutorial (Russian UI): welcome, signal feed and verdicts, natural-language searches, coverage and status, manual. Completion is stored in `localStorage` (`sweep-24-onboarding`), so the tutorial appears only once; reopen it anytime with the "Обучение" button in the top bar or the button in the Manual. The first step states that the app is in public beta with all implemented capabilities open and that closing the window exits the app.
+- **Public beta & access:** the console sidebar/top bar/footer, landing page, onboarding and status window show a «БЕТА» badge. `GET /api/access` and the status window show the access level, build channel and version: the default is `beta` + `public` from `package.json`; `SWEEP_CHANNEL` (environment or `%APPDATA%\SWEEP 24\.env`) overrides the desktop build-channel label (`public` / `personal`). In beta all 11 implemented capabilities are enabled; the 5 planned capabilities (background/tray, cloud monitoring, sync, official bot, Mini App) are listed in the contract but stay disabled until implemented. There is no sign-in, gating or payment flow.
+- **Work status («Статус работы»):** the button in the top-right corner of the console shows whether the feed is live right now and opens the status window. Section 1 runs local diagnostics — API/core and version, SQLite `PRAGMA quick_check`, data-folder write access and free space, last sweep/blocks/errors from the crawl log, Telegram configuration, active mode and the «Режим доступа и сборка» check (access level, channel, enabled/planned capabilities) — and makes no extra OLX.kz requests. «Проверить снова» repeats only these local checks; the report can be copied in one click and attached to a bug report.
 - **Soft auto-update (desktop only):** section 2 of the status window checks the latest stable `vX.Y.Z` release on GitHub (once in the background after startup and on demand; no GitHub token is used). When a newer version with the exact asset `SWEEP-24-<version>-win32-x64.zip` is available, the app downloads it with progress and a cancel button, verifies its size and SHA-256 against the GitHub API `digest` and the attached `.sha256` file (and refuses the update if checksums are missing or conflict), and unpacks it safely into a staging folder next to the app (zip-slip, ADS, absolute paths, duplicates, symlinks, reserved names and size/count limits are rejected). Nothing is replaced until you press «Перезапустить и обновить»; «Позже» keeps the prepared update for the next launch. On restart a helper waits for the app to exit, moves the old program folder to a backup, puts the new one in place, launches the new `SWEEP-24.exe` and waits for confirmation (embedded server health, database `quick_check`, console window loaded). On success the backup folder and temporary DB snapshot are deleted; if the new version fails to start or confirm within the timeout, the old folder and a consistent database snapshot (taken before the switch with `VACUUM INTO`, with stale `-wal`/`-shm` cleaned) are restored and the old version is relaunched automatically. No installer and no administrator rights are needed; `%APPDATA%\SWEEP 24` (databases, searches, favourites, `.env`, logs) is never moved. If you keep your own files inside the program folder, the backup folder is kept after a successful update instead of being deleted. Read-only install folders, unsupported platforms and releases without a verified archive fall back to a manual download link on GitHub.
 - **Window & links:** the app opens `/console` in its own window. External links open in the system browser only for allowlisted HTTPS hosts: `olx.kz` and its subdomains, GitHub, Telegram, and common donation hosts. Extend the list with `SWEEP_ALLOWED_EXTERNAL_HOSTS=host1,host2` in the environment or in `%APPDATA%\SWEEP 24\.env` — wildcards such as `*.example.com` and internationalized domain names are supported, and entries are normalized via URL parsing. Everything else is refused and logged. A second launch focuses the existing window instead of starting another core.
 - **Local core:** the embedded server listens on `127.0.0.1` on the first free port among 8790–8792 (or any free port). The browser is not opened.
-- **The app sweeps while the computer is on and the app is running.** For 24/7 monitoring with the PC off, run the web version on a server or VPS.
+- **The app sweeps while the computer is on and the app is running.** Closing the last window on Windows still quits the app and stops the core; there is no tray or background mode in v0.6. Internally the core and ingest lifecycle are already separated (`startIngest` / `stopIngest` / `isIngestRunning` and `stopCore()` in `desktop/main.cjs`) as preparation for a future background mode. For 24/7 monitoring with the PC off, run the web version on a server or VPS.
 - **Unsigned build:** the executable has no code signature, so SmartScreen may show "Windows protected your PC" → "More info" → "Run anyway".
 - **Data folder override (debugging):** `SWEEP_USER_DATA` — set it in the environment before launch; it chooses the data directory (and therefore the `.env` path). Other desktop variables may be set either in `.env` or the environment; variables already present in the environment take precedence.
 
@@ -100,9 +102,9 @@ Routes:
 - `/console` — interception feed and lot inspector (valuation, risks, CRM statuses);
 - `/console/watchlists` — natural-language searches and the alert log;
 - `/console/coverage` — 20-city coverage, 24-hour chart and crawl log;
-- `/console/manual` — product manual: pipeline, valuation formula, flags, query syntax and limits.
+- `/console/manual` — product manual: pipeline, valuation formula, flags, query syntax, limits, diagnostics, access/build model and the core/window lifecycle boundary.
 
-The same «Статус работы» button is available in the web console: it runs local diagnostics and checks GitHub for the latest release, showing its version, notes and a GitHub link. The web version never downloads or installs updates itself, and the server exposes no install, download or restart endpoints — update the web console manually from the new release or with `git pull`, `npm ci` and `npm run build`; the `data/` folder stays in place.
+The same «Статус работы» button is available in the web console: it runs local diagnostics (including access level, build channel and version) and checks GitHub for the latest release, showing its version, notes and a GitHub link. The web version never downloads or installs updates itself, and the server exposes no install, download or restart endpoints — update the web console manually from the new release or with `git pull`, `npm ci` and `npm run build`; the `data/` folder stays in place. `GET /api/access` returns the neutral access state (`beta` by default, `public` channel, version from `package.json`); optional `channel` / `accessLevel` options of `buildApp()` and `startRadar()` are intended for embedding and tests.
 
 Default port is **8790**. Change it with `PORT` in `.env` (for `npm run dev`, update the Vite proxy target in `vite.config.ts` too). The server binds to **`127.0.0.1`** by default. If `HOST` is set to a non-loopback address (for example `0.0.0.0`), the core logs a prominent warning: there is **no authentication** in the console, so never expose the port to the internet without a reverse proxy and your own access protection.
 
@@ -119,7 +121,7 @@ npm run dev
 Starts the API/simulator on `127.0.0.1:8790` and Vite on `http://localhost:5173` with an `/api` proxy to `8790`.
 
 ```bash
-npm test        # 209 tests in 15 files (domain, ingest, API, runtime, scripts, diagnostics/updates, desktop updater and PowerShell helper)
+npm test        # 222 tests in 16 files (domain, ingest, API, runtime, scripts, capabilities/diagnostics/updates, desktop updater and PowerShell helper)
 npm run inspect # summary of the demo database (SWEEP_DEMO_DB or data/sweep-demo.db); add -- --db <path> for another file
 ```
 
@@ -196,6 +198,7 @@ All responses are JSON; errors are `{ "error": "..." }`. HTML responses carry a 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/api/health` | server health and ingest mode (`olx` or `demo`) |
+| GET | `/api/access` | neutral access state: level (`beta` / `free` / `pro`), label, channel, version and the 16-capability list (`enabled` only for implemented capabilities) |
 | GET | `/api/meta` | cities, models, verdict and confidence labels |
 | GET | `/api/stats` | 24-hour summary, best deal, hourly activity, Telegram status |
 | GET | `/api/listings` | feed: `q`, `verdict`, `city`, `model`, `minDiscount`, `maxPrice`, `sort`, `favorite=1`, `alerted=1`, `status`, `limit`, `offset` |
@@ -208,7 +211,7 @@ All responses are JSON; errors are `{ "error": "..." }`. HTML responses carry a 
 | DELETE | `/api/watchlists/:id` | delete a search |
 | GET | `/api/alerts` | latest alerts (`?limit=24`) |
 | GET | `/api/coverage` | sweep summary, 20 cities, recent crawl log |
-| GET | `/api/diagnostics` | local self-diagnostics for the «Статус работы» window: checks, verdict and text report (no extra OLX.kz requests) |
+| GET | `/api/diagnostics` | local self-diagnostics for the «Статус работы» window: checks (including `access`: level, channel, version, enabled/planned counts), verdict, `channel` / `access` fields and text report (no extra OLX.kz requests) |
 | GET | `/api/updates` | latest stable GitHub release check for the web version (`?refresh=1` bypasses the 30 min cache no more than once per 10 s); reports availability only, never installs anything |
 | POST | `/api/demo/tick` | `{ count?: 1..3 }` — extra synthetic tick; returns `409` in live mode |
 
@@ -278,7 +281,7 @@ Copy `.env.example` to `.env`; the core reads the file on start and variables al
 
 ## Testing
 
-`npm test` runs **209 tests in 15 files** with Vitest (no network access, no live OLX):
+`npm test` runs **222 tests in 16 files** with Vitest (no network access, no live OLX):
 
 - `server/domain/normalize.test.ts` (17) — typos, slang, "пм" = Pro Max, storage, price ranges (including mixed grouped/plain formats with an explicit currency and recognized model numbers), RAM/storage pairs (`8gb/128gb`, `8/256`), exclusion of model spans (`Samsung S24+ 256GB`, `iPhone 16/256`) and RAM-labelled capacities (`16 ГБ ОЗУ 256 ГБ`), multiple models, keywords, attribute extraction, `5G` vs GB, damage-text edge cases, Damerau–Levenshtein distance.
 - `server/domain/matcher.test.ts` (7) — matching by model/storage/price/city, dropping damaged lots for "не битый", keyword word forms, multiple models per search, joined model names, RAM/storage pairs in saved searches.
@@ -289,10 +292,11 @@ Copy `.env.example` to `.env`; the core reads the file on start and variables al
 - `server/scripts/seed.test.ts` (4) — seed CLI writes to the demo database by default, refuses to reset an unclassified or live-marked database without `--force`, and allows repeat demo seeding.
 - `server/services/queries.test.ts` (11) — feed search: "айфон" → iPhone case-insensitively, city typos and joined words, `%`/`_` escaping, resilience to bad `limit`/`offset`, feed filters, watchlist retro-check isolation, coverage mode filtering (including source-scoped deals, hourly activity and latency), rolling hourly buckets for non-hour-aligned `now`, and nullable `okRatePct`.
 - `server/app.test.ts` (22) — Fastify `inject` integration tests in demo mode on an in-memory database: health/headers, meta, stats, listing pagination/filters/sorting/`alerted`, detail and 404, CRM PATCH validation, parse validation, watchlists CRUD and validation, alerts, coverage, demo tick and its 1..3 clamp, `409` for `/api/demo/tick` on disabled/unclassified/live databases, plus `olx`-mode behavior (empty stats, `409` on `/api/demo/tick`).
-- `server/runtime.test.ts` (17) — loopback/IPv6 host handling, `.env` loading rules, embedded server startup with a demo database, database-mode detection/marker and live→demo refusal on a shared database, legacy demo backfill, transactional OLX initialization with rollback, demo→OLX match-counter migration and an idempotent OLX restart, concurrent simulator stop on a shared file, static `index.html` with CSP and SPA fallbacks, API 404/405, OLX loop partial backfill/backoff and clean shutdown.
-- `server/services/diagnostics.test.ts` (8) — diagnostics checks for a fresh demo core, OLX mode before/after the first sweep grace period, `blocked`/`error`/stale crawl runs, Telegram configuration and `TELEGRAM_ALLOW_DEMO`, data-folder write access and file database size, corrupted `quick_check` handling and crawl-log read failures; report formatting.
+- `server/runtime.test.ts` (20) — loopback/IPv6 host handling, `.env` loading rules, embedded server startup with a demo database, database-mode detection/marker and live→demo refusal on a shared database, legacy demo backfill, transactional OLX initialization with rollback, demo→OLX match-counter migration and an idempotent OLX restart, concurrent simulator stop on a shared file, static `index.html` with CSP and SPA fallbacks, API 404/405, OLX loop partial backfill/backoff, clean shutdown, and separated ingest lifecycle: `stopIngest()` keeps API/database alive while `startIngest()` resumes both demo and OLX pipelines, disabled demo ingest is a no-op, `close()` is idempotent, channel/access propagate to `/api/access` and diagnostics, and a failed ingest start closes the core and releases the port and database.
+- `server/services/capabilities.test.ts` (7) — neutral capability contract: 16 unique IDs (11 implemented + 5 planned), `parseAccessLevel` normalization/rejection, channel labels, `beta`/`free`/`pro` policy where only implemented capabilities are enabled (planned ones stay disabled even in `pro`), package-backed defaults, explicit overrides, and `isCapabilityEnabled`.
+- `server/services/diagnostics.test.ts` (9) — diagnostics checks for a fresh demo core, OLX mode before/after the first sweep grace period, `blocked`/`error`/stale crawl runs, Telegram configuration and `TELEGRAM_ALLOW_DEMO`, data-folder write access and file database size, corrupted `quick_check` handling and crawl-log read failures; report formatting, including the `access` check, channel/access DTO fields and report lines, and explicit `pro`/`personal`/version overrides.
 - `server/services/updates.test.ts` (18) — strict stable `vX.Y.Z` version parsing and comparison, release asset URL allowlist, normalization of drafts/prereleases/foreign assets/invalid digests, HTTP 404/403/429/5xx and timeout errors, web update checker caching (30 min TTL, 10 s forced refresh gap, error TTL, request coalescing); web status never allows installation.
-- `server/app.status.test.ts` (6) — `GET /api/diagnostics` and `GET /api/updates` integration tests: payload, caching, `refresh` validation (`400` on invalid values), GitHub error handling without `500`, and absence of any install/download/apply HTTP endpoints.
+- `server/app.status.test.ts` (8) — `GET /api/diagnostics`, `GET /api/access` and `GET /api/updates` integration tests: payload, default public beta access state and explicit access/channel/version overrides, caching, `refresh` validation (`400` on invalid values), GitHub error handling without `500`, and absence of any install/download/apply HTTP endpoints (including `/api/access`).
 - `desktop/updater.test.ts` (20) — pure updater helpers (versions, `.sha256` parsing, release normalization, prepared-app validation, user-file detection, support checks), update check/caching, download progress/cancel/size/checksum failures, transaction recovery (`ready`, `applying`, rolled-back and failed results) and, on Windows, a full check → download → prepare → apply → confirm cycle with the real PowerShell helper.
 - `desktop/apply-update.test.ts` (6, Windows only) — `Prepare` safely extracts a valid ZIP and rejects zip-slip, duplicate and ADS/colon entries and entry-count/ZIP-missing errors; `Switch` swaps folders, launches the new version, confirms startup, rolls back without confirmation while restoring the database snapshot and removing stale `-wal`/`-shm`, and refuses to run when the backup folder already exists.
 
@@ -316,17 +320,20 @@ server/
     telegram.ts         optional Telegram Bot API delivery
     demo.ts / seed.ts   synthetic lot generator and demo snapshot (180 listings)
   services/
+    capabilities.ts     neutral access state provider (beta/free/pro, build channel, package-backed defaults)
     queries.ts          API queries: feed search, stats, coverage, searches, alerts
-    diagnostics.ts      local self-diagnostics for the «Статус работы» window (checks, verdict, text report)
+    diagnostics.ts      local self-diagnostics for the «Статус работы» window (checks, access/build info, verdict, text report)
     updates.ts          cached GitHub release check for the web version (stable vX.Y.Z, asset allowlist)
   ingest/
     simulator.ts        demo ticks, crawl log, pruning old rows
     olx.ts              public OLX.kz JSON feed adapter, promo/freshness/price parsing, backoff
   scripts/              seed.ts, inspect.ts
-  *.test.ts             domain, ingest, API, runtime, diagnostics/updates and scripts tests (183)
-shared/types.ts         DTOs shared by server and client (including diagnostics and update state)
+  *.test.ts             domain, ingest, API, runtime, capabilities, diagnostics/updates and scripts tests (196)
+shared/
+  capabilities.ts       neutral capability contract: levels, 16 capability IDs, access state builder
+  types.ts              DTOs shared by server and client (including diagnostics, access and update state)
 desktop/
-  main.cjs              Electron: window, port selection, userData, net.fetch, log rotation, link allowlist, update IPC/confirmation
+  main.cjs              Electron: window, port selection, userData, net.fetch, log rotation, link allowlist, update IPC/confirmation, stopCore() lifecycle helper
   preload.cjs           narrow contextBridge API (window.sweepDesktop) for the main window
   updater.cjs           portable soft auto-update: check, download, SHA-256, prepare, apply, confirmation and recovery
   apply-update.ps1      PowerShell helper: safe ZIP extraction (Prepare) and folder switch/rollback (Switch)
@@ -342,7 +349,7 @@ src/
   main.tsx, App.tsx     React 19 + react-router-dom 7
   pages/LandingPage.tsx landing page with the "Support the project" plaque
   pages/console/        ConsoleLayout, FeedView, WatchlistsView, CoverageView, ManualView
-  components/           ui.tsx (brand, LED, verdicts, screens), Inspector.tsx (lot card), StatusModal.tsx («Статус работы»: diagnostics, updates, report), Onboarding.tsx, ThemeToggle.tsx
+  components/           ui.tsx (brand, LED, verdicts, screens), BetaBadge.tsx («БЕТА»), Inspector.tsx (lot card), StatusModal.tsx («Статус работы»: diagnostics, updates, report), Onboarding.tsx, ThemeToggle.tsx
   lib/                  API client, usePolling, formatting, labels, build.ts, theme.ts, desktop.ts, useDesktopUpdater.ts
   styles/               base.css, console.css, landing.css (light/dark themes)
 public/
@@ -351,7 +358,7 @@ public/
 data/                   SQLite databases created on demand (sweep.db live, sweep-demo.db demo; ignored)
 ```
 
-Storage is a single SQLite file per mode: `data/sweep.db` (live) and `data/sweep-demo.db` (demo) for the web version, `%APPDATA%\SWEEP 24\sweep.db` (live) and `sweep-demo.db` (demo) for the desktop app; tables `listings`, `watchlists`, `alerts`, `crawl_runs`, `meta`. No external services besides the public OLX.kz feed and Telegram Bot API (optional). `server/runtime.ts` exports `startRadar({ root, distDir, dbPath, demoDbPath, envFile, port, host, mode, defaultMode, tickMs, olxPollMs, fetchImpl, log })` and `createOlxLoop(db, adapter, pollMs, log, pageDelayMs?)`, so the core can be embedded into another process or tested deterministically.
+Storage is a single SQLite file per mode: `data/sweep.db` (live) and `data/sweep-demo.db` (demo) for the web version, `%APPDATA%\SWEEP 24\sweep.db` (live) and `sweep-demo.db` (demo) for the desktop app; tables `listings`, `watchlists`, `alerts`, `crawl_runs`, `meta`. No external services besides the public OLX.kz feed and Telegram Bot API (optional). `server/runtime.ts` exports `startRadar({ root, distDir, dbPath, demoDbPath, envFile, port, host, mode, defaultMode, tickMs, olxPollMs, fetchImpl, version, channel, accessLevel, log })` and `createOlxLoop(db, adapter, pollMs, log, pageDelayMs?)`; the returned instance exposes `channel`, `access`, `isIngestRunning()`, `startIngest()`, `stopIngest()` and `close()`, so the core can be embedded into another process or tested deterministically.
 
 ## Privacy and repository hygiene
 
@@ -361,7 +368,7 @@ Storage is a single SQLite file per mode: `data/sweep.db` (live) and `data/sweep
 
 ## Support the project
 
-SWEEP (24) is free and open source under the MIT license; every feature is available to everyone, with no tiers or locked capabilities. If the console saves you time, you can support development via the **"Поддержать проект"** button on the landing page. The link is configurable at build time with `VITE_DONATE_URL` (it falls back to this GitHub repository), and the donation is voluntary — it does not unlock any extra features.
+SWEEP (24) is free and open source under the MIT license; in the 0.6 public beta every implemented feature is available to everyone, with no tiers, accounts or locked implemented capabilities. If the console saves you time, you can support development via the **"Поддержать проект"** button on the landing page. The link is configurable at build time with `VITE_DONATE_URL` (it falls back to this GitHub repository), and the donation is voluntary — it does not unlock any extra features.
 
 ## Contributing
 

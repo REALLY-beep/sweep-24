@@ -3,12 +3,17 @@ import path from "node:path";
 import type { DiagnosticCheckDTO, DiagnosticsDTO } from "../../shared/types";
 import type { Db } from "../db";
 import { telegramConfigured } from "../domain/telegram";
+import { getAccessState, type AccessOptions } from "./capabilities";
 import { getCoverage } from "./queries";
 
 export interface DiagnosticsOptions {
   mode: "demo" | "olx";
   version: string;
   startedAt: number;
+  /** Канал сборки (public/personal); по умолчанию из package.json. */
+  channel?: AccessOptions["channel"];
+  /** Режим доступа (beta/free/pro); по умолчанию beta. */
+  accessLevel?: AccessOptions["level"];
   dbPath?: string;
   now?: number;
 }
@@ -64,6 +69,7 @@ export function getDiagnostics(db: Db, opts: DiagnosticsOptions): DiagnosticsDTO
   const checks: DiagnosticCheckDTO[] = [];
   const version = opts.version || "0.0.0";
   const mode = opts.mode;
+  const access = getAccessState({ level: opts.accessLevel, channel: opts.channel, version });
 
   // 1. Ядро API — раз этот обработчик выполняется, HTTP-ядро отвечает.
   checks.push({
@@ -263,6 +269,20 @@ export function getDiagnostics(db: Db, opts: DiagnosticsOptions): DiagnosticsDTO
         : "К OLX.kz запросы не отправляются. Боевой режим включается в настольном приложении или строкой INGEST_MODE=olx в .env."
   });
 
+  // 7. Режим доступа и сборка — нейтральная информация о канале и открытых возможностях.
+  const enabledCapabilities = access.capabilities.filter((c) => c.enabled).length;
+  const plannedCapabilities = access.capabilities.filter((c) => c.stage === "planned").length;
+  checks.push({
+    id: "access",
+    title: "Режим доступа и сборка",
+    status: "info",
+    summary: `${access.label} · ${access.channelLabel}`,
+    detail:
+      `${access.title}: ${access.description} Версия ${version}, канал ${access.channel}. ` +
+      `Включено возможностей: ${enabledCapabilities} из ${access.capabilities.length}` +
+      `${plannedCapabilities > 0 ? ` (запланировано: ${plannedCapabilities})` : ""}.`
+  });
+
   const errors = checks.filter((c) => c.status === "error");
   const warnings = checks.filter((c) => c.status === "warn");
   const status: DiagnosticsDTO["status"] = errors.length > 0 ? "error" : warnings.length > 0 ? "warn" : "ok";
@@ -277,6 +297,8 @@ export function getDiagnostics(db: Db, opts: DiagnosticsOptions): DiagnosticsDTO
     `SWEEP (24) — статус работы`,
     `Проверено: ${formatCheckedAt(now)}`,
     `Версия: ${version}`,
+    `Канал сборки: ${access.channel} (${access.channelLabel})`,
+    `Доступ: ${access.label} — ${access.title}. ${access.description}`,
     `Режим: ${mode === "olx" ? "OLX.kz (боевой)" : "demo (синтетический стенд)"}`,
     `Итог: ${status === "ok" ? "ВСЁ РАБОТАЕТ" : status === "warn" ? "ЕСТЬ ЗАМЕЧАНИЯ" : "ЕСТЬ ПРОБЛЕМЫ"} — ${summary}`,
     "",
@@ -292,6 +314,8 @@ export function getDiagnostics(db: Db, opts: DiagnosticsOptions): DiagnosticsDTO
     checkedAt: now,
     mode,
     version,
+    channel: access.channel,
+    access,
     uptimeSec: Math.max(0, Math.round((now - opts.startedAt) / 1000)),
     summary,
     checks,

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
-import type { DiagnosticsDTO, WebUpdateStatusDTO } from "../shared/types";
+import rootPkg from "../package.json";
+import type { AccessStateDTO, DiagnosticsDTO, WebUpdateStatusDTO } from "../shared/types";
 import { buildApp } from "./app";
 import { openDb, type Db } from "./db";
 
@@ -42,6 +43,8 @@ const ENV_KEYS = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALLOW_DEMO
 async function makeApp(
   opts: {
     version?: string;
+    channel?: Parameters<typeof buildApp>[0]["channel"];
+    accessLevel?: Parameters<typeof buildApp>[0]["accessLevel"];
     now?: () => number;
     startedAt?: number;
     updateFetchImpl?: Parameters<typeof buildApp>[0]["updateFetchImpl"];
@@ -80,13 +83,73 @@ describe("API статуса работы", () => {
     const body = res.json() as DiagnosticsDTO;
     expect(body.version).toBe("0.5.0");
     expect(body.mode).toBe("demo");
+    expect(body.channel).toBe("public");
+    expect(body.access.level).toBe("beta");
+    expect(body.access.label).toBe("БЕТА");
+    expect(body.access.version).toBe("0.5.0");
     expect(body.checkedAt).toBe(now);
     expect(body.status).toBe("ok");
     expect(body.ok).toBe(true);
-    expect(body.checks.length).toBeGreaterThanOrEqual(6);
+    expect(body.checks.length).toBeGreaterThanOrEqual(7);
     expect(body.checks.find((c) => c.id === "database")?.status).toBe("ok");
+    expect(body.checks.find((c) => c.id === "access")?.summary).toBe("БЕТА · ПУБЛИЧНАЯ СБОРКА");
     expect(body.report).toContain("SWEEP (24) — статус работы");
     expect(body.report).toContain("Версия: 0.5.0");
+    expect(body.report).toContain("Канал сборки: public (ПУБЛИЧНАЯ СБОРКА)");
+  });
+
+  it("GET /api/access по умолчанию возвращает публичную бету и открытые реализованные возможности", async () => {
+    const app = await makeApp();
+    const res = await app.inject({ method: "GET", url: "/api/access" });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as AccessStateDTO;
+    expect(body).toMatchObject({
+      level: "beta",
+      label: "БЕТА",
+      title: "Бета-версия",
+      beta: true,
+      channel: rootPkg.channel ?? "public",
+      version: rootPkg.version
+    });
+    expect(body.capabilities).toHaveLength(16);
+    expect(body.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+    expect(body.capabilities.filter((c) => c.stage === "planned").every((c) => !c.enabled)).toBe(true);
+  });
+
+  it("GET /api/access и диагностика показывают переданные режим, канал и версию", async () => {
+    const now = 1_800_000_000_000;
+    const app = await makeApp({
+      version: "0.6.0",
+      channel: "personal",
+      accessLevel: "pro",
+      now: () => now,
+      startedAt: now - 5_000
+    });
+    const accessRes = await app.inject({ method: "GET", url: "/api/access" });
+    expect(accessRes.statusCode).toBe(200);
+    const access = accessRes.json() as AccessStateDTO;
+    expect(access).toMatchObject({
+      level: "pro",
+      label: "PRO",
+      beta: false,
+      channel: "personal",
+      channelLabel: "ЛИЧНАЯ СБОРКА",
+      version: "0.6.0"
+    });
+    expect(access.capabilities.filter((c) => c.enabled)).toHaveLength(11);
+    expect(access.capabilities.find((c) => c.id === "cloud.monitoring")?.enabled).toBe(false);
+
+    const diagRes = await app.inject({ method: "GET", url: "/api/diagnostics" });
+    expect(diagRes.statusCode).toBe(200);
+    const diag = diagRes.json() as DiagnosticsDTO;
+    expect(diag.channel).toBe("personal");
+    expect(diag.access.level).toBe("pro");
+    expect(diag.access.channelLabel).toBe("ЛИЧНАЯ СБОРКА");
+    expect(diag.version).toBe("0.6.0");
+    expect(diag.checks.find((c) => c.id === "access")?.summary).toBe("PRO · ЛИЧНАЯ СБОРКА");
+    expect(diag.report).toContain("Версия: 0.6.0");
+    expect(diag.report).toContain("Канал сборки: personal (ЛИЧНАЯ СБОРКА)");
+    expect(diag.report).toContain("Доступ: PRO — Расширенный доступ.");
   });
 
   it("GET /api/diagnostics не принимает параметры и не делает сетевых запросов", async () => {
@@ -178,7 +241,9 @@ describe("API статуса работы", () => {
       ["POST", "/api/updates/apply"],
       ["POST", "/api/updates/download"],
       ["POST", "/api/updates/install"],
-      ["POST", "/api/diagnostics/apply"]
+      ["POST", "/api/diagnostics/apply"],
+      ["POST", "/api/access"],
+      ["DELETE", "/api/access"]
     ] as const) {
       const res = await app.inject({ method, url });
       expect(res.statusCode, `${method} ${url}`).toBe(404);

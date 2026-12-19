@@ -8,7 +8,7 @@ Thanks for your interest! Issues and pull requests are welcome.
 - Report security problems privately as described in [SECURITY.md](SECURITY.md), not in public issues.
 - Never commit personal data: databases (`data/`, `*.db`), logs, `.env` files, real OLX listings, real-data screenshots, tokens or personal absolute paths. The landing screenshot must be taken in **demo mode** with synthetic data.
 - Keep the project independent: no OLX branding/logos in new assets; OLX is referenced only as a data source with the disclaimer.
-- Do not add CAPTCHA bypassing, automatic messages to sellers, scraping of private data, or paid-feature gating.
+- Do not add CAPTCHA bypassing, automatic messages to sellers, scraping of private data, access restrictions or gating of implemented features. Access state stays neutral (`shared/capabilities.ts`): the public repository remains fully functional under the MIT license, every implemented capability is enabled, and there are no accounts or payments.
 
 ## Development setup
 
@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # 209 tests in 15 files (domain, ingest, API, runtime, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
+npm test           # 222 tests in 16 files (domain, ingest, API, runtime, capabilities, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
 npm run typecheck
 npm run build
 ```
@@ -33,8 +33,9 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - domain logic → `server/domain/*.test.ts` or `server/services/queries.test.ts`;
    - OLX adapter parsing/polling → `server/ingest/olx.test.ts`;
    - HTTP API → `server/app.test.ts` using Fastify `inject` with an in-memory database;
-   - server lifecycle/static/CSP → `server/runtime.test.ts`;
-   - diagnostics and GitHub release check → `server/services/diagnostics.test.ts`, `server/services/updates.test.ts`, `server/app.status.test.ts`;
+   - server lifecycle/static/CSP and ingest start/stop → `server/runtime.test.ts`;
+   - capability contract and access state → `shared/capabilities.ts`, `server/services/capabilities.test.ts`;
+   - diagnostics, access/build endpoint and GitHub release check → `server/services/diagnostics.test.ts`, `server/services/updates.test.ts`, `server/app.status.test.ts`;
    - desktop updater and Windows-only PowerShell helper → `desktop/updater.test.ts`, `desktop/apply-update.test.ts`;
    - CLI scripts → `server/scripts/seed.test.ts`.
 

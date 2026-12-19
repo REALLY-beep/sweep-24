@@ -58,6 +58,9 @@
 .land-nav__cta {
   flex: none;
 }
+.land-nav__beta {
+  flex: none;
+}
 
 /* ─────────── Герой ─────────── */
 
@@ -1126,6 +1129,17 @@
 }
 
 @media (max-width: 1020px) {
+  /* В шапке на средних ширинах метка скрывается (она остаётся в герое и подвале),
+     чтобы ссылки, переключатель темы и кнопка пульта помещались без переполнения. */
+  .land-nav__inner {
+    gap: 12px;
+  }
+  .land-nav__links {
+    gap: 12px;
+  }
+  .land-nav__beta {
+    display: none;
+  }
   .hero__grid {
     grid-template-columns: 1fr;
     gap: 36px;

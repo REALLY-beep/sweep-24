@@ -22,6 +22,7 @@ import { api } from "../lib/api";
 import { APP_VERSION, REPO_URL } from "../lib/build";
 import { cx, formatDateTime, formatTimeSec } from "../lib/format";
 import type { useDesktopUpdater } from "../lib/useDesktopUpdater";
+import { BetaBadge } from "./BetaBadge";
 import { Led, Screw } from "./ui";
 
 type DesktopUpdater = ReturnType<typeof useDesktopUpdater>;
@@ -654,7 +655,10 @@ export function StatusModal({
 
         <header className="onboarding__head status__head">
           <div className="onboarding__heading">
-            <span className="mono-label onboarding__kicker">СЕРВИС · САМОДИАГНОСТИКА И ОБНОВЛЕНИЯ</span>
+            <span className="kicker-row">
+              <span className="mono-label onboarding__kicker">СЕРВИС · САМОДИАГНОСТИКА И ОБНОВЛЕНИЯ</span>
+              <BetaBadge size="sm" />
+            </span>
             <h2 id="status-title" className="onboarding__title">
               <Info size={22} aria-hidden="true" />
               Статус работы
@@ -699,6 +703,8 @@ export function StatusModal({
                 <p className="status__banner-text">{diag.summary}</p>
                 <div className="status__banner-meta mono-label">
                   <span>ПРОВЕРЕНО {formatTimeSec(diag.checkedAt)}</span>
+                  <span>ДОСТУП {diag.access.label}</span>
+                  <span>КАНАЛ {diag.channel.toUpperCase()}</span>
                   <span>ВЕРСИЯ {diag.version}</span>
                   <span>РЕЖИМ {diag.mode === "olx" ? "OLX.KZ" : "ДЕМО"}</span>
                   <span>АПТАЙМ {formatUptime(diag.uptimeSec)}</span>
@@ -767,6 +773,7 @@ export function StatusModal({
         <footer className="onboarding__foot status__foot">
           <span className="mono-label status__footnote">
             {bridge ? "ДАННЫЕ: %APPDATA%\\SWEEP 24 · ОБНОВЛЯЕТСЯ ТОЛЬКО ПАПКА ПРОГРАММЫ" : "ВЕБ-ПУЛЬТ · УСТАНОВКА ОБНОВЛЕНИЙ ВРУЧНУЮ"}
+            {diag ? ` · ДОСТУП ${diag.access.label} · КАНАЛ ${diag.channel.toUpperCase()} · ВЕРСИЯ ${diag.version}` : ""}
           </span>
           <button type="button" className="btn btn--outline btn--sm" onClick={onClose}>
             Закрыть

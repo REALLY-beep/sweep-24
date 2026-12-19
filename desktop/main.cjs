@@ -18,6 +18,14 @@ const nodeNet = require("node:net");
 const path = require("node:path");
 const { createUpdater } = require("./updater.cjs");
 
+// Метаданные настольной сборки (канал public/personal) для диагностики и /api/access.
+let desktopMeta = {};
+try {
+  desktopMeta = require("./package.json") || {};
+} catch {
+  desktopMeta = {};
+}
+
 app.setName("SWEEP 24");
 if (process.platform === "win32") app.setAppUserModelId("io.github.really-beep.sweep24");
 if (process.env.SWEEP_USER_DATA) {
@@ -26,6 +34,12 @@ if (process.env.SWEEP_USER_DATA) {
 
 const PREFERRED_PORTS = [8790, 8791, 8792];
 const APP_TITLE = "SWEEP (24) — пульт перехвата объявлений";
+
+/** Канал сборки для /api/access и диагностики: явный SWEEP_CHANNEL или desktop/package.json. */
+function resolveBuildChannel() {
+  const raw = process.env.SWEEP_CHANNEL || desktopMeta.channel || "public";
+  return String(raw).trim().toLowerCase() || "public";
+}
 
 const LOG_MAX_BYTES = 512 * 1024;
 const LOG_BACKUPS = 2;
@@ -618,9 +632,11 @@ function createWindow() {
 
 async function startDesktop() {
   const userData = app.getPath("userData");
-  // .env читаем до построения allowlist внешних ссылок, чтобы SWEEP_ALLOWED_EXTERNAL_HOSTS
-  // из %APPDATA%/SWEEP 24/.env тоже действовал (startRadar затем прочитает его повторно).
+  // .env читаем до построения allowlist внешних ссылок и определения канала сборки, чтобы
+  // SWEEP_ALLOWED_EXTERNAL_HOSTS и SWEEP_CHANNEL из %APPDATA%/SWEEP 24/.env тоже действовали
+  // (startRadar затем прочитает его повторно).
   loadEnvFile(path.join(userData, ".env"));
+  const buildChannel = resolveBuildChannel();
   refreshExternalAllowlist();
   const logsDir = path.join(userData, "logs");
   fs.mkdirSync(logsDir, { recursive: true });
@@ -650,6 +666,7 @@ async function startDesktop() {
     host: "127.0.0.1",
     defaultMode: "olx",
     version: app.getVersion(),
+    channel: buildChannel,
     startedAt: startupStartedAt,
     // Сетевой стек Chromium: тот же, что у обычного браузера (системный fetch Node.js
     // в некоторых сетях получает от OLX 403, а net.fetch работает как страница в браузере)
@@ -660,7 +677,9 @@ async function startDesktop() {
   radarUrl = radar.url;
   // startRadar мог прочитать .env ещё раз — обновляем allowlist перед созданием окна.
   refreshExternalAllowlist();
-  writeLog(`[desktop] ядро готово: ${radarUrl} (режим ${radar.mode})`);
+  writeLog(
+    `[desktop] ядро готово: ${radarUrl} (режим ${radar.mode}, доступ ${radar.access.label}, канал ${radar.channel})`
+  );
 
   // Мягкое автообновление portable-сборки: проверка, загрузка, подготовка и установка
   // с откатом. В режиме разработки (не упаковано) обновление честно помечается недоступным.
@@ -684,6 +703,27 @@ async function startDesktop() {
     writeLog(`[updater] версия ${app.getVersion()} запущена после обновления, ждём загрузки пульта для подтверждения`);
   }
   createWindow();
+}
+
+/**
+ * Останавливает ядро (ingest + HTTP API + база), не завершая процесс.
+ * Жизненный цикл ядра отделён от жизненного цикла окна: сейчас закрытие окна
+ * на Windows завершает приложение, а в будущем фоновом режиме ядро сможет
+ * продолжать работу после закрытия окна. Повторный вызов безопасен.
+ */
+function stopCore() {
+  if (!radar) return Promise.resolve();
+  const instance = radar;
+  radar = null;
+  radarUrl = null;
+  return instance
+    .close()
+    .catch((err) => {
+      writeLog(`[desktop] ошибка остановки ядра: ${err && err.message ? err.message : String(err)}`);
+    })
+    .finally(() => {
+      writeLog("[desktop] ядро остановлено");
+    });
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -721,27 +761,24 @@ if (!gotLock) {
   });
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0 && radarUrl) createWindow();
+    // Окно можно открыть заново, пока ядро запущено (актуально для macOS).
+    if (BrowserWindow.getAllWindows().length === 0 && radar) createWindow();
   });
 
   app.on("window-all-closed", () => {
+    // Текущее поведение Windows сохранено: закрытие последнего окна завершает приложение
+    // вместе с ядром. Разделение (stopCore/createWindow) оставляет место для будущего
+    // фонового режима, но в v0.6 трея и фоновой работы после закрытия окна нет.
     if (process.platform !== "darwin") app.quit();
   });
 
   app.on("before-quit", (event) => {
-    if (radar && !quitting) {
-      event.preventDefault();
-      quitting = true;
-      saveWindowState();
-      const instance = radar;
-      radar = null;
-      instance
-        .close()
-        .catch((err) => writeLog(`[desktop] ошибка остановки ядра: ${err.message}`))
-        .finally(() => {
-          writeLog("[desktop] ядро остановлено");
-          app.quit();
-        });
-    }
+    if (!radar || quitting) return;
+    event.preventDefault();
+    quitting = true;
+    saveWindowState();
+    void stopCore().finally(() => {
+      app.quit();
+    });
   });
 }

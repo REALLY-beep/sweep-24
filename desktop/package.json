@@ -1,7 +1,7 @@
 {
   "name": "sweep-24-desktop",
   "productName": "SWEEP (24)",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "channel": "public",
   "private": true,
   "description": "SWEEP (24) — настольный пульт перехвата выгодных объявлений OLX.kz",

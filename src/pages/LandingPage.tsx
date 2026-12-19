@@ -20,6 +20,7 @@ import { cx, formatNumber, formatTenge, timeAgo } from "../lib/format";
 import { usePolling } from "../lib/usePolling";
 import { useNow } from "../lib/useNow";
 import { Barcode, Brand, BrandMark, Led, SectionHeading, VerdictBadge } from "../components/ui";
+import { BetaBadge } from "../components/BetaBadge";
 import { ThemeToggle } from "../components/ThemeToggle";
 
 const MODULES = [
@@ -148,6 +149,7 @@ export function LandingPage() {
       <header className="land-nav">
         <div className="land-nav__inner">
           <Brand to="/" />
+          <BetaBadge className="land-nav__beta" />
           <nav className="land-nav__links" aria-label="Разделы страницы">
             <a href="#modules">Возможности</a>
             <a href="#how">Как работает</a>
@@ -172,6 +174,7 @@ export function LandingPage() {
                 <span>SWEEP-24</span>
                 <span className="hero__kicker-rule" aria-hidden="true" />
                 <span>ПУЛЬТ ПЕРЕХВАТА ОБЪЯВЛЕНИЙ OLX.KZ</span>
+                <BetaBadge size="sm" />
               </div>
               <h1 className="hero__title">
                 Пока другие листают — <span className="hero__title-red">вы уже звоните.</span>
@@ -506,13 +509,14 @@ export function LandingPage() {
           <SectionHeading
             index="04 / ПОДДЕРЖАТЬ ПРОЕКТ"
             title="Открытый проект живёт на добровольной поддержке"
-            note="MIT · ВСЕ ВОЗМОЖНОСТИ ОТКРЫТЫ"
+            note="ПУБЛИЧНАЯ БЕТА · MIT · ВСЕ ВОЗМОЖНОСТИ ОТКРЫТЫ"
           />
           <div className="support">
             <div className="support__copy">
               <p className="support__lead">
-                SWEEP (24) — бесплатный проект с открытым исходным кодом. В пульте нет закрытых уровней: лента
-                перехвата, оценка рынка, риск-флаги, поиски, Telegram-сигналы и веб-версия доступны всем и целиком.
+                SWEEP (24) — бесплатный проект с открытым исходным кодом. Пульт сейчас в публичной бете: лента
+                перехвата, оценка рынка, риск-флаги, поиски, Telegram-сигналы и веб-версия открыты всем и целиком, без
+                закрытых уровней и обязательной регистрации.
               </p>
               <ul className="support__list">
                 <li>
@@ -666,11 +670,13 @@ export function LandingPage() {
             <span className="land-foot__stat">
               <Led tone={s?.telegram ? "ink" : "dim"} /> Telegram {s?.telegram ? "подключён" : "не настроен"}
             </span>
-            <span className="land-foot__stat mono">v{APP_VERSION} · SWEEP-24</span>
+            <span className="land-foot__stat mono">
+              v{APP_VERSION} · SWEEP-24 <BetaBadge size="sm" />
+            </span>
           </div>
         </div>
         <div className="land-foot__bottom mono-label">
-          <span>© 2026 SWEEP (24) · ЛИЦЕНЗИЯ MIT · ВЕРСИЯ {APP_VERSION}</span>
+          <span>© 2026 SWEEP (24) · ЛИЦЕНЗИЯ MIT · ВЕРСИЯ {APP_VERSION} · БЕТА</span>
           <span>СДЕЛАНО НА REACT · FASTIFY · SQLITE · ELECTRON</span>
           <span>НЕ ЯВЛЯЕТСЯ ОФИЦИАЛЬНЫМ ПРОДУКТОМ OLX.KZ</span>
         </div>

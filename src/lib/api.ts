@@ -1,5 +1,6 @@
 import type {
   AlertDTO,
+  AccessStateDTO,
   CoverageDTO,
   CreateWatchlistResponse,
   DiagnosticsDTO,
@@ -133,6 +134,8 @@ export const api = {
   alerts: (limit = 24, signal?: AbortSignal) =>
     request<{ items: AlertDTO[] }>(`/alerts?limit=${limit}`, { signal }),
   coverage: (signal?: AbortSignal) => request<CoverageDTO>("/coverage", { signal }),
+  /** Нейтральная информация о режиме доступа, канале сборки и возможностях. */
+  access: (signal?: AbortSignal) => request<AccessStateDTO>("/access", { signal }),
   diagnostics: (signal?: AbortSignal) => request<DiagnosticsDTO>("/diagnostics", { signal }),
   /** Веб-версия: только информация о релизе GitHub и ссылка; установка выполняется вручную. */
   updates: (refresh = false, signal?: AbortSignal) =>

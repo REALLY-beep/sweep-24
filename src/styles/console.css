@@ -24,6 +24,10 @@
   z-index: 30;
 }
 .sidebar__tag {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
   margin: 16px 0 18px;
   padding-top: 12px;
   border-top: 1px solid var(--line-faint);
@@ -2866,6 +2870,14 @@
   border-color: var(--red);
   background: var(--red-tint-6);
   color: var(--ink-2);
+}
+.onboarding__mode--beta {
+  border-color: var(--ink);
+  background: var(--panel-hi);
+  color: var(--ink-2);
+}
+.onboarding__mode--beta .beta-badge {
+  margin-top: 1px;
 }
 .onboarding__points {
   list-style: none;

@@ -12,8 +12,10 @@ import {
   type DatabaseInspection
 } from "./domain/seed";
 import { OlxKzAdapter, pollOlxOnce, type FetchLike, type OlxPollResult } from "./ingest/olx";
-import { startSimulator } from "./ingest/simulator";
+import { startSimulator, type SimulatorHandle } from "./ingest/simulator";
 import rootPkg from "../package.json";
+import type { AccessStateDTO } from "../shared/capabilities";
+import { getAccessState, type AccessOptions } from "./services/capabilities";
 import type { FetchLike as UpdateFetchLike } from "./services/updates";
 
 export type IngestMode = "demo" | "olx";
@@ -61,6 +63,10 @@ export interface StartRadarOptions {
   fetchImpl?: FetchLike;
   /** Версия приложения для /api/diagnostics и /api/updates; по умолчанию — из package.json */
   version?: string;
+  /** Канал сборки (public/personal) для /api/access и диагностики; по умолчанию — из package.json */
+  channel?: AccessOptions["channel"];
+  /** Режим доступа (beta/free/pro); по умолчанию beta — открыты все реализованные возможности */
+  accessLevel?: AccessOptions["level"];
   /** Момент запуска ядра (мс); по умолчанию — время вызова startRadar */
   startedAt?: number;
   /** Сетевой стек для проверки обновлений на GitHub; по умолчанию fetch Node.js */
@@ -76,6 +82,15 @@ export interface RadarInstance {
   url: string;
   mode: IngestMode;
   hasDist: boolean;
+  channel: string;
+  access: AccessStateDTO;
+  /** Запущен ли конвейер сбора (демо-поток или опрос OLX.kz). */
+  isIngestRunning: () => boolean;
+  /** Запускает конвейер сбора отдельно от HTTP-ядра; повторный вызов безопасен. */
+  startIngest: () => void;
+  /** Останавливает конвейер сбора, не закрывая API и базу; повторный вызов безопасен. */
+  stopIngest: () => Promise<void>;
+  /** Полная остановка: конвейер сбора, HTTP-ядро и база данных. */
   close: () => Promise<void>;
 }
 
@@ -280,6 +295,8 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   const root = path.resolve(opts.root ?? process.cwd());
   const log = opts.log ?? ((message: string) => console.log(message));
   const startedAt = opts.startedAt ?? Date.now();
+  const version = opts.version ?? rootPkg.version;
+  const access = getAccessState({ level: opts.accessLevel, channel: opts.channel, version });
 
   if (opts.envFile !== false) {
     loadDotEnv(opts.envFile ?? path.join(root, ".env"));
@@ -352,7 +369,9 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     db,
     mode,
     demoIngestAllowed,
-    version: opts.version ?? rootPkg.version,
+    version,
+    channel: access.channel,
+    accessLevel: access.level,
     startedAt,
     dbPath,
     updateFetchImpl: opts.updateFetchImpl
@@ -381,40 +400,74 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     });
   }
 
-  let startIngest: (() => void) | null = null;
-  let stopIngest: (() => void) | null = null;
-  let settleIngest: (() => Promise<void>) | null = null;
+  // Жизненный цикл ядра и конвейера сбора разделён: HTTP-ядро и база живут отдельно
+  // от ingest. ingest запускается после начала прослушивания порта, останавливается
+  // независимо (stopIngest) и может быть запущен снова (startIngest), пока ядро открыто.
+  // Это подготовка к будущему фоновому режиму; сейчас close() останавливает всё.
+  let closed = false;
+  let ingestRunning = false;
+  let ingestStart: (() => void) | null = null;
+  let ingestStop: (() => void) | null = null;
+  let ingestSettle: (() => Promise<void>) | null = null;
 
   if (mode === "demo") {
     if (demoIngestAllowed) {
-      const sim = startSimulator(db, tickMs);
-      stopIngest = () => sim.stop();
-      log(`[sweep] режим DEMO: синтетический поток каждые ${tickMs} мс (это не реальные объявления OLX.kz)`);
+      let simulator: SimulatorHandle | null = null;
+      ingestStart = () => {
+        simulator = startSimulator(db, tickMs);
+        log(`[sweep] режим DEMO: синтетический поток каждые ${tickMs} мс (это не реальные объявления OLX.kz)`);
+      };
+      ingestStop = () => {
+        simulator?.stop();
+        simulator = null;
+      };
     }
   } else {
     const adapter = new OlxKzAdapter({ fetchImpl: opts.fetchImpl });
     const rawPoll = Number(process.env.OLX_POLL_MS ?? "25000");
     const pollMs = Math.max(10_000, opts.olxPollMs ?? (Number.isFinite(rawPoll) && rawPoll > 0 ? rawPoll : 25_000));
-    const loop = createOlxLoop(db, adapter, pollMs, log);
-    startIngest = () => {
+    let loop: OlxLoopHandle | null = null;
+    ingestStart = () => {
+      loop = createOlxLoop(db, adapter, pollMs, log);
       log(
         `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч`
       );
       loop.start();
     };
-    stopIngest = () => loop.stop();
-    settleIngest = () => loop.whenIdle();
+    ingestStop = () => {
+      loop?.stop();
+    };
+    ingestSettle = async () => {
+      await loop?.whenIdle();
+    };
   }
 
-  let closed = false;
+  const startIngest = () => {
+    if (closed || ingestRunning || !ingestStart) return;
+    ingestRunning = true;
+    try {
+      ingestStart();
+    } catch (err) {
+      ingestRunning = false;
+      // Частично запущенный конвейер (например, если упал log или loop.start) не должен остаться работать.
+      ingestStop?.();
+      throw err;
+    }
+  };
+
+  const stopIngest = async () => {
+    if (!ingestRunning) return;
+    ingestRunning = false;
+    ingestStop?.();
+    if (ingestSettle) await ingestSettle();
+  };
+
   const close = async () => {
     if (closed) return;
     closed = true;
-    startIngest = null;
-    stopIngest?.();
-    stopIngest = null;
-    if (settleIngest) await settleIngest();
-    settleIngest = null;
+    await stopIngest();
+    // Если запуск ingest завершился ошибкой, stopIngest уже вызван в catch — всё равно ждём завершения опроса.
+    if (ingestSettle) await ingestSettle();
     await app.close().catch(() => undefined);
     try {
       db.close();
@@ -433,10 +486,29 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   const address = app.server.address() as AddressInfo | null;
   const actualPort = address?.port ?? port;
   const url = `http://${formatUrlHost(host)}:${actualPort}`;
-  // Сначала начинаем слушать порт, и только потом запускаем конвейер ingest
-  startIngest?.();
-  startIngest = null;
+  // Сначала начинаем слушать порт, и только потом запускаем конвейер ingest.
+  // Если запуск конвейера не удался, корректно закрываем ядро и базу.
+  try {
+    startIngest();
+  } catch (err) {
+    await close();
+    throw err;
+  }
   log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
 
-  return { db, dbPath, host, port: actualPort, url, mode, hasDist, close };
+  return {
+    db,
+    dbPath,
+    host,
+    port: actualPort,
+    url,
+    mode,
+    hasDist,
+    channel: access.channel,
+    access,
+    isIngestRunning: () => ingestRunning && !closed,
+    startIngest,
+    stopIngest,
+    close
+  };
 }

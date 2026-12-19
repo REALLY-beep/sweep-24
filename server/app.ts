@@ -6,6 +6,7 @@ import { CONFIDENCE_LABELS, VERDICT_LABELS } from "./domain/valuation";
 import { DemoWriteBlockedError } from "./domain/seed";
 import { tickOnce } from "./ingest/simulator";
 import rootPkg from "../package.json";
+import { getAccessState, type AccessOptions } from "./services/capabilities";
 import { getDiagnostics } from "./services/diagnostics";
 import { WebUpdateChecker, type FetchLike as UpdateFetchLike } from "./services/updates";
 import {
@@ -35,6 +36,10 @@ export interface AppOptions {
   demoIngestAllowed?: boolean;
   /** Версия приложения для диагностики и проверки обновлений; по умолчанию — из package.json. */
   version?: string;
+  /** Канал сборки (public/personal) для диагностики и /api/access; по умолчанию — из package.json. */
+  channel?: AccessOptions["channel"];
+  /** Режим доступа (beta/free/pro); по умолчанию beta — все реализованные возможности открыты. */
+  accessLevel?: AccessOptions["level"];
   /** Момент запуска ядра (для отчёта «работает N минут»). */
   startedAt?: number;
   /** Путь к файлу базы (для проверки папки данных); ":memory:" или не задан — без проверки диска. */
@@ -144,6 +149,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   const { db, mode } = opts;
   const app = Fastify({ logger: false, bodyLimit: 64 * 1024 });
   const version = opts.version ?? rootPkg.version;
+  const access = getAccessState({ level: opts.accessLevel, channel: opts.channel, version });
   const startedAt = opts.startedAt ?? Date.now();
   const updateChecker = new WebUpdateChecker({
     currentVersion: version,
@@ -164,10 +170,15 @@ export function buildApp(opts: AppOptions): FastifyInstance {
 
   app.get("/api/health", async () => ({ ok: true, mode, now: Date.now() }));
 
+  // Нейтральная информация о режиме доступа и сборке: без оплаты, авторизации и ограничений.
+  app.get("/api/access", async () => access);
+
   app.get("/api/diagnostics", async () =>
     getDiagnostics(db, {
       mode,
       version,
+      channel: access.channel,
+      accessLevel: access.level,
       startedAt,
       dbPath: opts.dbPath,
       now: opts.now?.()
