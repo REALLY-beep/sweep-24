@@ -6,6 +6,10 @@
  * тогда каждое сообщение получает префикс DEMO и не содержит внешней ссылки.
  */
 
+import { getMeta, type Db } from "../db";
+import { TELEGRAM_META as K } from "../../shared/telegram";
+import { getTelegramToken, telegramProvider, type SecretCipher } from "../services/telegramConnection";
+
 export type TelegramMode = "demo" | "olx";
 
 function esc(s: string): string {
@@ -17,13 +21,25 @@ function esc(s: string): string {
     .replace(/'/g, "&#39;");
 }
 
-export function telegramConfigured(mode: TelegramMode = "olx"): boolean {
-  if (!process.env.TELEGRAM_BOT_TOKEN || !process.env.TELEGRAM_CHAT_ID) return false;
-  if (mode === "demo") {
-    const allow = (process.env.TELEGRAM_ALLOW_DEMO ?? "").trim().toLowerCase();
-    return allow === "1" || allow === "true";
-  }
-  return true;
+export interface TelegramTarget { token: string; chatId: string }
+
+function allowed(mode: TelegramMode) {
+  return mode !== "demo" || /^(1|true)$/i.test(process.env.TELEGRAM_ALLOW_DEMO?.trim() ?? "");
+}
+
+export function resolveTelegramTarget(db: Db | undefined, mode: TelegramMode, secretCipher?: SecretCipher): TelegramTarget | null {
+  if (!allowed(mode)) return null;
+  const provider = telegramProvider(db);
+  if (provider === "legacy") return { token: process.env.TELEGRAM_BOT_TOKEN!, chatId: process.env.TELEGRAM_CHAT_ID! };
+  if (!db || provider !== "personal") return null;
+  const chatId = getMeta(db, K.chat);
+  if (!chatId || chatId !== getMeta(db, K.owner)) return null;
+  const token = getTelegramToken(db, secretCipher);
+  return token ? { token, chatId } : null;
+}
+
+export function telegramConfigured(mode: TelegramMode = "olx", db?: Db, secretCipher?: SecretCipher): boolean {
+  return !!resolveTelegramTarget(db, mode, secretCipher);
 }
 
 /** Безопасный канонический URL для ссылки в Telegram: только https и только домены olx.kz. */
@@ -40,7 +56,8 @@ export function safeTelegramUrl(raw: string): string | null {
 }
 
 function sanitize(text: string, token: string): string {
-  return token ? text.split(token).join("***") : text;
+  return text.split(token).join("***").split(encodeURIComponent(token)).join("***")
+    .replace(/(?:start=|\/start\s+)[\w-]+|[\w-]{43,}/gi, "***").slice(0, 200);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -65,14 +82,16 @@ export interface TelegramSendResult {
  */
 export async function sendTelegramMessage(
   html: string,
-  opts: { demo?: boolean; maxAttempts?: number; signal?: AbortSignal } = {}
+  opts: { demo?: boolean; maxAttempts?: number; signal?: AbortSignal; db?: Db; target?: TelegramTarget | null;
+    secretCipher?: SecretCipher; fetchImpl?: typeof fetch } = {}
 ): Promise<TelegramSendResult> {
   const demo = Boolean(opts.demo);
-  if (!telegramConfigured(demo ? "demo" : "olx")) {
+  const mode = demo ? "demo" : "olx";
+  const target = opts.target === undefined ? resolveTelegramTarget(opts.db, mode, opts.secretCipher) : opts.target;
+  if (!target || !allowed(mode)) {
     return { ok: false, retryable: false, status: null, error: "Telegram не настроен", retryAfterMs: null };
   }
-  const token = process.env.TELEGRAM_BOT_TOKEN as string;
-  const chat = process.env.TELEGRAM_CHAT_ID as string;
+  const { token, chatId: chat } = target;
   const body = JSON.stringify({
     chat_id: chat,
     text: html,
@@ -93,7 +112,8 @@ export async function sendTelegramMessage(
       opts.signal.addEventListener("abort", onAbort, { once: true });
     }
     try {
-      const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      const res = await (opts.fetchImpl ?? fetch)(`https://api.telegram.org/bot${token}/sendMessage`, {
+        redirect: "error",
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
@@ -112,7 +132,7 @@ export async function sendTelegramMessage(
       if (raw) {
         try {
           const parsed = JSON.parse(raw) as { description?: unknown };
-          if (typeof parsed?.description === "string") description = parsed.description.slice(0, 200);
+          if (typeof parsed?.description === "string") description = sanitize(parsed.description, token);
         } catch {
           // не JSON
         }
@@ -131,8 +151,8 @@ export async function sendTelegramMessage(
       const error = description || `HTTP ${res.status}`;
       console.warn(`[telegram] отправка отклонена: HTTP ${res.status}${description ? ` — ${sanitize(description, token)}` : ""}`);
       return { ok: false, retryable, status: res.status, error: sanitize(error, token), retryAfterMs };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+    } catch {
+      const message = "ошибка соединения с Telegram";
       const aborted = controller.signal.aborted && !opts.signal?.aborted;
       console.warn("[telegram] сетевая ошибка:", sanitize(message, token));
       return {
@@ -150,8 +170,8 @@ export async function sendTelegramMessage(
   return { ok: false, retryable: true, status: null, error: "не удалось отправить сообщение", retryAfterMs: null };
 }
 
-export async function notifyTelegram(html: string, opts: { demo?: boolean } = {}): Promise<boolean> {
-  const result = await sendTelegramMessage(html, { demo: opts.demo, maxAttempts: 3 });
+export async function notifyTelegram(html: string, opts: Parameters<typeof sendTelegramMessage>[1] = {}): Promise<boolean> {
+  const result = await sendTelegramMessage(html, { ...opts, maxAttempts: 3 });
   return result.ok;
 }
 

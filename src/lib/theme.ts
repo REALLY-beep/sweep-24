@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { syncTelegramChrome } from "./telegram";
 
 export type Theme = "light" | "dark";
 
@@ -32,6 +33,7 @@ function applyTheme(theme: Theme): void {
   document.documentElement.dataset.theme = theme;
   document.documentElement.style.colorScheme = theme;
   document.querySelector('meta[name="theme-color"]')?.setAttribute("content", THEME_COLORS[theme]);
+  syncTelegramChrome();
 }
 
 export function initTheme(): void {

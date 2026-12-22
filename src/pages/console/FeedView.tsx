@@ -17,6 +17,7 @@ import { usePolling } from "../../lib/usePolling";
 import { useMediaQuery, useNow } from "../../lib/useNow";
 import { categoryLabel } from "../../lib/labels";
 import { openOlxListing } from "../../lib/olx";
+import { isTelegramMiniApp } from "../../lib/telegram";
 import { Led, RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
 import { Inspector } from "../../components/Inspector";
 
@@ -777,7 +778,7 @@ export function FeedView() {
                 <X size={13} aria-hidden="true" /> СБРОС
               </button>
             )}
-            {stats.data?.ingestMode === "demo" && (
+            {stats.data?.ingestMode === "demo" && !isTelegramMiniApp() && (
               <button
                 type="button"
                 className="btn btn--sm btn--ink toolbar__tick"

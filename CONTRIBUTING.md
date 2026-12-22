@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # 305 tests in 24 files (domain, ingest, API, query watch, runtime, notifications, capabilities, diagnostics/updates, scripts, desktop updater/helper); no live OLX access
+npm test           # offline Vitest suite (343 tests in 27 files on Windows); report the totals from your run
 npm run typecheck
 npm run build
 ```
@@ -42,6 +42,7 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - CLI scripts → `server/scripts/seed.test.ts`.
 
    Keep tests offline: no real OLX/Telegram requests, use temporary or in-memory databases and clean up environment variables (`SWEEP_DB`, `SWEEP_DEMO_DB`, `TELEGRAM_*`, etc.) in tests.
+   For Telegram changes, mock the Bot API, SDK and secret storage. Check local-only administration, pairing expiry, owner verification, transfer preview and mobile layout at 390 px. Never include credentials, init data or pairing links in fixtures, screenshots or logs.
 5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR. Changes in `desktop/main.cjs` and `desktop/preload.cjs` have no automated tests — smoke-test them in a packaged Windows build (background mode default-on with missing/invalid `desktop-settings.json` and respected `background:false`, close `×` and minimize `—` to tray, one-time hint with persisted `hintShown`, tray open/Exit, explicit exit bypassing hide, autostart, settings persisted in `desktop-settings.json`) and describe what you checked in the PR.
 6. If your change affects test counts, version references or features, update `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx` and `CHANGELOG.md`.
 7. Keep UI changes accessible: keyboard reachable, `aria-label`s on icon-only controls, no horizontal overflow at 390 px, check both light and dark themes.

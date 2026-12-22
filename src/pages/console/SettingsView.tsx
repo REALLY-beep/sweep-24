@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { BellRing, Check, Monitor, RefreshCw, Save, Send, TriangleAlert } from "lucide-react";
+import { BellRing, Check, Monitor, RefreshCw, Save, TriangleAlert } from "lucide-react";
+import { useOutletContext } from "react-router-dom";
+import type { TelegramConnectionDTO } from "../../../shared/telegram";
+import { TelegramConnect } from "../../components/TelegramConnect";
+import { isTelegramMiniApp } from "../../lib/telegram";
 import {
   NOTIFICATION_LIMITS,
   mergeNotificationSettings,
@@ -98,8 +102,20 @@ export function SettingsView() {
   const lastSyncedRef = useRef<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveNote, setSaveNote] = useState<{ type: "ok" | "err"; text: string } | null>(null);
-  const [testing, setTesting] = useState(false);
-  const [testNote, setTestNote] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const mini = isTelegramMiniApp();
+  const { telegram } = useOutletContext<{ telegram: ReturnType<typeof usePolling<TelegramConnectionDTO>> }>();
+  const connection = telegram.data;
+  const [demo, setDemo] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void api.stats(controller.signal).then(stats => setDemo(stats.ingestMode === "demo")).catch(() => {
+      // Не определяем режим по недоступности канала.
+    });
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    notifications.refresh();
+  }, [connection?.linked, notifications.refresh]);
 
   // Подтягиваем настройки с сервера, пока пользователь не начал их править.
   useEffect(() => {
@@ -157,20 +173,6 @@ export function SettingsView() {
     setForm(toForm(settings));
     setDirty(false);
     setSaveNote(null);
-  };
-
-  const sendTest = async () => {
-    setTesting(true);
-    setTestNote(null);
-    try {
-      await api.testNotification();
-      setTestNote({ type: "ok", text: "Тестовое сообщение отправлено в Telegram. Проверьте чат бота." });
-      notifications.refresh();
-    } catch (err) {
-      setTestNote({ type: "err", text: err instanceof Error ? err.message : "Не удалось отправить тестовое сообщение" });
-    } finally {
-      setTesting(false);
-    }
   };
 
   /* ─────────── Настольные настройки: фон и автозапуск ─────────── */
@@ -231,11 +233,13 @@ export function SettingsView() {
     }
   };
 
-  const activeChannel = Boolean(status?.enabled);
-  const channelLabel = !status
+  const activeChannel = Boolean(connection?.configured && connection.linked && status?.enabled);
+  const channelLabel = !status || !connection
     ? "—"
-    : !status.configured
+    : !connection.configured
       ? "Telegram не настроен"
+      : !connection.linked
+        ? "Ожидает входа"
       : !status.enabled
         ? "Уведомления выключены"
         : status.quietNow
@@ -303,15 +307,23 @@ export function SettingsView() {
                 {status.lastError && <span className="setstatus__err">Последняя ошибка: {status.lastError}</span>}
               </div>
 
+              {demo && !status.configured && (
+                <p className="setfield__hint">В демо-режиме отправка сообщений в Telegram по умолчанию отключена.</p>
+              )}
+              {connection?.configured && connection.linked && status.configured && !settings.enabled && (
+                <p className="setfield__hint">Бот подключён. Чтобы получать объявления, включите «Внешние уведомления» в разделе «Когда и как присылать» и сохраните изменения.</p>
+              )}
+              {telegram.error && <p role="alert" className="setfield__hint">{telegram.error}</p>}
+              {!mini && connection && <TelegramConnect
+                status={connection}
+                refresh={telegram.refresh}
+                dirty={dirty || saving}
+                onImport={() => {
+                  setSaveNote(null);
+                  notifications.refresh();
+                }}
+              />}
               <dl className="sourcelist setlist">
-                <div>
-                  <dt>Канал</dt>
-                  <dd>
-                    {status.configured
-                      ? "TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID заданы"
-                      : "Не заданы TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env"}
-                  </dd>
-                </div>
                 <div>
                   <dt>Режим</dt>
                   <dd>
@@ -343,28 +355,6 @@ export function SettingsView() {
                 </div>
               </dl>
 
-              <div className="setactions">
-                <button
-                  type="button"
-                  className="btn btn--outline btn--sm"
-                  onClick={() => void sendTest()}
-                  disabled={testing || !status.configured}
-                >
-                  {testing ? <span className="spinner spinner--sm" aria-hidden="true" /> : <Send size={13} aria-hidden="true" />}
-                  {testing ? "ОТПРАВЛЯЮ…" : "ОТПРАВИТЬ ТЕСТ"}
-                </button>
-                <span className="mono-note">
-                  {status.configured
-                    ? "Тестовое сообщение приходит в чат бота не чаще раза в 30 секунд."
-                    : "Чтобы подключить Telegram, укажите токен бота и ID чата в .env и перезапустите пульт."}
-                </span>
-              </div>
-              {testNote && (
-                <div className={cx("notice", testNote.type === "ok" ? "notice--ok" : "notice--err")} role="status">
-                  {testNote.type === "ok" ? <Check size={15} aria-hidden="true" /> : <TriangleAlert size={15} aria-hidden="true" />}
-                  <span>{testNote.text}</span>
-                </div>
-              )}
             </section>
 
             {/* ── Правила уведомлений ── */}
@@ -513,7 +503,7 @@ export function SettingsView() {
           </div>
 
           {/* ── Настольное приложение: фон и автозапуск ── */}
-          <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">
+          {!mini && <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">
             <Screw className="panel__screw panel__screw--tl" />
             <Screw className="panel__screw panel__screw--tr" />
             <Screw className="panel__screw panel__screw--bl" />
@@ -647,7 +637,7 @@ export function SettingsView() {
                 )}
               </>
             )}
-          </section>
+          </section>}
         </>
       )}
     </div>

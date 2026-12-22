@@ -47,7 +47,7 @@ const RISK_FLAGS = [
 ];
 
 export function ManualView() {
-  const { openOnboarding, openStatus } = useOutletContext<{ openOnboarding: () => void; openStatus?: () => void }>();
+  const { openOnboarding, openStatus } = useOutletContext<{ openOnboarding?: () => void; openStatus?: () => void }>();
   return (
     <div className="doc">
       <section className="panel panel--screws doc__hero">
@@ -365,10 +365,8 @@ export function ManualView() {
                 JSON-ленту OLX.kz. Чтобы включить демо-стенд, создайте файл <code>.env</code> в{" "}
                 <code>%APPDATA%\SWEEP 24</code> со строкой <code>INGEST_MODE=demo</code> — демо-данные будут храниться в
                 отдельной базе и не смешаются с реальными. Для веб-версии из исходников задайте{" "}
-                <code>INGEST_MODE=olx</code> в <code>.env</code> проекта. Уведомления в Telegram включаются переменными{" "}
-                <code>TELEGRAM_BOT_TOKEN</code> и <code>TELEGRAM_CHAT_ID</code> в <code>.env</code> (в настольном
-                приложении — в <code>%APPDATA%\SWEEP 24\.env</code>), после чего пульт нужно перезапустить; правила
-                доставки и тестовая отправка — в разделе «Настройки».
+                <code>INGEST_MODE=olx</code> в <code>.env</code> проекта. Для Telegram в настольном приложении
+                откройте «Настройки» → «Telegram и очередь» → «Зайти».
               </div>
             </div>
           </DocSection>
@@ -405,10 +403,17 @@ export function ManualView() {
           <DocSection id="notifications" index="07 / УВЕДОМЛЕНИЯ И ФОН" title="Telegram, очередь, тихие часы и фоновый режим">
             <p className="doc__p">
               Совпадение с активным поиском всегда появляется в пульте: колокольчик в ленте и запись в журнале сигналов
-              создаются независимо от внешних уведомлений. Telegram — необязательный канал: укажите{" "}
-              <code>TELEGRAM_BOT_TOKEN</code> и <code>TELEGRAM_CHAT_ID</code> в <code>.env</code> (в настольном
-              приложении — в <code>%APPDATA%\SWEEP 24\.env</code>) и перезапустите пульт. В демо-режиме отправка
-              дополнительно выключена, пока не задано <code>TELEGRAM_ALLOW_DEMO=1</code>.
+              создаются независимо от внешних уведомлений. Для Telegram нажмите «Зайти» в настройках на ПК.
+              Создайте персонального бота у @BotFather, один раз вставьте токен в пульт, нажмите «Сохранить и зайти»
+              и «Старт» в чате в течение 10 минут. После подключения нажмите «Проверить связь» и проверьте чат на телефоне.
+              В демо-режиме отправка по умолчанию выключена.
+              Официальный бот для входа без настройки требует отдельного сервера и пока только запланирован.
+            </p>
+            <p className="doc__p">
+              «Перенос данных» сохраняет поиски, правила уведомлений, избранное и статусы в JSON до 1 МиБ.
+              Перед импортом проверьте сводку. Для Mini App укажите публичный HTTPS-адрес пульта
+              через защищённый туннель или VPS и отправьте боту /app. В трее мониторинг продолжается.
+              Когда компьютер с пультом выключен, мониторинг и бот останавливаются.
             </p>
             <p className="doc__p">
               Внешние уведомления проходят через очередь в базе SQLite, поэтому переживают перезапуск и сбои сети. Один
@@ -449,7 +454,7 @@ export function ManualView() {
               </div>
             </div>
             <p className="doc__p">
-              В разделе «Настройки» есть кнопка тестовой отправки (не чаще раза в 30 секунд) и состояние канала:
+              В разделе «Настройки» есть кнопка «Проверить связь» (не чаще раза в 30 секунд) и состояние канала:
               очередь, отправленные за 24 часа, ошибки и последняя ошибка Telegram. Если Telegram не настроен или
               выключатель снят, новые внешние уведомления не ставятся в очередь, а сигналы в пульте продолжают
               появляться.
@@ -477,9 +482,8 @@ export function ManualView() {
               Внутри заложена нейтральная модель доступа <code>beta</code> / <code>free</code> / <code>pro</code> и
               реестр возможностей (контракт <code>shared/capabilities.ts</code>, маршрут <code>GET /api/access</code>).
               Она только описывает состав сборки: реализованные возможности, включая фоновую работу и трей, входят в
-              базовый набор, а будущие расширенные режимы (облачный мониторинг, синхронизация, официальный бот, Mini
-              App) помечены как запланированные и пока выключены в любом режиме. Оплаты, авторизации и принудительных
-              ограничений в v0.7 нет.
+              базовый набор. Персональный бот и Mini App доступны в версии 0.8. Облачный мониторинг,
+              синхронизация и официальный бот пока запланированы.
             </p>
             <div className="doc__callout">
               <Check size={16} aria-hidden="true" />
@@ -538,15 +542,15 @@ export function ManualView() {
                 <li>Доступ: нейтральная модель beta / free / pro и <code>GET /api/access</code></li>
                 <li>Фон: трей и автозапуск в настольном приложении; фон включён по умолчанию, «×» и «—» прячут окно в трей с разовой подсказкой</li>
                 <li>Интерфейс: обучение при первом запуске, поиск, фильтры и карточка лота</li>
-                <li>Тесты: 287 проверок (22 файла: домен, ingest, API, query-watch, уведомления, сервер, возможности, диагностика и обновления, обновлятор и PowerShell-помощник)</li>
+                <li>Telegram: персональный бот, Mini App и перенос данных через JSON</li>
               </ul>
             </div>
             <Link to="/console/watchlists" className="doc__toc-cta">
               Попробовать поиск <ArrowUpRight size={14} aria-hidden="true" />
             </Link>
-            <button type="button" className="doc__toc-cta doc__toc-cta--ghost" onClick={openOnboarding}>
+            {openOnboarding && <button type="button" className="doc__toc-cta doc__toc-cta--ghost" onClick={openOnboarding}>
               Пройти обучение заново <CircleHelp size={14} aria-hidden="true" />
-            </button>
+            </button>}
             {openStatus && (
               <button type="button" className="doc__toc-cta doc__toc-cta--ghost" onClick={openStatus}>
                 Статус работы и обновления <Info size={14} aria-hidden="true" />

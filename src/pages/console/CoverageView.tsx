@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Link } from "react-router-dom";
 import { Info, MapPin, Plus, RefreshCw, TriangleAlert } from "lucide-react";
 import { api } from "../../lib/api";
+import { isTelegramMiniApp } from "../../lib/telegram";
 import { cx, formatClock, formatNumber, formatTime, formatTimeSec, timeAgo } from "../../lib/format";
 import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
@@ -123,7 +124,7 @@ export function CoverageView() {
             <span className="covstat__note">
               {cov.lastSweepAt ? `${timeAgo(cov.lastSweepAt, now)} · следующий по расписанию` : "ещё не выполнялся"}
             </span>
-            {cov.mode === "demo" && (
+            {cov.mode === "demo" && !isTelegramMiniApp() && (
               <button type="button" className="btn btn--sm btn--ink covstat__btn" onClick={() => void manualSweep()} disabled={ticking}>
                 <Plus size={13} aria-hidden="true" /> {ticking ? "ОБХОД…" : "ВНЕПЛАНОВЫЙ ОБХОД"}
               </button>
@@ -196,7 +197,7 @@ export function CoverageView() {
                   ? `Бот подключён${cov.notificationsPending > 0 ? ` · в очереди ${cov.notificationsPending}` : ""}`
                   : cov.telegramConfigured
                     ? "Настроен, уведомления выключены"
-                    : "Не настроены (см. .env)"}
+                    : "Настройки на ПК → Telegram → Зайти"}
                 <Link to="/console/settings" className="setlink">
                   Настроить
                 </Link>

@@ -367,7 +367,8 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
             <dd className="specs__url">
               <span>{l.url}</span>
               {l.source === "olx" && (
-                <a href={l.url} target="_blank" rel="noreferrer noopener" aria-label="Открыть объявление на OLX">
+                <a href={l.url} target="_blank" rel="noreferrer noopener" aria-label="Открыть объявление на OLX"
+                  onClick={event => { event.preventDefault(); openOlxListing(l.url); }}>
                   <ExternalLink size={13} aria-hidden="true" />
                 </a>
               )}

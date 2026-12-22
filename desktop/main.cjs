@@ -11,7 +11,7 @@
  * внешние ссылки открываются только по allowlist (см. isAllowedExternalUrl).
  */
 
-const { app, BrowserWindow, Menu, Notification, Tray, nativeImage, dialog, shell, screen, net: electronNet, ipcMain } = require("electron");
+const { app, BrowserWindow, Menu, Notification, Tray, nativeImage, dialog, shell, screen, net: electronNet, ipcMain, safeStorage } = require("electron");
 const fs = require("node:fs");
 const http = require("node:http");
 const nodeNet = require("node:net");
@@ -482,10 +482,12 @@ function isAllowedExternalUrl(url) {
 
 function openExternal(url) {
   if (!isAllowedExternalUrl(url)) {
-    writeLog(`[desktop] openExternal: адрес отклонён allowlist: ${String(url).slice(0, 200)}`);
+    let origin = "неверный адрес";
+    try { origin = new URL(url).origin; } catch {}
+    writeLog(`[desktop] openExternal: адрес отклонён allowlist: ${origin}`);
     return;
   }
-  shell.openExternal(url).catch((err) => writeLog(`[desktop] openExternal: ${err.message}`));
+  shell.openExternal(url).catch(() => writeLog("[desktop] openExternal: не удалось открыть адрес"));
 }
 
 /* ─────────── Статус работы: автообновление и IPC ─────────── */
@@ -904,6 +906,15 @@ async function startDesktop() {
   writeLog(`[desktop] запуск ядра, порт ${port || "auto"}, данные: ${userData}`);
   const updateFetch = (input, init) => electronNet.fetch(input, init);
   radar = await startRadar({
+    secretCipher: {
+      encrypt(plain) {
+        if (!safeStorage.isEncryptionAvailable()) throw new Error("Хранилище недоступно");
+        return safeStorage.encryptString(plain).toString("base64");
+      },
+      decrypt(cipher) {
+        return safeStorage.decryptString(Buffer.from(cipher, "base64"));
+      }
+    },
     root: userData,
     envFile: path.join(userData, ".env"),
     distDir,

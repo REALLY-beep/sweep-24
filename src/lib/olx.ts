@@ -1,3 +1,5 @@
+import { openExternalUrl } from "./telegram";
+
 /**
  * Открытие объявлений OLX.kz во внешнем браузере.
  * В настольном приложении window.open перехватывает main-процесс и открывает ссылку
@@ -14,6 +16,6 @@ export function isOlxListingUrl(raw: string): boolean {
 
 export function openOlxListing(raw: string): boolean {
   if (!isOlxListingUrl(raw)) return false;
-  window.open(raw, "_blank", "noopener,noreferrer");
+  openExternalUrl(raw);
   return true;
 }

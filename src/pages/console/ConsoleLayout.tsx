@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { isTelegramMiniApp } from "../../lib/telegram";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { Activity, ArrowLeft, BellRing, CircleHelp, FileText, ListFilter, Map as MapIcon } from "lucide-react";
 import { api } from "../../lib/api";
@@ -53,10 +54,20 @@ const TITLES: Record<string, { index: string; title: string; sub: string }> = {
 export function ConsoleLayout() {
   const location = useLocation();
   const now = useNow(1000);
-  const [tourOpen, setTourOpen] = useState(() => !hasSeenOnboarding());
+  const mini = isTelegramMiniApp();
+  const [tourOpen, setTourOpen] = useState(() => !mini && !hasSeenOnboarding());
   const [statusOpen, setStatusOpen] = useState(false);
   const desktop = useDesktopUpdater();
   const statsPoll = usePolling(api.stats, 6000, []);
+  const [pairing, setPairing] = useState(false);
+  const telegram = usePolling(api.telegramStatus, pairing ? 3500 : 12000);
+  useEffect(() => {
+    setPairing(Boolean(telegram.data?.pairing));
+  }, [telegram.data]);
+  useEffect(() => {
+    window.addEventListener("focus", telegram.refresh);
+    return () => window.removeEventListener("focus", telegram.refresh);
+  }, [telegram.refresh]);
   const watchlistsPoll = usePolling(api.watchlists, 9000, []);
   const coveragePoll = usePolling(api.coverage, 12000, []);
   const { data: stats, error: statsError, lastSuccessAt: statsAt } = statsPoll;
@@ -69,13 +80,10 @@ export function ConsoleLayout() {
   const wlCount = watchlists?.items.filter((w) => w.active).length ?? 0;
   const pendingCount = stats?.notificationsPending ?? 0;
   const ingestMode = stats?.ingestMode;
-  const telegramLabel = stats
-    ? stats.telegram
-      ? "ВКЛЮЧЁН"
-      : stats.telegramConfigured
-        ? "ВЫКЛЮЧЕН"
-        : "НЕ НАСТРОЕН"
-    : "—";
+  const telegramLabel = !telegram.data || !stats ? "—"
+    : !telegram.data.configured ? "НЕ НАСТРОЕН"
+    : !telegram.data.linked ? "ОЖИДАЕТ ВХОДА"
+    : stats.telegram ? "ПОДКЛЮЧЁН" : "ВЫКЛЮЧЕН";
 
   // Связь с API и состояние ingest — разные вещи: API может отвечать, пока источник
   // блокирует запросы, и наоборот. Показываем их отдельно и не держим «В ЭФИРЕ» при сбоях.
@@ -143,8 +151,17 @@ export function ConsoleLayout() {
           : null;
 
   return (
-    <div className="console">
-      <aside className="sidebar">
+    <div className={cx("console", mini && "console--mini")}>
+      {mini ? (
+        <nav className="mini-nav" aria-label="Разделы пульта">
+          {NAV.map(n => (
+            <NavLink key={n.to} to={n.to} end={n.end}>
+              <n.icon size={19} aria-hidden="true" />
+              {n.key === "watchlists" ? "Поиски" : n.label}
+            </NavLink>
+          ))}
+        </nav>
+      ) : <aside className="sidebar">
         <div className="sidebar__brand">
           <Brand to="/" />
         </div>
@@ -244,7 +261,7 @@ export function ConsoleLayout() {
         <Link to="/" className="sidebar__back">
           <ArrowLeft size={13} aria-hidden="true" /> НА ГЛАВНУЮ
         </Link>
-      </aside>
+      </aside>}
 
       <div className="console-main">
         <header className="topbar">
@@ -253,11 +270,11 @@ export function ConsoleLayout() {
               <span className="mono-label topbar__index">{meta.index}</span>
               <BetaBadge size="sm" />
             </span>
-            <h1>{meta.title}</h1>
+            <h1>{mini && key === "settings" ? "Уведомления" : meta.title}</h1>
             <p className="topbar__sub">{meta.sub}</p>
           </div>
           <div className="topbar__status">
-            <button
+            {!mini && <button
               type="button"
               className="topbar__statusbtn"
               onClick={() => setStatusOpen(true)}
@@ -270,9 +287,9 @@ export function ConsoleLayout() {
                 <span className="topbar__statusbtn-live">{headerChip.text}</span>
               </span>
               {updateBadge && <span className="topbar__statusbtn-dot" aria-hidden="true" />}
-            </button>
+            </button>}
             <ThemeToggle className="topbar__theme" />
-            <button
+            {!mini && <button
               type="button"
               className="topbar__help"
               onClick={() => setTourOpen(true)}
@@ -281,7 +298,7 @@ export function ConsoleLayout() {
             >
               <CircleHelp size={15} aria-hidden="true" />
               <span>ОБУЧЕНИЕ</span>
-            </button>
+            </button>}
             <div className="topbar__chip topbar__chip--clock">
               <span>{formatClock(now)}</span>
               <small>{formatDate(now)}</small>
@@ -290,7 +307,11 @@ export function ConsoleLayout() {
         </header>
 
         <main className="console-content">
-          <Outlet context={{ openOnboarding: () => setTourOpen(true), openStatus: () => setStatusOpen(true) }} />
+          <Outlet context={{
+            telegram,
+            openOnboarding: mini ? undefined : () => setTourOpen(true),
+            openStatus: mini ? undefined : () => setStatusOpen(true)
+          }} />
         </main>
 
         <footer className="console-foot mono-label">
@@ -309,8 +330,8 @@ export function ConsoleLayout() {
         </footer>
       </div>
 
-      <Onboarding open={tourOpen} ingestMode={ingestMode} onClose={() => setTourOpen(false)} />
-      <StatusModal open={statusOpen} onClose={() => setStatusOpen(false)} desktop={desktop} />
+      {!mini && <Onboarding open={tourOpen} ingestMode={ingestMode} onClose={() => setTourOpen(false)} />}
+      {!mini && <StatusModal open={statusOpen} onClose={() => setStatusOpen(false)} desktop={desktop} />}
     </div>
   );
 }

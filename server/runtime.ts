@@ -3,6 +3,8 @@ import path from "node:path";
 import type { AddressInfo } from "node:net";
 import fastifyStatic from "@fastify/static";
 import { buildApp } from "./app";
+import { createTelegramBot } from "./services/telegramBot";
+import type { SecretCipher } from "./services/telegramConnection";
 import { getMeta, openDb, setMeta, withTransaction, type Db } from "./db";
 import {
   DB_MODE_META_KEY,
@@ -51,6 +53,8 @@ export function formatUrlHost(host: string): string {
 }
 
 export interface StartRadarOptions {
+  secretCipher?: SecretCipher;
+  telegramFetchImpl?: typeof fetch;
   /** Папка с .env и data/ по умолчанию (для настольного приложения — userData) */
   root?: string;
   /** Готовая сборка фронтенда; null — не раздавать статику */
@@ -385,7 +389,20 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
 
   const olxAdapter = mode === "olx" ? new OlxKzAdapter({ fetchImpl: opts.fetchImpl }) : null;
 
+  let bot: ReturnType<typeof createTelegramBot> | undefined;
+  let generation = 0;
+  const restartBot = async () => {
+    const current = ++generation;
+    bot?.stop();
+    await bot?.whenIdle();
+    if (closed || current !== generation) return;
+    bot = createTelegramBot(db, { mode, log, secretCipher: opts.secretCipher, fetchImpl: opts.telegramFetchImpl });
+    bot.start();
+  };
   const app = buildApp({
+    secretCipher: opts.secretCipher,
+    telegramFetchImpl: opts.telegramFetchImpl,
+    onTelegramConfigChanged: restartBot,
     db,
     mode,
     demoIngestAllowed,
@@ -525,7 +542,9 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   const close = async () => {
     if (closed) return;
     closed = true;
+    bot?.stop();
     notifications?.stop();
+    await bot?.whenIdle();
     await notifications?.whenIdle();
     notifications = null;
     await stopIngest();
@@ -552,6 +571,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   // Сначала начинаем слушать порт, и только потом запускаем конвейер ingest.
   // Если запуск конвейера не удался, корректно закрываем ядро и базу.
   try {
+    await restartBot();
     startIngest();
   } catch (err) {
     await close();
@@ -559,7 +579,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   }
   // Очередь уведомлений живёт отдельно от ingest: она дочитывает накопленные
   // сигналы даже после остановки сбора, но останавливается до закрытия базы.
-  notifications = createNotificationDispatcher(db, { mode, log });
+  notifications = createNotificationDispatcher(db, { mode, log, secretCipher: opts.secretCipher, fetchImpl: opts.telegramFetchImpl });
   notifications.start();
   log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
 

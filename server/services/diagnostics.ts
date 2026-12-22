@@ -253,7 +253,7 @@ export function getDiagnostics(db: Db, opts: DiagnosticsOptions): DiagnosticsDTO
       title: "Telegram-уведомления",
       status: "info",
       summary: "Не подключён — сигналы только в пульте",
-      detail: "Это необязательно: уведомления включаются переменными TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env."
+      detail: "На ПК откройте «Настройки» → «Telegram» и нажмите «Зайти», чтобы подключить персонального бота."
     });
   } else if (!ns.enabled) {
     checks.push({

@@ -740,6 +740,9 @@ export function StatusModal({
                           <span className="status__checksummary">{check.summary}</span>
                         </div>
                         {check.detail && <p className="status__checkdetail">{check.detail}</p>}
+                        {check.id === "telegram" && <p className="status__checkdetail">
+                          В трее мониторинг продолжается. При выключенном ПК локальный бот и мониторинг недоступны.
+                        </p>}
                       </div>
                     </li>
                   );

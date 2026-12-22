@@ -5,6 +5,23 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] — 2026-12-22
+
+### Added
+
+- Personal Telegram bot setup in desktop Settings with a one-time BotFather token entry, encrypted storage, expiring chat pairing, delivery check and disconnect controls.
+- Step-by-step onboarding inside the «Зайти» wizard: create a bot in @BotFather, paste the token once, confirm sign-in in Telegram. The flow explains the 10-minute single-use link, shows an explicit expired-link state with a new-link button, and adds a reminder on getting notifications on the phone (notification permissions, external delivery toggle, instant vs digest, tray vs powered-off PC).
+- Human-readable error messages for saving a token, creating a link, decryption failures, polling 401/409/429 and network errors, cooldown between test messages, and an expired Mini App session. Polling errors are shown separately from transient action notes.
+- Optional Mini App setup explanation: the bot and notifications work without it; a public HTTPS address is required to open the console inside Telegram, and `/app` opens it later.
+- Bot commands for searches, alerts, favorites and notification controls. JSON transfer with preview and explicit confirmation (1 MiB limit).
+- Telegram Mini App with mobile navigation and owner verification over public HTTPS. Telegram administration stays local. The hosted official bot is still planned.
+- Tests for the new Telegram integration: `src/lib/telegramFeedback.test.ts` (15), `src/components/TelegramConnect.test.ts` (6) and `server/app.telegram.test.ts` (17). The suite is now **343 tests in 27 files**.
+
+### Changed
+
+- The existing environment-based notification channel remains available for compatibility. Desktop monitoring continues in the tray and stops when the host is off.
+- Version bumped to 0.8.2 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.8.2-win32-x64.zip`.
+
 ## [0.7.4] — 2026-12-19
 
 ### Fixed

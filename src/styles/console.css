@@ -4542,3 +4542,69 @@
     display: none;
   }
 }
+
+.tg-connect {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px 0;
+  border: 0;
+  border-bottom: 1px solid var(--ink);
+  overflow-wrap: anywhere;
+}
+.tg-connect .setactions { margin-top: 0; }
+.tg-connect__steps {
+  margin: 6px 0;
+  padding-left: 1.6em;
+  list-style: decimal;
+  font-size: 12px;
+}
+.tg-connect__steps li + li { margin-top: 8px; }
+.tg-connect__steps li::marker { font: 600 12px var(--font-mono); }
+.tg-connect__steps .btn { display: block; margin-top: 6px; max-width: 100%; white-space: normal; }
+.tg-connect [role="alert"] { color: var(--error-text); }
+.tg-connect input { max-width: 100%; min-width: 0; }
+.tg-connect details .setfield { margin-top: 10px; }
+.tg-connect summary, .tg-remove {
+  cursor: pointer;
+  font: 600 12px var(--font-mono);
+}
+.tg-remove { justify-self: start; color: var(--error-text); text-decoration: underline; }
+.console.console--mini {
+  --bottom: max(env(safe-area-inset-bottom), var(--tg-safe-area-inset-bottom, 0px));
+  display: block;
+  padding: calc(var(--tg-content-safe-area-inset-top, 0px) + max(env(safe-area-inset-top), var(--tg-safe-area-inset-top, 0px)))
+    env(safe-area-inset-right) calc(70px + var(--bottom)) env(safe-area-inset-left);
+  overflow-x: clip;
+}
+.console--mini .console-main { min-height: 0; }
+.console--mini .topbar { align-items: center; flex-wrap: nowrap; padding: 12px 14px; }
+.console--mini .topbar h1 { margin: 0; font-size: 20px; }
+.console--mini .topbar .kicker-row,
+.console--mini .topbar__chip,
+.console--mini .topbar__sub,
+.console--mini .console-foot { display: none; }
+.console--mini .console-content { padding: 12px; min-width: 0; overflow-wrap: anywhere; }
+.console--mini .panel__head { flex-wrap: wrap; }
+.mini-nav {
+  position: fixed;
+  z-index: 20;
+  inset: auto 0 0;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  padding: 0 env(safe-area-inset-right) var(--bottom) env(safe-area-inset-left);
+  background: var(--panel-hi);
+  border-top: 1px solid var(--ink);
+}
+.mini-nav a {
+  display: grid;
+  place-items: center;
+  gap: 4px;
+  padding: 9px 0;
+  color: var(--ink-soft);
+  font-size: clamp(10px, 2.8vw, 12px);
+  font-weight: 600;
+}
+.mini-nav a[aria-current="page"] { background: var(--ink); color: var(--paper); }

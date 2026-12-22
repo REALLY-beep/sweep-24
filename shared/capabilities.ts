@@ -32,6 +32,7 @@ export type CapabilityId =
   | "cloud.monitoring"
   | "cloud.sync"
   | "bot.official"
+  | "bot.personal"
   | "mini-app";
 
 export interface CapabilityDefinition {
@@ -178,10 +179,16 @@ export const CAPABILITIES: readonly CapabilityDefinition[] = [
     stage: "planned"
   },
   {
+    id: "bot.personal",
+    title: "Персональный Telegram-бот",
+    description: "Привязка личного чата, команды и перенос данных.",
+    stage: "implemented"
+  },
+  {
     id: "mini-app",
     title: "Мини-приложение",
     description: "Полноценный интерфейс в Mini App.",
-    stage: "planned"
+    stage: "implemented"
   }
 ];
 

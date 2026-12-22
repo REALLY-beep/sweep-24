@@ -1,5 +1,12 @@
 import Fastify, { type FastifyInstance } from "fastify";
-import type { Db } from "./db";
+import { getMeta, type Db } from "./db";
+import { installApiAuth, isDirectLocalRequest } from "./apiAuth";
+import { TELEGRAM_META, TELEGRAM_TRANSFER_MAX_BYTES } from "../shared/telegram";
+import {
+  configureTelegramBot, createTelegramLink, disconnectTelegram, getTelegramStatus, registerTelegramCipher,
+  removeTelegramConfiguration, setTelegramMiniAppUrl, type SecretCipher
+} from "./services/telegramConnection";
+import { exportTelegramTransfer, importTelegramTransfer, previewTelegramTransfer, TRANSFER_FILENAME } from "./services/telegramTransfer";
 import { CITIES, MODELS } from "./domain/ontology";
 import { parseQuery } from "./domain/normalize";
 import { CONFIDENCE_LABELS, VERDICT_LABELS } from "./domain/valuation";
@@ -42,6 +49,9 @@ export interface QueryCheckHookResult {
 }
 
 export interface AppOptions {
+  secretCipher?: SecretCipher;
+  telegramFetchImpl?: typeof fetch;
+  onTelegramConfigChanged?: () => void | Promise<void>;
   db: Db;
   mode: "demo" | "olx";
   /**
@@ -100,7 +110,7 @@ type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
 /** CSP для HTML-ответов; совпадает с мета-тегом, который Vite добавляет в production-сборку. */
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
-  "script-src 'self'",
+  "script-src 'self' https://telegram.org",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self' data:",
@@ -171,6 +181,8 @@ function parseId(raw: unknown): number | null {
 export function buildApp(opts: AppOptions): FastifyInstance {
   const { db, mode } = opts;
   const app = Fastify({ logger: false, bodyLimit: 64 * 1024 });
+  registerTelegramCipher(db, opts.secretCipher);
+  installApiAuth(app, db, opts.secretCipher, opts.now);
   const version = opts.version ?? rootPkg.version;
   const access = getAccessState({ level: opts.accessLevel, channel: opts.channel, version });
   const startedAt = opts.startedAt ?? Date.now();
@@ -180,16 +192,84 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     now: opts.now
   });
 
-  app.addHook("onSend", async (_req, reply, payload) => {
+  app.addHook("onSend", async (req, reply, payload) => {
     reply.header("X-Content-Type-Options", "nosniff");
     reply.header("X-Frame-Options", "DENY");
     reply.header("Referrer-Policy", "no-referrer");
     const contentType = String(reply.getHeader("content-type") ?? "");
     if (contentType.includes("text/html")) {
-      reply.header("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+      // Telegram Web открывает Mini App во фрейме; локальный пульт по-прежнему запрещает встраивание.
+      const mini = !isDirectLocalRequest(req) && !!getMeta(db, TELEGRAM_META.mini);
+      if (mini) reply.removeHeader("X-Frame-Options");
+      reply.header("Content-Security-Policy", mini
+        ? CONTENT_SECURITY_POLICY.replace("frame-ancestors 'none'", "frame-ancestors https://web.telegram.org")
+        : CONTENT_SECURITY_POLICY);
     }
     return payload;
   });
+
+  app.register(async telegram => {
+    const config = { secretCipher: opts.secretCipher, fetchImpl: opts.telegramFetchImpl, now: opts.now };
+    const status = () => getTelegramStatus(db, opts.secretCipher, opts.now?.());
+    const changed = async () => {
+      await opts.onTelegramConfigChanged?.();
+      return status();
+    };
+    function field(body: unknown, name: string) {
+      if (!body || typeof body !== "object" || Array.isArray(body) ||
+          Object.keys(body).length !== 1 || !Object.hasOwn(body, name)) throw new Error();
+      return (body as Record<string, unknown>)[name];
+    }
+    function empty(body: unknown) {
+      if (body !== undefined && (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length)) {
+        throw new Error();
+      }
+    }
+    // Ошибка парсинга JSON может содержать фрагмент введённого токена.
+    telegram.setErrorHandler((error, _req, reply) => {
+      const large = error instanceof Error && "statusCode" in error && error.statusCode === 413;
+      reply.code(large ? 413 : 400).send({ error: large ? "Файл больше 1 МиБ" : "Не удалось выполнить запрос Telegram" });
+    });
+    telegram.get("/status", async () => status());
+    telegram.post("/configure", async (req, reply) => {
+      const token = field(req.body, "token");
+      if (typeof token !== "string") throw new Error();
+      try {
+        await configureTelegramBot(db, token, config);
+      } catch {
+        return reply.code(400).send({ error: "Проверьте токен, доступ к Telegram и защищённому хранилищу" });
+      }
+      return changed();
+    });
+    telegram.post("/link", async req => {
+      empty(req.body);
+      return createTelegramLink(db, config);
+    });
+    telegram.post("/disconnect", async req => {
+      empty(req.body);
+      disconnectTelegram(db, mode);
+      return changed();
+    });
+    telegram.delete("/configuration", async req => {
+      empty(req.body);
+      removeTelegramConfiguration(db);
+      return changed();
+    });
+    telegram.patch("/mini-app", async req => {
+      const url = field(req.body, "url");
+      if (url !== null && typeof url !== "string") throw new Error();
+      setTelegramMiniAppUrl(db, url);
+      return status();
+    });
+    telegram.get("/export", async (_req, reply) => {
+      const file = exportTelegramTransfer(db, mode, opts.now?.());
+      reply.header("Content-Disposition", `attachment; filename="${TRANSFER_FILENAME}"`);
+      return file;
+    });
+    const limit = { bodyLimit: TELEGRAM_TRANSFER_MAX_BYTES };
+    telegram.post("/import/preview", limit, async req => previewTelegramTransfer(db, req.body, mode));
+    telegram.post("/import", limit, async req => importTelegramTransfer(db, req.body, mode, opts.now?.()));
+  }, { prefix: "/api/telegram" });
 
   app.get("/api/health", async () => ({ ok: true, mode, now: Date.now() }));
 
@@ -495,7 +575,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (req.body && Object.keys(req.body).length > 0) {
       return reply.code(400).send({ error: "Тело запроса должно быть пустым" });
     }
-    const res = await sendTestNotification(db, mode, opts.now?.() ?? Date.now());
+    const res = await sendTestNotification(db, mode, opts.now?.() ?? Date.now(), opts.secretCipher, opts.telegramFetchImpl);
     if (!res.ok) return reply.code(res.status).send({ error: res.error });
     return { ok: true };
   });

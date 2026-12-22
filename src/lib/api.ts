@@ -14,6 +14,16 @@ import type {
   WebUpdateStatusDTO
 } from "../../shared/types";
 import type { NotificationSettingsPatch, NotificationStateDTO } from "../../shared/notifications";
+import type { TelegramConnectionDTO, TelegramLinkDTO, TelegramTransferFile } from "../../shared/telegram";
+import { getTelegramInitData } from "./telegram";
+import { telegramErrorMessage } from "./telegramFeedback";
+
+export interface TransferReport {
+  watchlistsAdded: number;
+  watchlistsSkipped: number;
+  listingStatesApplied: number;
+  listingStatesSkipped: number;
+}
 
 export interface MetaDTO {
   mode: "demo" | "olx";
@@ -29,6 +39,9 @@ const NETWORK_ERROR_TEXT = "Нет связи с API. Запустите npm run
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json" };
+  const initData = getTelegramInitData();
+  const networkError = initData ? telegramErrorMessage("mini") : NETWORK_ERROR_TEXT;
+  if (initData) headers["X-Telegram-Init-Data"] = initData;
   if (init?.body) headers["content-type"] = "application/json";
 
   // Внешний AbortSignal (от usePolling при размонтировании/смене зависимостей) и таймаут
@@ -47,12 +60,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       res = await fetch(`/api${path}`, {
         ...init,
+        redirect: "error",
         signal: controller.signal,
         headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) }
       });
     } catch (e) {
       if (external?.aborted) throw e;
-      throw new Error(NETWORK_ERROR_TEXT);
+      throw new Error(networkError);
     }
     if (!res.ok) {
       let message = `HTTP ${res.status}`;
@@ -63,13 +77,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         // Внешняя отмена во время чтения тела ошибки не должна превращаться в HTTP-ошибку
         if (external?.aborted) throw e;
       }
-      throw new Error(message);
+      throw new Error(initData && res.status === 401 ? telegramErrorMessage("mini", 401) : message);
     }
     try {
       return (await res.json()) as T;
     } catch (e) {
       if (external?.aborted) throw e;
-      throw new Error(NETWORK_ERROR_TEXT);
+      throw new Error(networkError);
     }
   } finally {
     window.clearTimeout(timeout);
@@ -101,6 +115,26 @@ function buildListingQuery(p: ListingSearch): string {
 }
 
 export const api = {
+  telegramStatus: (signal?: AbortSignal) => request<TelegramConnectionDTO>("/telegram/status", { signal }),
+  telegramConfigure: (token: string) =>
+    request<TelegramConnectionDTO>("/telegram/configure", { method: "POST", body: JSON.stringify({ token }) }),
+  telegramLink: () => request<TelegramLinkDTO>("/telegram/link", { method: "POST" }),
+  telegramDisconnect: () => request<TelegramConnectionDTO>("/telegram/disconnect", { method: "POST" }),
+  telegramRemoveConfiguration: () => request<TelegramConnectionDTO>("/telegram/configuration", { method: "DELETE" }),
+  telegramMiniApp: (url: string | null) =>
+    request<TelegramConnectionDTO>("/telegram/mini-app", { method: "PATCH", body: JSON.stringify({ url }) }),
+  telegramExport: async () => {
+    const file = await request<TelegramTransferFile>("/telegram/export");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(file)], { type: "application/json" }));
+    link.download = "sweep-transfer-v1.json";
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  },
+  telegramImportPreview: (file: TelegramTransferFile) =>
+    request<TransferReport>("/telegram/import/preview", { method: "POST", body: JSON.stringify(file) }),
+  telegramImport: (file: TelegramTransferFile) =>
+    request<TransferReport>("/telegram/import", { method: "POST", body: JSON.stringify(file) }),
   stats: (signal?: AbortSignal) => request<StatsDTO>("/stats", { signal }),
   meta: (signal?: AbortSignal) => request<MetaDTO>("/meta", { signal }),
   listings: (params: ListingSearch = {}, signal?: AbortSignal) => {

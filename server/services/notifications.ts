@@ -20,10 +20,11 @@ import {
   formatDigestLine,
   formatTestMessage,
   sendTelegramMessage,
-  telegramConfigured,
+  resolveTelegramTarget,
   type TelegramMode,
   type TelegramSendResult
 } from "../domain/telegram";
+import type { SecretCipher } from "./telegramConnection";
 
 const DAY = 24 * 3600 * 1000;
 
@@ -91,7 +92,8 @@ export function patchNotificationSettings(
 export function getNotificationStatus(
   db: Db,
   mode: TelegramMode,
-  now: number = Date.now()
+  now: number = Date.now(),
+  secretCipher?: SecretCipher
 ): NotificationStatusDTO {
   const settings = getNotificationSettings(db);
   const count = (sql: string, ...args: (string | number)[]): number =>
@@ -108,7 +110,7 @@ export function getNotificationStatus(
   const lastError = db
     .prepare("SELECT error FROM notifications WHERE error IS NOT NULL ORDER BY id DESC LIMIT 1")
     .get() as { error: string } | undefined;
-  const configured = telegramConfigured(mode);
+  const configured = !!resolveTelegramTarget(db, mode, secretCipher);
   return {
     configured,
     enabled: settings.enabled && configured,
@@ -156,13 +158,14 @@ export function enqueueListingNotification(
   db: Db,
   listing: ListingNotificationSnapshot,
   watchlistIds: number[],
-  now: number = Date.now()
+  now: number = Date.now(),
+  secretCipher?: SecretCipher
 ): boolean {
   if (watchlistIds.length === 0) return false;
   const settings = getNotificationSettings(db);
   if (!settings.enabled) return false;
   const demo = listing.source === "demo";
-  if (!telegramConfigured(demo ? "demo" : "olx")) return false;
+  if (!resolveTelegramTarget(db, demo ? "demo" : "olx", secretCipher)) return false;
   if (!passesDiscountThreshold(listing.discountPct, settings.minDiscountPct, listing.verdict)) return false;
 
   const placeholders = watchlistIds.map(() => "?").join(",");
@@ -249,6 +252,8 @@ function buildDigestMessage(rows: NotificationRow[], demo: boolean, remaining: n
 }
 
 export interface NotificationDispatcherOptions {
+  secretCipher?: SecretCipher;
+  fetchImpl?: typeof fetch;
   mode: TelegramMode;
   intervalMs?: number;
   now?: () => number;
@@ -281,7 +286,7 @@ function markSent(db: Db, ids: number[], now: number): void {
   const placeholders = ids.map(() => "?").join(",");
   db.prepare(
     `UPDATE notifications SET status = 'sent', sent_at = ?, error = NULL, attempts = attempts + 1
-     WHERE id IN (${placeholders})`
+     WHERE status = 'pending' AND id IN (${placeholders})`
   ).run(now, ...ids);
 }
 
@@ -292,14 +297,14 @@ function markFailed(db: Db, rows: NotificationRow[], result: TelegramSendResult,
     const exhausted = attempts >= NOTIFICATION_LIMITS.maxAttempts;
     if (permanent || exhausted) {
       db.prepare(
-        "UPDATE notifications SET status = 'failed', attempts = ?, error = ?, next_attempt_at = ? WHERE id = ?"
+        "UPDATE notifications SET status = 'failed', attempts = ?, error = ?, next_attempt_at = ? WHERE status = 'pending' AND id = ?"
       ).run(attempts, result.error ?? "ошибка отправки", now, row.id);
       continue;
     }
     const baseDelay =
       NOTIFICATION_RETRY_DELAYS_MS[Math.min(attempts - 1, NOTIFICATION_RETRY_DELAYS_MS.length - 1)] ?? 180 * 60_000;
     const delay = Math.max(baseDelay, result.retryAfterMs ?? 0);
-    db.prepare("UPDATE notifications SET attempts = ?, error = ?, next_attempt_at = ? WHERE id = ?").run(
+    db.prepare("UPDATE notifications SET attempts = ?, error = ?, next_attempt_at = ? WHERE status = 'pending' AND id = ?").run(
       attempts,
       result.error ?? "ошибка отправки",
       now + delay,
@@ -336,7 +341,8 @@ export function createNotificationDispatcher(
   const send =
     opts.send ??
     ((html: string, sendOpts: { demo: boolean; signal?: AbortSignal }) =>
-      sendTelegramMessage(html, { demo: sendOpts.demo, maxAttempts: 1, signal: sendOpts.signal }));
+      sendTelegramMessage(html, { db, secretCipher: opts.secretCipher, fetchImpl: opts.fetchImpl,
+        demo: sendOpts.demo, maxAttempts: 1, signal: sendOpts.signal }));
 
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -351,7 +357,7 @@ export function createNotificationDispatcher(
 
     const settings = getNotificationSettings(db);
     if (!settings.enabled) return;
-    if (!telegramConfigured(mode)) return;
+    if (!resolveTelegramTarget(db, mode, opts.secretCipher)) return;
     if (isQuietHours(settings.quietHours, now)) return;
 
     if (settings.mode === "digest") {
@@ -380,6 +386,7 @@ export function createNotificationDispatcher(
     const due = selectDue(db, now, 3);
     for (const row of due) {
       if (stopped || signal.aborted) return;
+      if (!db.prepare("SELECT 1 FROM notifications WHERE id=? AND status='pending'").get(row.id)) continue;
       const result = await send(row.text, { demo: mode === "demo", signal });
       if (stopped || signal.aborted) return;
       if (result.ok) {
@@ -466,10 +473,13 @@ const lastTestAt = new WeakMap<Db, Partial<Record<TelegramMode, number>>>();
 export async function sendTestNotification(
   db: Db,
   mode: TelegramMode,
-  now: number = Date.now()
+  now: number = Date.now(),
+  secretCipher?: SecretCipher,
+  fetchImpl?: typeof fetch
 ): Promise<{ ok: true } | { ok: false; status: 409 | 429 | 502; error: string }> {
-  if (!telegramConfigured(mode)) {
-    return { ok: false, status: 409, error: "Telegram не настроен: заполните TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID" };
+  const target = resolveTelegramTarget(db, mode, secretCipher);
+  if (!target) {
+    return { ok: false, status: 409, error: "Telegram не настроен" };
   }
   const previous = lastTestAt.get(db)?.[mode] ?? 0;
   if (previous > 0 && now - previous < NOTIFICATION_LIMITS.testCooldownMs) {
@@ -481,6 +491,7 @@ export async function sendTestNotification(
   lastTestAt.set(db, perDb);
 
   const result = await sendTelegramMessage(formatTestMessage({ demo: mode === "demo" }), {
+    target, fetchImpl,
     demo: mode === "demo",
     maxAttempts: 1
   });

@@ -10,7 +10,7 @@ const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url
 /** Политика CSP для собранного интерфейса (дублируется заголовком в Fastify). */
 export const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
-  "script-src 'self'",
+  "script-src 'self' https://telegram.org",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data:",
   "font-src 'self' data:",
