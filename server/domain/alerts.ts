@@ -5,6 +5,7 @@ import type { ParsedQuery } from "./normalize";
 
 export interface WatchlistRow {
   id: number;
+  user_id: string;
   query: string;
   parsed_json: string;
   active: number;
@@ -32,6 +33,7 @@ export function matchAndAlert(
       : db.prepare("SELECT * FROM watchlists WHERE active = 1").all()
   ) as unknown as WatchlistRow[];
   const hit: number[] = [];
+  const hitsByUser = new Map<string, number[]>();
   for (const w of rows) {
     let parsed: ParsedQuery;
     try {
@@ -46,6 +48,9 @@ export function matchAndAlert(
     if (Number(res.changes) > 0) {
       db.prepare("UPDATE watchlists SET matches_total = matches_total + 1 WHERE id = ?").run(w.id);
       hit.push(w.id);
+      const ids = hitsByUser.get(w.user_id) ?? [];
+      ids.push(w.id);
+      hitsByUser.set(w.user_id, ids);
     }
   }
 
@@ -65,7 +70,8 @@ export function matchAndAlert(
           source: string;
         }
       | undefined;
-    if (row) {
+    if (!row) return hit;
+    for (const [userId, ids] of hitsByUser) {
       try {
         enqueueListingNotification(
           db,
@@ -80,8 +86,10 @@ export function matchAndAlert(
             url: row.url,
             source: row.source
           },
-          hit,
-          createdAt
+          ids,
+          createdAt,
+          undefined,
+          userId
         );
       } catch (err) {
         // Сбой очереди не должен отменять уже созданные in-app алерты и запись лота.

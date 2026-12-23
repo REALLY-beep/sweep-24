@@ -63,6 +63,13 @@ function keywordPresent(keyword: string, haystackNorm: string, haystackTokens: s
   return haystackTokens.some((t) => fuzzyTokenEquals(t, kw));
 }
 
+function normalizePlayStation(text: string): string {
+  return text.replace(
+    /(^|[^a-zа-я0-9])(?:play\s*station|ps|пс|плейсте[й]?ш[еи]?н)\s*[- ]?\s*([45])(?=$|[^0-9])/gi,
+    "$1playstation $2"
+  );
+}
+
 /** Проверяет, попадает ли объявление под сохранённый поиск */
 export function matchListing(filter: ParsedQuery, listing: MatchableListing): boolean {
   if (filter.models.length > 0 && (!listing.modelKey || !filter.models.includes(listing.modelKey))) {
@@ -88,9 +95,12 @@ export function matchListing(filter: ParsedQuery, listing: MatchableListing): bo
   }
 
   if (filter.keywords.length > 0) {
-    const hay = norm(`${listing.title} ${listing.description} ${listing.modelName ?? ""}`);
+    const hay = normalizePlayStation(norm(`${listing.title} ${listing.description} ${listing.modelName ?? ""}`));
+    const query = normalizePlayStation(filter.keywords.join(" "));
+    const consoleModel = query.match(/(?:^| )playstation [45](?= |$)/)?.[0].trim();
+    if (consoleModel && !hay.includes(consoleModel)) return false;
     const toks = keywordTokens(hay);
-    for (const kw of filter.keywords) {
+    for (const kw of query.split(" ")) {
       if (!keywordPresent(kw, hay, toks)) return false;
     }
   }

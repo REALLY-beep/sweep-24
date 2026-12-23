@@ -1,5 +1,5 @@
 import type { Db } from "../db";
-import { getMeta, getListingRow, setMeta, withTransaction } from "../db";
+import { getMeta, getListingRow, NO_PERSONAL_LISTING_MARKS, setMeta, withTransaction } from "../db";
 import { matchAndAlert } from "../domain/alerts";
 import { generateLiveListing, seededRnd, type Rnd } from "../domain/demo";
 import { CITIES, pickWeighted } from "../domain/ontology";
@@ -108,21 +108,23 @@ export function pruneListings(db: Db, now: number = Date.now()): number {
   return withTransaction(db, () => {
     assertDemoWritable(db);
     const cutoff = now - 48 * 3600 * 1000;
+    const expired = `source = 'demo' AND caught_at < ? AND favorite = 0 AND status = 'new' AND ${NO_PERSONAL_LISTING_MARKS}`;
     db.prepare(
-      "DELETE FROM notifications WHERE status = 'pending' AND listing_id IN (SELECT id FROM listings WHERE source = 'demo' AND caught_at < ? AND favorite = 0 AND status = 'new')"
+      `DELETE FROM notifications WHERE status = 'pending' AND listing_id IN (SELECT id FROM listings WHERE ${expired})`
     ).run(cutoff);
     db.prepare(
-      "DELETE FROM alerts WHERE listing_id IN (SELECT id FROM listings WHERE source = 'demo' AND caught_at < ? AND favorite = 0 AND status = 'new')"
+      `DELETE FROM alerts WHERE listing_id IN (SELECT id FROM listings WHERE ${expired})`
     ).run(cutoff);
     let removed = Number(
-      db.prepare("DELETE FROM listings WHERE source = 'demo' AND caught_at < ? AND favorite = 0 AND status = 'new'").run(cutoff).changes
+      db.prepare(`DELETE FROM listings WHERE ${expired}`).run(cutoff).changes
     );
     const total = Number((db.prepare("SELECT COUNT(*) AS n FROM listings WHERE source = 'demo'").get() as { n: number }).n);
     if (total > 4000) {
       const excess = total - 3500;
       const ids = db
         .prepare(
-          "SELECT id FROM listings WHERE source = 'demo' AND favorite = 0 AND status IN ('new','declined') ORDER BY caught_at ASC LIMIT ?"
+          `SELECT id FROM listings WHERE source = 'demo' AND favorite = 0 AND status IN ('new','declined')
+           AND ${NO_PERSONAL_LISTING_MARKS} ORDER BY caught_at ASC LIMIT ?`
         )
         .all(excess) as unknown as { id: string }[];
       for (const { id } of ids) {

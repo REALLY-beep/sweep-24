@@ -179,16 +179,16 @@ describe("API: фильтр watchlistId и немедленная проверк
     db.close();
   });
 
-  it("телефонный поиск с моделью не дергает query-хук и получает matched:0", async () => {
+  it("сразу проверяет телефонный поиск с одной моделью без уведомлений", async () => {
     const db = openDb(":memory:");
     const hook = vi.fn(async () => ({ matched: 5 }));
     const app = buildApp({ db, mode: "olx", checkQueryWatchlists: hook });
     const res = await app.inject({ method: "POST", url: "/api/watchlists", payload: { query: "iphone 13 pro 256" } });
     expect(res.statusCode).toBe(201);
     const body = res.json() as CreateWatchlistResponse;
-    expect(body.matched).toBe(0);
+    expect(body.matched).toBe(5);
     expect(body.watchlist.parsed.models).toEqual(["iphone-13-pro"]);
-    expect(hook).not.toHaveBeenCalled();
+    expect(hook).toHaveBeenCalledWith({ watchlistId: body.watchlist.id, queue: false });
     await app.close();
     db.close();
   });

@@ -30,6 +30,12 @@ export function expandTokens(input: string): string[] {
   return [...out];
 }
 
+// Переиспользуемые плоские ряды для osaDistance: на телефоне функция вызывается
+// десятки тысяч раз за проход, поэтому не аллоцируем три массива на каждый вызов.
+let OSA_BUF_A = new Int32Array(64);
+let OSA_BUF_B = new Int32Array(64);
+let OSA_BUF_C = new Int32Array(64);
+
 /** Расстояние Дамерау — Левенштейна (оптимальное строковое выравнивание) */
 export function osaDistance(a: string, b: string): number {
   if (a === b) return 0;
@@ -37,10 +43,17 @@ export function osaDistance(a: string, b: string): number {
   const n = b.length;
   if (m === 0) return n;
   if (n === 0) return m;
+  const width = n + 1;
+  if (OSA_BUF_A.length < width) {
+    const size = Math.max(width, OSA_BUF_A.length * 2);
+    OSA_BUF_A = new Int32Array(size);
+    OSA_BUF_B = new Int32Array(size);
+    OSA_BUF_C = new Int32Array(size);
+  }
   // Три плоских ряда вместо двумерного массива: меньше аллокаций на горячем пути.
-  let prev2 = new Int32Array(n + 1);
-  let prev = new Int32Array(n + 1);
-  let cur = new Int32Array(n + 1);
+  let prev2 = OSA_BUF_A;
+  let prev = OSA_BUF_B;
+  let cur = OSA_BUF_C;
   for (let j = 0; j <= n; j++) prev[j] = j;
   for (let i = 1; i <= m; i++) {
     cur[0] = i;

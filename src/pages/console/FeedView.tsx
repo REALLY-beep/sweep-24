@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { useSearchParams } from "react-router-dom";
+import { useOutletContext, useSearchParams } from "react-router-dom";
 import { Bell, MapPin, Plus, RefreshCw, Search, Star, TriangleAlert, X } from "lucide-react";
 import type { ListingDTO, ListingDetailDTO, Verdict } from "../../../shared/types";
 import { api, type ListingSearch } from "../../lib/api";
@@ -21,6 +21,7 @@ import { openOlxListing } from "../../lib/olx";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import { Led, RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
 import { Inspector } from "../../components/Inspector";
+import type { ConsoleOutletContext } from "./ConsoleLayout";
 
 type SortKey = NonNullable<ListingSearch["sort"]>;
 
@@ -185,7 +186,7 @@ export function FeedView() {
     4000,
     [listParamsKey]
   );
-  const stats = usePolling(api.stats, 5000);
+  const { stats } = useOutletContext<ConsoleOutletContext>();
   const metaPoll = usePolling(api.meta, 120000, []);
 
   // Подсветка только что пришедших объявлений

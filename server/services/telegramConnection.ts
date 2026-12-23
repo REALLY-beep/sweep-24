@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { TELEGRAM_META as K, TELEGRAM_PAIRING_TTL_MS, type TelegramConnectionDTO, type TelegramLinkDTO } from "../../shared/telegram";
 import { getMeta, setMeta, withTransaction, type Db } from "../db";
+import { DEFAULT_PROFILE_ID, ensureUserProfile, mergeUserIntoDefaultProfile } from "./profiles";
 
 export interface SecretCipher {
   encrypt(plain: string): string;
@@ -57,8 +58,15 @@ export function getTelegramStatus(db: Db, secretCipher?: SecretCipher, now = Dat
 }
 
 function unlink(db: Db) {
-  clear(db, K.owner, K.chat, K.linked, K.hash, K.expires, K.preview, K.error);
-  db.prepare("UPDATE notifications SET status='skipped', error='подключение отвязано' WHERE status='pending'").run();
+  clear(db, K.owner, K.chat, K.linked, K.hash, K.expires, K.preview, K.input, K.error);
+  db.prepare("UPDATE notifications SET status='skipped', error='подключение отвязано' WHERE status='pending' AND user_id=?")
+    .run(DEFAULT_PROFILE_ID);
+}
+
+function resetBotContacts(db: Db) {
+  db.prepare("UPDATE user_profiles SET chat_id = ''").run();
+  db.prepare("UPDATE notifications SET status='skipped', error='бот отключён' WHERE status='pending'").run();
+  db.prepare("DELETE FROM meta WHERE key GLOB ? OR key GLOB ?").run(`${K.preview}:*`, `${K.input}:*`);
 }
 
 interface Options {
@@ -89,6 +97,7 @@ export async function configureTelegramBot(db: Db, raw: string, opts: Options = 
   withTransaction(db, () => {
     if (getMeta(db, K.botId) !== String(bot.id)) {
       unlink(db);
+      resetBotContacts(db);
       db.prepare("DELETE FROM meta WHERE key GLOB 'telegram.offset:*'").run();
     }
     clear(db, K.error, K.hash, K.expires);
@@ -121,6 +130,8 @@ export function consumeTelegramPairingCode(db: Db, code: string, userId: number,
     if (telegramProvider(db) !== "personal" || getMeta(db, K.owner) ||
         !(Number(getMeta(db, K.expires)) > now) || getMeta(db, K.hash) !== fingerprint(code)) return false;
     clear(db, K.hash, K.expires);
+    ensureUserProfile(db, String(userId), { chatId }, now);
+    mergeUserIntoDefaultProfile(db, String(userId));
     setMeta(db, K.owner, String(userId));
     setMeta(db, K.chat, String(chatId));
     setMeta(db, K.linked, String(now));
@@ -139,6 +150,7 @@ export function disconnectTelegram(db: Db, mode: "demo" | "olx" | "disabled" = "
 export function removeTelegramConfiguration(db: Db) {
   withTransaction(db, () => {
     unlink(db);
+    resetBotContacts(db);
     // Снятие защиты публичного адреса требует отдельного явного действия.
     clear(db, K.token, K.botId, K.username);
     db.prepare("DELETE FROM meta WHERE key GLOB 'telegram.offset:*'").run();

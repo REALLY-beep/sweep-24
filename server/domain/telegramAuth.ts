@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { TELEGRAM_META as K, TELEGRAM_MINI_AUTH_MAX_AGE_SEC, TELEGRAM_MINI_SESSION_TTL_SEC } from "../../shared/telegram";
+import { TELEGRAM_META as K, TELEGRAM_MINI_AUTH_CLOCK_SKEW_SEC, TELEGRAM_MINI_SESSION_TTL_SEC } from "../../shared/telegram";
 import { getMeta, type Db } from "../db";
+import { isTelegramUserId } from "../services/profiles";
 import { getTelegramToken, type SecretCipher } from "../services/telegramConnection";
 
 export function verifyTelegramInitData(initData: string, token: string, now = Date.now()): number | null {
@@ -19,7 +20,11 @@ export function verifyTelegramInitData(initData: string, token: string, now = Da
     const date = fields.get("auth_date") ?? "";
     if (!/^[a-f0-9]{64}$/i.test(hash) || !/^\d{1,12}$/.test(date)) return null;
     const age = Math.floor(now / 1000) - Number(date);
-    if (age < 0 || age > TELEGRAM_MINI_AUTH_MAX_AGE_SEC) return null;
+    // Не ограничиваем возраст подписанного initData: Telegram на Android может
+    // восстановить WebView со старым tgWebAppData после очистки sessionStorage,
+    // и тогда пульт без причины требовал заново писать /app. Подпись и пользователь
+    // всё равно проверяются ниже; отсекаем только дату из будущего.
+    if (age < -TELEGRAM_MINI_AUTH_CLOCK_SKEW_SEC) return null;
     fields.delete("hash");
     const data = [...fields.keys()].sort().map(key => `${key}=${fields.get(key)}`).join("\n");
     const secret = createHmac("sha256", "WebAppData").update(token).digest();
@@ -32,55 +37,64 @@ export function verifyTelegramInitData(initData: string, token: string, now = Da
   }
 }
 
-export function authorizeTelegramMiniApp(db: Db, initData: string, secretCipher?: SecretCipher, now = Date.now()) {
-  const token = getTelegramToken(db, secretCipher);
-  const id = token && verifyTelegramInitData(initData, token, now);
-  return !!id && String(id) === getMeta(db, K.owner) && String(id) === getMeta(db, K.chat);
+export function verifyTelegramMiniUser(initData: string, token: string, now = Date.now()): number | null {
+  const id = verifyTelegramInitData(initData, token, now);
+  return id !== null && Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-function sessionSignature(token: string, owner: string, chat: string, exp: string): Buffer {
+export function authorizeTelegramMiniApp(db: Db, initData: string, secretCipher?: SecretCipher, now = Date.now()) {
+  return telegramMiniUserId(db, initData, secretCipher, now) !== null;
+}
+
+/** Пользователь с валидной подписью initData; null — подпись неверна или данные из будущего. */
+export function telegramMiniUserId(db: Db, initData: string, secretCipher?: SecretCipher, now = Date.now()) {
+  const token = getTelegramToken(db, secretCipher);
+  return token ? verifyTelegramMiniUser(initData, token, now) : null;
+}
+
+function sessionSignature(db: Db, token: string, userId: string, exp: string): Buffer {
+  const owner = getMeta(db, K.owner) ?? "";
+  const chat = getMeta(db, K.chat) ?? "";
   return createHmac("sha256", token)
-    .update(`sweep24-mini-session:${owner}:${chat}:${exp}`)
+    .update(`sweep24-mini-session-v2:${userId}:${owner}:${chat}:${exp}`)
     .digest();
 }
 
 /**
- * Сессия Mini App: Telegram подписывает initData один раз при открытии, и его
- * auth_date перестаёт проходить проверку через 5 минут, хотя пульт ещё открыт.
- * Поэтому после проверки initData сервер выдаёт короткую подписанную сессию,
- * которая продлевается на каждом запросе (скользящий срок действия).
+ * Сессия Mini App привязана к подписанному Telegram ID и продлевается
+ * на каждом запросе. Смена привязки владельца завершает текущие сессии.
  */
 export function issueTelegramMiniSession(
   db: Db,
   secretCipher?: SecretCipher,
-  now = Date.now()
+  now = Date.now(),
+  userId = getMeta(db, K.owner)
 ): string | null {
   const token = getTelegramToken(db, secretCipher);
-  const owner = getMeta(db, K.owner);
-  const chat = getMeta(db, K.chat);
-  if (!token || !owner || !chat || owner !== chat) return null;
+  if (!token || !userId || !isTelegramUserId(userId)) return null;
   const exp = String(Math.floor(now / 1000) + TELEGRAM_MINI_SESSION_TTL_SEC);
-  const sig = sessionSignature(token, owner, chat, exp).toString("hex");
-  return `${exp}.${sig}`;
+  const sig = sessionSignature(db, token, userId, exp).toString("hex");
+  return `${userId}.${exp}.${sig}`;
 }
 
-export function verifyTelegramMiniSession(
+export function verifyTelegramMiniSessionUser(
   db: Db,
   session: string,
   secretCipher?: SecretCipher,
   now = Date.now()
-): boolean {
-  if (!session || session.length > 100) return false;
+): string | null {
+  const match = /^([1-9]\d{0,15})\.(\d{1,12})\.([a-f0-9]{64})$/.exec(session);
+  if (!match) return null;
   const token = getTelegramToken(db, secretCipher);
-  const owner = getMeta(db, K.owner);
-  const chat = getMeta(db, K.chat);
-  if (!token || !owner || !chat || owner !== chat) return false;
-  const match = /^(\d{1,12})\.([a-f0-9]{64})$/.exec(session);
-  if (!match) return false;
-  const [, exp, sig] = match;
+  if (!token) return null;
+  const [, userId, exp, sig] = match;
   const nowSec = Math.floor(now / 1000);
   const expires = Number(exp);
-  if (expires < nowSec || expires > nowSec + TELEGRAM_MINI_SESSION_TTL_SEC) return false;
-  const expected = sessionSignature(token, owner, chat, exp);
-  return timingSafeEqual(expected, Buffer.from(sig, "hex"));
+  if (expires < nowSec || expires > nowSec + TELEGRAM_MINI_SESSION_TTL_SEC) return null;
+  const expected = sessionSignature(db, token, userId, exp);
+  return timingSafeEqual(expected, Buffer.from(sig, "hex")) ? userId : null;
+}
+
+export function verifyTelegramMiniSession(db: Db, session: string, secretCipher?: SecretCipher, now = Date.now()): boolean {
+  return verifyTelegramMiniSessionUser(db, session, secretCipher, now) !== null;
 }

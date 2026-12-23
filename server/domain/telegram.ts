@@ -8,6 +8,7 @@
 
 import { getMeta, type Db } from "../db";
 import { TELEGRAM_META as K } from "../../shared/telegram";
+import { getUserProfile, resolveUserId } from "../services/profiles";
 import { getTelegramToken, telegramProvider, type SecretCipher } from "../services/telegramConnection";
 
 export type TelegramMode = "demo" | "olx";
@@ -27,15 +28,32 @@ function allowed(mode: TelegramMode) {
   return mode !== "demo" || /^(1|true)$/i.test(process.env.TELEGRAM_ALLOW_DEMO?.trim() ?? "");
 }
 
-export function resolveTelegramTarget(db: Db | undefined, mode: TelegramMode, secretCipher?: SecretCipher): TelegramTarget | null {
+export function resolveTelegramTarget(
+  db: Db | undefined,
+  mode: TelegramMode,
+  secretCipher?: SecretCipher,
+  userId?: string | number | null
+): TelegramTarget | null {
   if (!allowed(mode)) return null;
   const provider = telegramProvider(db);
-  if (provider === "legacy") return { token: process.env.TELEGRAM_BOT_TOKEN!, chatId: process.env.TELEGRAM_CHAT_ID! };
+  const scope = db ? resolveUserId(db, userId) : "default";
+  if (provider === "legacy") {
+    // Переменные окружения задают один общий чат — это профиль владельца.
+    return scope === "default"
+      ? { token: process.env.TELEGRAM_BOT_TOKEN!, chatId: process.env.TELEGRAM_CHAT_ID! }
+      : null;
+  }
   if (!db || provider !== "personal") return null;
-  const chatId = getMeta(db, K.chat);
-  if (!chatId || chatId !== getMeta(db, K.owner)) return null;
   const token = getTelegramToken(db, secretCipher);
-  return token ? { token, chatId } : null;
+  if (!token) return null;
+  if (scope === "default") {
+    // Владелец бота получает уведомления в привязанный чат из настроек.
+    const chatId = getMeta(db, K.chat);
+    return chatId && chatId === getMeta(db, K.owner) ? { token, chatId } : null;
+  }
+  // Остальные пользователи — только после первого контакта с ботом (профиль создан).
+  const profile = getUserProfile(db, scope);
+  return profile?.chatId ? { token, chatId: profile.chatId } : null;
 }
 
 export function telegramConfigured(mode: TelegramMode = "olx", db?: Db, secretCipher?: SecretCipher): boolean {
@@ -83,11 +101,13 @@ export interface TelegramSendResult {
 export async function sendTelegramMessage(
   html: string,
   opts: { demo?: boolean; maxAttempts?: number; signal?: AbortSignal; db?: Db; target?: TelegramTarget | null;
-    secretCipher?: SecretCipher; fetchImpl?: typeof fetch } = {}
+    secretCipher?: SecretCipher; fetchImpl?: typeof fetch; userId?: string | null } = {}
 ): Promise<TelegramSendResult> {
   const demo = Boolean(opts.demo);
   const mode = demo ? "demo" : "olx";
-  const target = opts.target === undefined ? resolveTelegramTarget(opts.db, mode, opts.secretCipher) : opts.target;
+  const target = opts.target === undefined
+    ? resolveTelegramTarget(opts.db, mode, opts.secretCipher, opts.userId)
+    : opts.target;
   if (!target || !allowed(mode)) {
     return { ok: false, retryable: false, status: null, error: "Telegram не настроен", retryAfterMs: null };
   }

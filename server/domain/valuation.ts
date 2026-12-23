@@ -6,7 +6,7 @@ export type Verdict = "deal" | "fair" | "overpriced" | "suspicious" | "unknown";
 export type Confidence = "high" | "medium" | "low";
 
 export interface RiskFlag {
-  code: "too_cheap" | "prepay" | "no_photo" | "new_seller" | "damage_text" | "no_model";
+  code: "too_cheap" | "prepay" | "no_photo" | "new_seller" | "damage_text" | "no_model" | "no_comps";
   label: string;
   severity: "low" | "medium" | "high";
 }
@@ -44,6 +44,8 @@ export interface Valuation {
 
 export interface ValuationInput {
   modelKey: string | null;
+  /** Модель вне телефонного каталога (консоли, ноутбуки и т. п.): оценка только по OLX-компарам. */
+  generic?: boolean;
   storageGb: number | null;
   price: number;
   city: string;
@@ -162,7 +164,8 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
   const text = norm(`${input.title} ${input.description}`);
   const priorTarget = priorPrice(input.modelKey, input.storageGb, input.city, input.condition).price;
   const priorGoodRaw = priorPrice(input.modelKey, input.storageGb, "Алматы", "good").price;
-  const hasModel = priorGoodRaw > 0 && priorTarget > 0;
+  const hasPrior = priorGoodRaw > 0 && priorTarget > 0;
+  const generic = input.generic === true;
 
   const batteryPct = detectBattery(text);
   const negSet =
@@ -199,7 +202,7 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
   // если компаров с той же памятью достаточно (≥3), используем только их.
   const tf = conditionFactor(input.condition) * cityFactor(input.city);
   const adjustedAll: { value: number; sameStorage: boolean }[] = [];
-  if (hasModel) {
+  if (hasPrior) {
     for (const c of comps) {
       if (c.condition === "damaged") continue;
       const compStorage = c.storageGb ?? null;
@@ -212,17 +215,31 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
       const sameStorage = input.storageGb == null || compStorage === input.storageGb;
       adjustedAll.push({ value: goodAlmaty * tf, sameStorage });
     }
+  } else if (generic) {
+    for (const c of comps) {
+      if (c.condition === "damaged" || !(c.price > 0)) continue;
+      const goodAlmaty = c.price / (conditionFactor(c.condition) * cityFactor(c.city));
+      if (!Number.isFinite(goodAlmaty) || goodAlmaty <= 0) continue;
+      adjustedAll.push({ value: goodAlmaty * tf, sameStorage: true });
+    }
+    // У моделей вне каталога нет приора, поэтому выбросы (например, 220 ₸ вместо 220 000)
+    // отсекаем робастно — относительно медианы выборки.
+    if (adjustedAll.length >= 3) {
+      const medianValue = quantile([...adjustedAll].map((c) => c.value).sort((a, b) => a - b), 0.5);
+      const kept = adjustedAll.filter((c) => c.value >= medianValue * 0.5 && c.value <= medianValue * 1.8);
+      if (kept.length > 0) adjustedAll.splice(0, adjustedAll.length, ...kept);
+    }
   }
   const sameStorageValues = adjustedAll.filter((c) => c.sameStorage).map((c) => c.value);
   const adjusted = (sameStorageValues.length >= 3 ? sameStorageValues : adjustedAll.map((c) => c.value)).sort(
     (a, b) => a - b
   );
   const n = adjusted.length;
-  let method: Valuation["method"] = "prior";
+  let method: Valuation["method"] = hasPrior ? "prior" : "none";
   let compAverage = 0;
   let dispersion = 0;
 
-  if (n >= 1) {
+  if (n >= 1 && (hasPrior || generic)) {
     compAverage = adjusted.reduce((sum, value) => sum + value, 0) / n;
     if (n >= 3) {
       const q1 = quantile(adjusted, 0.25);
@@ -233,10 +250,11 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
     method = "comparables";
   }
 
+  const priced = hasPrior || (generic && method === "comparables");
   let marketEstimate: number | null = null;
   let rangeLow: number | null = null;
   let rangeHigh: number | null = null;
-  if (hasModel) {
+  if (priced) {
     if (method === "comparables") {
       // Средняя OLX (после нормализации к лоту и поправок на АКБ/комплект) = 100%.
       // Рыночный диапазон — от 60% до 100% средней OLX, «рынок» — её середина, 80%.
@@ -250,32 +268,40 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
   }
 
   let confidence: Confidence = "low";
-  if (hasModel) {
+  if (priced) {
     if (method === "comparables" && n >= 8 && dispersion <= 0.12) confidence = "high";
     else if (method === "comparables" && n >= 4) confidence = "medium";
   }
 
-  // Без OLX-компаров остаётся запасной приор с прежним симметричным диапазоном.
-  if (hasModel && method === "prior" && marketEstimate != null) {
+  // Без OLX-компаров у телефонного каталога остаётся запасной приор
+  // с прежним симметричным диапазоном.
+  if (priced && method === "prior" && marketEstimate != null) {
     const spread = 0.09 + (confidence === "low" ? 0.03 : 0);
     rangeLow = round1000(marketEstimate * (1 - spread));
     rangeHigh = round1000(marketEstimate * (1 + spread));
   }
 
-  const discountAbs = marketEstimate != null ? marketEstimate - input.price : null;
+  const discountAbs = priced && marketEstimate != null ? marketEstimate - input.price : null;
   const discountPct =
-    hasModel && marketEstimate != null && marketEstimate > 0 && discountAbs != null
+    priced && marketEstimate != null && marketEstimate > 0 && discountAbs != null
       ? round1((discountAbs / marketEstimate) * 100)
       : null;
-  if (!hasModel) method = "none";
 
   // Риск-флаги
   const risk: RiskFlag[] = [];
-  if (!hasModel) {
-    risk.push({ code: "no_model", label: "Модель не распознана — рыночная оценка недоступна", severity: "low" });
+  if (!priced) {
+    if (generic) {
+      risk.push({
+        code: "no_comps",
+        label: "Пока нет похожих OLX-объявлений этой модели — оценка появится позже",
+        severity: "low"
+      });
+    } else {
+      risk.push({ code: "no_model", label: "Модель не распознана — рыночная оценка недоступна", severity: "low" });
+    }
   }
   const trustedSeller = !input.sellerNew && input.sellerRating != null && input.sellerRating >= 4.3 && input.sellerListings >= 3;
-  if (hasModel && discountPct != null) {
+  if (priced && discountPct != null) {
     if (discountPct >= 46 || (discountPct >= 38 && !trustedSeller)) {
       risk.push({
         code: "too_cheap",
@@ -304,7 +330,7 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
   }
 
   let verdict: Verdict;
-  if (!hasModel || discountPct == null) verdict = "unknown";
+  if (!priced || discountPct == null) verdict = "unknown";
   else if (risk.some((r) => r.severity === "high" || (r.code === "too_cheap" && r.severity === "medium") || r.code === "prepay")) {
     verdict = "suspicious";
   } else if (discountPct >= 14) verdict = "deal";
@@ -313,7 +339,7 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
 
   // Скор 0–100
   let score = 0;
-  if (hasModel && discountPct != null) {
+  if (priced && discountPct != null) {
     score += clamp((discountPct - 4) / 28, 0, 1) * 66;
     const lat = input.latencyMs;
     score += lat <= 25000 ? 12 : lat <= 60000 ? 9 : lat <= 300000 ? 6 : 3;
@@ -340,14 +366,20 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
         tone: "neutral"
       });
     }
-  } else if (hasModel) {
+  } else if (hasPrior) {
     reasons.push({
       label: "Приор по модели, памяти и состоянию",
       value: formatTenge(priorTarget),
       tone: "neutral"
     });
+  } else if (generic) {
+    reasons.push({
+      label: "OLX-компаров по модели пока нет",
+      value: "оценка появится позже",
+      tone: "neutral"
+    });
   }
-  if (hasModel && discountPct != null && discountAbs != null) {
+  if (priced && discountPct != null && discountAbs != null) {
     reasons.push({
       label: discountPct >= 1 ? "Цена ниже рынка" : discountPct <= -1 ? "Цена выше рынка" : "Цена на уровне рынка",
       value: `${discountPct > 0 ? "+" : ""}${discountPct.toFixed(1)}% · ${formatTenge(Math.abs(discountAbs))}`,

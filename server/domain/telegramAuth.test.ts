@@ -66,11 +66,15 @@ describe("авторизация Telegram Mini App", () => {
     expect(verifyTelegramMiniSession(db, session, CIPHER, NOW)).toBe(false);
   });
 
-  it("initData принимается только в первые 5 минут", () => {
+  it("принимает давно подписанный initData и отклоняет только дату из будущего", () => {
     const authSec = Math.floor(NOW / 1000);
     const initData = signInitData(authSec);
     expect(verifyTelegramInitData(initData, TOKEN, NOW)).toBe(101);
-    expect(verifyTelegramInitData(initData, TOKEN, NOW + 301_000)).toBeNull();
+    expect(verifyTelegramInitData(initData, TOKEN, NOW + 301_000)).toBe(101);
+    expect(verifyTelegramInitData(initData, TOKEN, NOW + 30 * 24 * 3600_000)).toBe(101);
+    expect(verifyTelegramInitData(signInitData(authSec + 301), TOKEN, NOW)).toBeNull();
+    expect(verifyTelegramInitData(initData, TOKEN, NOW + 10 * 24 * 3600_000)).toBeTruthy();
     expect(verifyTelegramInitData(signInitData(authSec, 202), TOKEN, NOW)).toBe(202);
+    expect(verifyTelegramInitData(initData, `${TOKEN}x`, NOW)).toBeNull();
   });
 });

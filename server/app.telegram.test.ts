@@ -263,10 +263,10 @@ describe("API подключения Telegram", () => {
     expect(telegramFetch).not.toHaveBeenCalled();
   });
 
-  it("возвращает 401 удалённым запросам без действующего запуска после включения Mini App", async () => {
+  it("требует авторизацию удалённо после настройки бота, даже без URL Mini App", async () => {
     const { app, status } = await makeConfiguredApp();
     const remote = { remoteAddress: "192.0.2.10", headers: { host: "console.example.test" } };
-    expect((await app.inject({ ...remote, url: "/api/stats" })).statusCode).toBe(200);
+    expect((await app.inject({ ...remote, url: "/api/stats" })).statusCode).toBe(401);
     const patch = await app.inject({
       method: "PATCH", url: `${prefix}/mini-app`, payload: { url: "https://console.example.test/panel" }
     });
@@ -296,7 +296,7 @@ describe("API подключения Telegram", () => {
     const session = first.headers["x-sweep-session"];
     expect(typeof session).toBe("string");
 
-    // Через 10 минут initData уже просрочен, но сессия продолжает работать и продлевается.
+    // Через 10 минут запрос без initData тоже работает и продлевает сессию.
     setNow(NOW + 10 * 60_000);
     const second = await app.inject({
       ...remote, url: "/api/stats", headers: { ...remote.headers, "x-sweep-session": session as string }
@@ -311,6 +311,128 @@ describe("API подключения Telegram", () => {
       headers: { ...remote.headers, "x-sweep-session": second.headers["x-sweep-session"] as string }
     });
     expect(third.statusCode).toBe(401);
+
+    // После истечения сессии старый подписанный initData всё равно проходит:
+    // Telegram может восстановить WebView со старой ссылкой запуска, и пульт
+    // должен открыться сам, без /app и ручного перезапуска.
+    const fourth = await app.inject({
+      ...remote, url: "/api/stats",
+      headers: { ...remote.headers, "x-telegram-init-data": initData }
+    });
+    expect(fourth.statusCode).toBe(200);
+    expect(typeof fourth.headers["x-sweep-session"]).toBe("string");
+  });
+
+  it("открывает отдельную Mini App для второго Telegram-аккаунта и выдаёт его сессию", async () => {
+    const { app, createLink, consume } = await makeConfiguredApp();
+    const { code } = await createLink();
+    consume(code, 101);
+    const patch = await app.inject({
+      method: "PATCH", url: `${prefix}/mini-app`, payload: { url: "https://console.example.test/panel" }
+    });
+    expect(patch.statusCode).toBe(200);
+    const remote = { remoteAddress: "192.0.2.10", headers: { host: "console.example.test" } };
+    const stranger = signInitData(Math.floor(NOW / 1000), 202);
+    const response = await app.inject({
+      ...remote, url: "/api/stats", headers: { ...remote.headers, "x-telegram-init-data": stranger }
+    });
+    expect(response.statusCode).toBe(200);
+    const session = String(response.headers["x-sweep-session"]);
+    expect(session).toMatch(/^202\./);
+    expect((await app.inject({
+      ...remote, url: "/api/stats", headers: { ...remote.headers, "x-sweep-session": session }
+    })).statusCode).toBe(200);
+
+    // Подделанная подпись остаётся обычной 401 без раскрытия деталей.
+    const forged = await app.inject({
+      ...remote, url: "/api/stats", headers: { ...remote.headers, "x-telegram-init-data": `${stranger}x` }
+    });
+    expect(forged.statusCode).toBe(401);
+  });
+
+  it("изолирует поиски, сигналы, отметки и импорт/экспорт между двумя аккаунтами Mini App", async () => {
+    const { app, db, createLink, consume } = await makeConfiguredApp();
+    const { code } = await createLink();
+    consume(code, 101);
+    const patch = await app.inject({
+      method: "PATCH", url: `${prefix}/mini-app`, payload: { url: "https://console.example.test/panel" }
+    });
+    expect(patch.statusCode).toBe(200);
+    const remote = { remoteAddress: "192.0.2.10", headers: { host: "console.example.test" } };
+    const data = signInitData(Math.floor(NOW / 1000), 101);
+    const authHeaders = { ...remote.headers, "x-telegram-init-data": data };
+    const friendHeaders = { ...remote.headers, "x-telegram-init-data": signInitData(Math.floor(NOW / 1000), 202) };
+    const create = await app.inject({
+      ...remote, method: "POST", url: "/api/watchlists", headers: authHeaders, payload: { query: "ноутбук" }
+    });
+    expect(create.statusCode).toBe(201);
+    const watchlistId = create.json().watchlist.id;
+    db.prepare(`INSERT INTO listings(id, source, external_id, url, title, description, price, city, condition,
+      seller_name, posted_at, caught_at, latency_ms, valuation_json, created_at)
+      VALUES ('lot', 'olx', 'ext', 'https://www.olx.kz/d/lot', 'Ноутбук', '', 50000, 'Алматы',
+        'good', 'Продавец', ?, ?, 0, '{}', ?)`).run(NOW, NOW, NOW);
+    db.prepare("INSERT INTO alerts(listing_id, watchlist_id, created_at, channel) VALUES ('lot', ?, ?, 'in_app')")
+      .run(watchlistId, NOW);
+    expect((await app.inject({
+      ...remote, method: "PATCH", url: "/api/listings/lot", headers: authHeaders, payload: { favorite: true, status: "bought" }
+    })).statusCode).toBe(200);
+
+    for (const url of ["/api/watchlists", "/api/alerts", "/api/listings?favorite=1", "/api/listings?alerted=1",
+      "/api/listings?status=bought", `/api/listings?watchlistId=${watchlistId}`]) {
+      const res = await app.inject({ ...remote, url, headers: friendHeaders });
+      expect(res.statusCode, url).toBe(200);
+      expect(res.json().items, url).toEqual([]);
+    }
+    const detail = await app.inject({ ...remote, url: "/api/listings/lot", headers: friendHeaders });
+    expect(detail.json()).toMatchObject({ favorite: false, status: "new", matchedWatchlists: [] });
+    const stats = await app.inject({ ...remote, url: "/api/stats", headers: friendHeaders });
+    expect(stats.json()).toMatchObject({ alerts24h: 0, watchlistsActive: 0 });
+    expect((await app.inject({
+      ...remote, method: "DELETE", url: `/api/watchlists/${watchlistId}`, headers: friendHeaders
+    })).statusCode).toBe(404);
+    expect((await app.inject({
+      ...remote, method: "PATCH", url: `/api/watchlists/${watchlistId}`, headers: friendHeaders, payload: { active: false }
+    })).statusCode).toBe(404);
+    expect((await app.inject({ ...remote, url: "/api/alerts", headers: authHeaders })).json().items).toHaveLength(1);
+    expect((await app.inject({
+      ...remote, method: "PATCH", url: "/api/listings/lot", headers: friendHeaders, payload: { status: "contacted" }
+    })).json()).toMatchObject({ favorite: false, status: "contacted" });
+
+    const exported = await app.inject({ ...remote, method: "GET", url: `${prefix}/export`, headers: authHeaders });
+    expect(exported.statusCode).toBe(200);
+    expect(exported.headers["x-sweep-session"]).toBeTruthy();
+    expect(exported.json()).toMatchObject({ format: "sweep-transfer", mode: "olx" });
+    expect(exported.json().listingStates).toEqual([{ source: "olx", externalId: "ext", favorite: true, status: "bought" }]);
+
+    const preview = await app.inject({
+      ...remote, method: "POST", url: `${prefix}/import/preview`, headers: authHeaders, payload: exported.json()
+    });
+    expect(preview.statusCode).toBe(200);
+    expect(preview.json()).toMatchObject({ watchlistsAdded: 0, watchlistsSkipped: 1 });
+
+    const unauth = await app.inject({ ...remote, method: "GET", url: `${prefix}/export` });
+    expect(unauth.statusCode).toBe(401);
+    const friendExport = await app.inject({ ...remote, url: `${prefix}/export`, headers: friendHeaders });
+    expect(friendExport.statusCode).toBe(200);
+    expect(friendExport.json()).toMatchObject({
+      watchlists: [], listingStates: [{ source: "olx", externalId: "ext", favorite: false, status: "contacted" }]
+    });
+    const friendFile = exported.json();
+    friendFile.notificationSettings.filter = "deals";
+    friendFile.listingStates[0] = { ...friendFile.listingStates[0], favorite: false, status: "declined" };
+    const friendImport = await app.inject({
+      ...remote, method: "POST", url: `${prefix}/import`, headers: friendHeaders, payload: friendFile
+    });
+    expect(friendImport.statusCode).toBe(200);
+    expect(friendImport.json()).toMatchObject({ watchlistsAdded: 1, listingStatesApplied: 1 });
+    const sessionHeaders = { ...remote.headers, "x-sweep-session": String(friendImport.headers["x-sweep-session"]) };
+    const ownerAfter = await app.inject({ ...remote, url: `${prefix}/export`, headers: authHeaders });
+    expect(ownerAfter.json()).toEqual(exported.json());
+    const friendAfter = await app.inject({ ...remote, url: `${prefix}/export`, headers: sessionHeaders });
+    expect(friendAfter.json()).toMatchObject({
+      watchlists: [{ query: "ноутбук" }], notificationSettings: { filter: "deals" },
+      listingStates: [{ favorite: false, status: "declined" }]
+    });
   });
 
   it("не возвращает фрагмент токена при ошибке разбора JSON", async () => {

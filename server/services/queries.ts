@@ -16,7 +16,8 @@ import type {
   WatchlistDTO
 } from "../../shared/types";
 import { CITIES, SEARCH_SYNONYM_GROUPS, cityByName } from "../domain/ontology";
-import { matchAndAlert } from "../domain/alerts";
+import { matchListing } from "../domain/matcher";
+import { DEFAULT_PROFILE_ID, resolveUserId } from "./profiles";
 import { parseQuery } from "../domain/normalize";
 import { getNotificationStatus } from "./notifications";
 import { fuzzyTokenEquals, norm, translit, words } from "../domain/text";
@@ -134,7 +135,16 @@ function searchTokens(q: string): string[] {
   return [...new Set(out)];
 }
 
-export function searchListings(db: Db, params: SearchParams): ListingsResponse {
+export function searchListings(db: Db, params: SearchParams, userId?: string): ListingsResponse {
+  const scope = resolveUserId(db, userId);
+  const personal = scope !== DEFAULT_PROFILE_ID;
+  const from = personal
+    ? "listings LEFT JOIN user_listing_states s ON s.listing_id = listings.id AND s.user_id = ?"
+    : "listings";
+  const favorite = personal ? "COALESCE(s.favorite, 0)" : "listings.favorite";
+  const status = personal ? "COALESCE(s.status, 'new')" : "listings.status";
+  const scopedAlerts = `FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
+    WHERE a.listing_id = listings.id AND w.user_id = ?`;
   const now = params.now ?? Date.now();
   const where: string[] = [];
   const args: (string | number)[] = [];
@@ -182,14 +192,17 @@ export function searchListings(db: Db, params: SearchParams): ListingsResponse {
     where.push("price <= ?");
     args.push(params.maxPrice);
   }
-  if (params.favorite) where.push("favorite = 1");
-  if (params.alerted) where.push("EXISTS (SELECT 1 FROM alerts a WHERE a.listing_id = listings.id)");
+  if (params.favorite) where.push(`${favorite} = 1`);
+  if (params.alerted) {
+    where.push(`EXISTS (SELECT 1 ${scopedAlerts})`);
+    args.push(scope);
+  }
   if (params.watchlistId != null && Number.isFinite(params.watchlistId)) {
-    where.push("EXISTS (SELECT 1 FROM alerts a WHERE a.listing_id = listings.id AND a.watchlist_id = ?)");
-    args.push(params.watchlistId);
+    where.push(`EXISTS (SELECT 1 ${scopedAlerts} AND a.watchlist_id = ?)`);
+    args.push(scope, params.watchlistId);
   }
   if (params.status) {
-    where.push("status = ?");
+    where.push(`${status} = ?`);
     args.push(params.status);
   }
 
@@ -217,27 +230,42 @@ export function searchListings(db: Db, params: SearchParams): ListingsResponse {
   const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(1, Math.floor(rawLimit))) : 30;
   const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
 
-  const total = Number((db.prepare(`SELECT COUNT(*) AS n FROM listings ${whereSql}`).get(...args) as { n: number }).n);
+  const bindings = personal ? [scope, ...args] : args;
+  const total = Number((db.prepare(`SELECT COUNT(*) AS n FROM ${from} ${whereSql}`).get(...bindings) as { n: number }).n);
   const rows = db
     .prepare(
-      `SELECT *, (SELECT COUNT(*) FROM alerts a WHERE a.listing_id = listings.id) AS alert_count
-       FROM listings ${whereSql} ${orderSql} LIMIT ? OFFSET ?`
+      `SELECT listings.*, (SELECT COUNT(*) ${scopedAlerts}) AS alert_count,
+              ${favorite} AS profile_favorite, ${status} AS profile_status
+       FROM ${from} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`
     )
-    .all(...args, limit, offset) as unknown as ListingRow[];
+    .all(scope, ...bindings, limit, offset) as unknown as
+      (ListingRow & { profile_favorite: number; profile_status: string })[];
 
-  return { items: rows.map((r) => toListingDTO(r)), total, limit, offset, now };
+  return {
+    items: rows.map((r) => toListingDTO({ ...r, favorite: r.profile_favorite, status: r.profile_status })),
+    total, limit, offset, now
+  };
 }
 
-export function getListingDetail(db: Db, id: string): ListingDetailDTO | null {
+function getProfileListing(db: Db, id: string, scope: string): ListingRow | null {
   const row = getListingRow(db, id);
+  if (!row || scope === DEFAULT_PROFILE_ID) return row ?? null;
+  const state = db.prepare("SELECT favorite, status FROM user_listing_states WHERE user_id = ? AND listing_id = ?")
+    .get(scope, id) as Pick<ListingRow, "favorite" | "status"> | undefined;
+  return { ...row, favorite: state?.favorite ?? 0, status: state?.status ?? "new" };
+}
+
+export function getListingDetail(db: Db, id: string, userId?: string): ListingDetailDTO | null {
+  const scope = resolveUserId(db, userId);
+  const row = getProfileListing(db, id, scope);
   if (!row) return null;
   const valuation = parseValuation(row.valuation_json);
   const matched = db
     .prepare(
       `SELECT w.id AS id, w.query AS query, w.name AS name FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
-       WHERE a.listing_id = ? ORDER BY a.created_at DESC`
+       WHERE a.listing_id = ? AND w.user_id = ? ORDER BY a.created_at DESC`
     )
-    .all(id) as unknown as { id: number; query: string; name: string | null }[];
+    .all(id, scope) as unknown as { id: number; query: string; name: string | null }[];
   return {
     ...toListingDTO({ ...row, alert_count: matched.length }, valuation),
     valuation,
@@ -254,20 +282,29 @@ export function watchlistDisplayName(name: string | null | undefined, query: str
 export function updateListing(
   db: Db,
   id: string,
-  patch: { favorite?: boolean; status?: ListingStatus }
+  patch: { favorite?: boolean; status?: ListingStatus },
+  userId?: string
 ): ListingDetailDTO | null {
   const row = getListingRow(db, id);
   if (!row) return null;
-  if (typeof patch.favorite === "boolean") {
-    db.prepare("UPDATE listings SET favorite = ? WHERE id = ?").run(patch.favorite ? 1 : 0, id);
+  const scope = resolveUserId(db, userId);
+  const favorite = typeof patch.favorite === "boolean" ? Number(patch.favorite) : null;
+  const status = patch.status && ["new", "contacted", "bought", "declined"].includes(patch.status) ? patch.status : null;
+  if (scope === DEFAULT_PROFILE_ID) {
+    db.prepare("UPDATE listings SET favorite = COALESCE(?, favorite), status = COALESCE(?, status) WHERE id = ?")
+      .run(favorite, status, id);
+  } else if (favorite !== null || status !== null) {
+    db.prepare(`INSERT INTO user_listing_states(user_id, listing_id, favorite, status, updated_at)
+      VALUES(?, ?, COALESCE(?, 0), COALESCE(?, 'new'), ?)
+      ON CONFLICT(user_id, listing_id) DO UPDATE SET
+        favorite = COALESCE(?, favorite), status = COALESCE(?, status), updated_at = excluded.updated_at`)
+      .run(scope, id, favorite, status, Date.now(), favorite, status);
   }
-  if (patch.status && ["new", "contacted", "bought", "declined"].includes(patch.status)) {
-    db.prepare("UPDATE listings SET status = ? WHERE id = ?").run(patch.status, id);
-  }
-  return getListingDetail(db, id);
+  return getListingDetail(db, id, scope);
 }
 
-export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.now()): StatsDTO {
+export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.now(), userId?: string): StatsDTO {
+  const scope = resolveUserId(db, userId);
   const since = now - DAY;
   const rows = db
     .prepare(
@@ -289,8 +326,9 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
   }[];
 
   const listingsTotal = Number((db.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n);
-  const alerts24h = Number((db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE created_at >= ?").get(since) as { n: number }).n);
-  const watchlistsActive = Number((db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE active = 1").get() as { n: number }).n);
+  const alerts24h = Number(db.prepare(`SELECT COUNT(*) AS n FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
+    WHERE a.created_at >= ? AND w.user_id = ?`).get(since, scope)?.n);
+  const watchlistsActive = Number(db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE active = 1 AND user_id = ?").get(scope)?.n);
 
   // В статистику перехвата попадают только пригодные замеры: обычный категорийный опрос
   // с валидным refreshed_at. Backfill, query-лоты, legacy-записи и неизвестные виды исключаются.
@@ -339,7 +377,7 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
     .all(since) as unknown as { city: string; count: number }[];
 
   // Единый статус канала: stats, coverage и diagnostics берут его из очереди уведомлений.
-  const notifications = getNotificationStatus(db, ingestMode, now);
+  const notifications = getNotificationStatus(db, ingestMode, now, undefined, scope);
   return {
     now,
     ingestMode,
@@ -366,15 +404,15 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
   };
 }
 
-export function getWatchlists(db: Db): WatchlistDTO[] {
+export function getWatchlists(db: Db, userId?: string): WatchlistDTO[] {
   const rows = db
     .prepare(
       `SELECT w.*,
               (SELECT MAX(created_at) FROM alerts a WHERE a.watchlist_id = w.id) AS last_match_at,
               (SELECT COUNT(*) FROM alerts a JOIN listings l ON l.id = a.listing_id WHERE a.watchlist_id = w.id) AS current_matches
-       FROM watchlists w ORDER BY w.active DESC, w.id DESC`
+       FROM watchlists w WHERE w.user_id = ? ORDER BY w.active DESC, w.id DESC`
     )
-    .all() as unknown as {
+    .all(resolveUserId(db, userId)) as unknown as {
     id: number;
     query: string;
     name: string | null;
@@ -453,7 +491,8 @@ export function createWatchlist(
   db: Db,
   query: string,
   now: number = Date.now(),
-  opts: WatchlistCreateOptions = {}
+  opts: WatchlistCreateOptions = {},
+  userId?: string
 ): { ok: true; data: { watchlist: WatchlistDTO; retroMatched: number; checked: number } } | { ok: false; error: string } {
   const validated = validateWatchlistQuery(query, { minLength: 3 });
   if (!validated.ok) return validated;
@@ -464,7 +503,8 @@ export function createWatchlist(
     if (!nameValidated.ok) return nameValidated;
     cleanName = nameValidated.clean;
   }
-  const count = Number((db.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n);
+  const scope = resolveUserId(db, userId);
+  const count = Number(db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE user_id = ?").get(scope)?.n);
   if (count >= MAX_WATCHLISTS) return { ok: false, error: `Достигнут лимит ${MAX_WATCHLISTS} поисков` };
 
   const parsed = parseQuery(clean);
@@ -479,10 +519,11 @@ export function createWatchlist(
   const created = withTransaction(db, () => {
     const res = db
       .prepare(
-        `INSERT INTO watchlists(query, name, parsed_json, active, notify, min_discount_pct, created_at, matches_total)
-         VALUES (?, ?, ?, 1, ?, ?, ?, 0)`
+        `INSERT INTO watchlists(user_id, query, name, parsed_json, active, notify, min_discount_pct, created_at, matches_total)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0)`
       )
       .run(
+        scope,
         clean,
         cleanName,
         JSON.stringify(parsed),
@@ -506,11 +547,12 @@ export function createWatchlist(
       condition: string;
     }[];
     let retroMatched = 0;
+    const insertAlert = db.prepare(
+      "INSERT OR IGNORE INTO alerts(listing_id, watchlist_id, created_at, channel) VALUES (?, ?, ?, 'in_app')"
+    );
     for (const l of recent) {
-      const hit = matchAndAlert(
-        db,
-        {
-          id: l.id,
+      if (
+        !matchListing(parsed, {
           modelKey: l.model_key,
           modelName: l.model_name,
           storageGb: l.storage_gb,
@@ -519,13 +561,17 @@ export function createWatchlist(
           title: l.title,
           description: l.description,
           condition: l.condition
-        },
-        now,
-        { watchlistId: id }
-      );
-      if (hit.includes(id)) retroMatched++;
+        })
+      ) {
+        continue;
+      }
+      const res = insertAlert.run(l.id, id, now);
+      if (Number(res.changes) > 0) retroMatched++;
     }
-    const wl = getWatchlists(db).find((w) => w.id === id) ?? null;
+    if (retroMatched > 0) {
+      db.prepare("UPDATE watchlists SET matches_total = matches_total + ? WHERE id = ?").run(retroMatched, id);
+    }
+    const wl = getWatchlists(db, scope).find((w) => w.id === id) ?? null;
     return { wl, retroMatched, checked: recent.length };
   });
 
@@ -533,9 +579,8 @@ export function createWatchlist(
   return { ok: true, data: { watchlist: created.wl, retroMatched: created.retroMatched, checked: created.checked } };
 }
 
-export function setWatchlistActive(db: Db, id: number, active: boolean): boolean {
-  const res = db.prepare("UPDATE watchlists SET active = ? WHERE id = ?").run(active ? 1 : 0, id);
-  return Number(res.changes) > 0;
+export function setWatchlistActive(db: Db, id: number, active: boolean, userId?: string): boolean {
+  return updateWatchlist(db, id, { active }, userId);
 }
 
 export interface WatchlistPatch {
@@ -546,7 +591,7 @@ export interface WatchlistPatch {
 }
 
 /** Частичное обновление поиска: меняет только переданные поля. */
-export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch): boolean {
+export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch, userId?: string): boolean {
   const sets: string[] = [];
   const args: (number | string | null)[] = [];
   if (patch.name !== undefined) {
@@ -569,49 +614,63 @@ export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch): bool
     args.push(patch.minDiscountPct);
   }
   if (sets.length === 0) return false;
-  const res = db.prepare(`UPDATE watchlists SET ${sets.join(", ")} WHERE id = ?`).run(...args, id);
+  const res = db.prepare(`UPDATE watchlists SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`)
+    .run(...args, id, resolveUserId(db, userId));
   return Number(res.changes) > 0;
 }
 
-export function deleteWatchlist(db: Db, id: number): boolean {
-  db.prepare("DELETE FROM alerts WHERE watchlist_id = ?").run(id);
-  const res = db.prepare("DELETE FROM watchlists WHERE id = ?").run(id);
-  return Number(res.changes) > 0;
+export function deleteWatchlist(db: Db, id: number, userId?: string): boolean {
+  const scope = resolveUserId(db, userId);
+  return withTransaction(db, () => {
+    if (!db.prepare("SELECT 1 FROM watchlists WHERE id = ? AND user_id = ?").get(id, scope)) return false;
+    db.prepare("DELETE FROM alerts WHERE watchlist_id = ?").run(id);
+    return Number(db.prepare("DELETE FROM watchlists WHERE id = ? AND user_id = ?").run(id, scope).changes) > 0;
+  });
 }
 
-export function getAlerts(db: Db, limit = 30): AlertDTO[] {
+export function getAlerts(db: Db, limit = 30, userId?: string): AlertDTO[] {
+  const scope = resolveUserId(db, userId);
   const safeLimit = Number.isFinite(limit) ? Math.min(100, Math.max(1, Math.floor(limit))) : 24;
   const rows = db
     .prepare(
-      `SELECT a.id AS alert_id, a.listing_id AS listing_id, a.watchlist_id AS watchlist_id, a.created_at AS created_at, w.query AS query, w.name AS name
-       FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id ORDER BY a.created_at DESC, a.id DESC LIMIT ?`
+      `SELECT l.*, ar.alert_id AS alert_id, ar.listing_id AS alert_listing_id,
+              ar.watchlist_id AS alert_watchlist_id, ar.created_at AS alert_created_at,
+              ar.query AS alert_query, ar.name AS alert_name,
+              CASE WHEN ? = ? THEN l.favorite ELSE COALESCE(s.favorite, 0) END AS profile_favorite,
+              CASE WHEN ? = ? THEN l.status ELSE COALESCE(s.status, 'new') END AS profile_status
+       FROM (
+         SELECT a.id AS alert_id, a.listing_id AS listing_id, a.watchlist_id AS watchlist_id,
+                a.created_at AS created_at, w.query AS query, w.name AS name
+         FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
+         WHERE w.user_id = ?
+         ORDER BY a.created_at DESC, a.id DESC LIMIT ?
+       ) ar
+       JOIN listings l ON l.id = ar.listing_id
+       LEFT JOIN user_listing_states s ON s.listing_id = l.id AND s.user_id = ?
+       ORDER BY ar.created_at DESC, ar.alert_id DESC`
     )
-    .all(safeLimit) as unknown as {
+    .all(scope, DEFAULT_PROFILE_ID, scope, DEFAULT_PROFILE_ID, scope, safeLimit, scope) as unknown as (ListingRow & {
     alert_id: number;
-    listing_id: string;
-    watchlist_id: number;
-    created_at: number;
-    query: string;
-    name: string | null;
-  }[];
-  const out: AlertDTO[] = [];
-  for (const r of rows) {
-    const l = getListingRow(db, r.listing_id);
-    if (!l) continue;
-    out.push({
-      id: r.alert_id,
-      listingId: r.listing_id,
-      watchlistId: r.watchlist_id,
-      watchlistQuery: r.query,
-      watchlistName: watchlistDisplayName(r.name, r.query),
-      createdAt: r.created_at,
-      listing: toListingDTO(l)
-    });
-  }
-  return out;
+    alert_listing_id: string;
+    alert_watchlist_id: number;
+    alert_created_at: number;
+    alert_query: string;
+    alert_name: string | null;
+    profile_favorite: number;
+    profile_status: string;
+  })[];
+  return rows.map((r) => ({
+    id: r.alert_id,
+    listingId: r.alert_listing_id,
+    watchlistId: r.alert_watchlist_id,
+    watchlistQuery: r.alert_query,
+    watchlistName: watchlistDisplayName(r.alert_name, r.alert_query),
+    createdAt: r.alert_created_at,
+    listing: toListingDTO({ ...r, favorite: r.profile_favorite, status: r.profile_status })
+  }));
 }
 
-export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Date.now()): CoverageDTO {
+export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Date.now(), userId?: string): CoverageDTO {
   const since = now - DAY;
   // Покрытие относится к текущему режиму: в общей базе (явный SWEEP_DB) записи
   // demo и olx не должны смешиваться в статистике, почасовой активности,
@@ -729,7 +788,7 @@ export function getCoverage(db: Db, ingestMode: "demo" | "olx", now: number = Da
   const lastSweepRow = db
     .prepare("SELECT MAX(started_at) AS t FROM crawl_runs WHERE source = ? AND status = 'ok'")
     .get(ingestMode) as { t: number | null };
-  const ns = getNotificationStatus(db, ingestMode, now);
+  const ns = getNotificationStatus(db, ingestMode, now, undefined, userId);
 
   return {
     mode: ingestMode,

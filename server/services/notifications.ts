@@ -27,11 +27,23 @@ import {
   type TelegramSendResult
 } from "../domain/telegram";
 import type { SecretCipher } from "./telegramConnection";
+import { isDefaultUser, resolveUserId } from "./profiles";
 
 const DAY = 24 * 3600 * 1000;
 
+function settingsKey(db: Db, userId?: string | number | null): string {
+  const scope = resolveUserId(db, userId);
+  return isDefaultUser(db, scope) ? NOTIFICATION_SETTINGS_META_KEY : `${NOTIFICATION_SETTINGS_META_KEY}:${scope}`;
+}
+
+function lastDigestKey(db: Db, userId?: string | number | null): string {
+  const scope = resolveUserId(db, userId);
+  return isDefaultUser(db, scope) ? NOTIFICATION_LAST_DIGEST_META_KEY : `${NOTIFICATION_LAST_DIGEST_META_KEY}:${scope}`;
+}
+
 export interface NotificationRow {
   id: number;
+  user_id: string;
   dedupe_key: string;
   listing_id: string;
   kind: string;
@@ -65,9 +77,9 @@ function cloneDefaults(): NotificationSettings {
   return parseNotificationSettings(null);
 }
 
-/** Текущие настройки уведомлений из meta; повреждённый JSON заменяется дефолтами. */
-export function getNotificationSettings(db: Db): NotificationSettings {
-  const raw = getMeta(db, NOTIFICATION_SETTINGS_META_KEY);
+/** Текущие настройки уведомлений пользователя; повреждённый JSON заменяется дефолтами. */
+export function getNotificationSettings(db: Db, userId?: string | number | null): NotificationSettings {
+  const raw = getMeta(db, settingsKey(db, userId));
   if (!raw) return cloneDefaults();
   try {
     return parseNotificationSettings(JSON.parse(raw));
@@ -76,18 +88,23 @@ export function getNotificationSettings(db: Db): NotificationSettings {
   }
 }
 
-export function saveNotificationSettings(db: Db, settings: NotificationSettings): void {
-  setMeta(db, NOTIFICATION_SETTINGS_META_KEY, JSON.stringify(settings));
+export function saveNotificationSettings(
+  db: Db,
+  settings: NotificationSettings,
+  userId?: string | number | null
+): void {
+  setMeta(db, settingsKey(db, userId), JSON.stringify(settings));
 }
 
 export function patchNotificationSettings(
   db: Db,
-  patch: unknown
+  patch: unknown,
+  userId?: string | number | null
 ): { ok: true; settings: NotificationSettings } | { ok: false; error: string } {
-  const current = getNotificationSettings(db);
+  const current = getNotificationSettings(db, userId);
   const merged = mergeNotificationSettings(current, patch);
   if (!merged.ok) return merged;
-  saveNotificationSettings(db, merged.settings);
+  saveNotificationSettings(db, merged.settings, userId);
   return merged;
 }
 
@@ -95,24 +112,34 @@ export function getNotificationStatus(
   db: Db,
   mode: TelegramMode,
   now: number = Date.now(),
-  secretCipher?: SecretCipher
+  secretCipher?: SecretCipher,
+  userId?: string | number | null
 ): NotificationStatusDTO {
-  const settings = getNotificationSettings(db);
+  const scope = resolveUserId(db, userId);
+  const settings = getNotificationSettings(db, scope);
   const count = (sql: string, ...args: (string | number)[]): number =>
     Number((db.prepare(sql).get(...args) as { n: number }).n);
-  const pending = count("SELECT COUNT(*) AS n FROM notifications WHERE status = 'pending'");
-  const sent24h = count("SELECT COUNT(*) AS n FROM notifications WHERE status = 'sent' AND sent_at >= ?", now - DAY);
-  const failed24h = count("SELECT COUNT(*) AS n FROM notifications WHERE status = 'failed' AND created_at >= ?", now - DAY);
+  const pending = count("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'pending'", scope);
+  const sent24h = count(
+    "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'sent' AND sent_at >= ?",
+    scope,
+    now - DAY
+  );
+  const failed24h = count(
+    "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'failed' AND created_at >= ?",
+    scope,
+    now - DAY
+  );
   const lastSent = db
-    .prepare("SELECT MAX(sent_at) AS value FROM notifications WHERE status = 'sent'")
-    .get() as { value: number | null };
+    .prepare("SELECT MAX(sent_at) AS value FROM notifications WHERE user_id = ? AND status = 'sent'")
+    .get(scope) as { value: number | null };
   const nextAttempt = db
-    .prepare("SELECT MIN(next_attempt_at) AS value FROM notifications WHERE status = 'pending'")
-    .get() as { value: number | null };
+    .prepare("SELECT MIN(next_attempt_at) AS value FROM notifications WHERE user_id = ? AND status = 'pending'")
+    .get(scope) as { value: number | null };
   const lastError = db
-    .prepare("SELECT error FROM notifications WHERE error IS NOT NULL ORDER BY id DESC LIMIT 1")
-    .get() as { error: string } | undefined;
-  const configured = !!resolveTelegramTarget(db, mode, secretCipher);
+    .prepare("SELECT error FROM notifications WHERE user_id = ? AND error IS NOT NULL ORDER BY id DESC LIMIT 1")
+    .get(scope) as { error: string } | undefined;
+  const configured = !!resolveTelegramTarget(db, mode, secretCipher, scope);
   return {
     configured,
     enabled: settings.enabled && configured,
@@ -130,9 +157,13 @@ export function getNotificationStatus(
 export function getNotificationState(
   db: Db,
   mode: TelegramMode,
-  now: number = Date.now()
+  now: number = Date.now(),
+  userId?: string | number | null
 ): NotificationStateDTO {
-  return { settings: getNotificationSettings(db), status: getNotificationStatus(db, mode, now) };
+  return {
+    settings: getNotificationSettings(db, userId),
+    status: getNotificationStatus(db, mode, now, undefined, userId)
+  };
 }
 
 function mergeIds(raw: string, add: number[]): number[] {
@@ -161,21 +192,23 @@ export function enqueueListingNotification(
   listing: ListingNotificationSnapshot,
   watchlistIds: number[],
   now: number = Date.now(),
-  secretCipher?: SecretCipher
+  secretCipher?: SecretCipher,
+  userId?: string | number | null
 ): boolean {
   if (watchlistIds.length === 0) return false;
-  const settings = getNotificationSettings(db);
+  const scope = resolveUserId(db, userId);
+  const settings = getNotificationSettings(db, scope);
   if (!settings.enabled) return false;
   const demo = listing.source === "demo";
-  if (!resolveTelegramTarget(db, demo ? "demo" : "olx", secretCipher)) return false;
+  if (!resolveTelegramTarget(db, demo ? "demo" : "olx", secretCipher, scope)) return false;
   if (!passesDiscountThreshold(listing.discountPct, settings.minDiscountPct, listing.verdict)) return false;
   if (!passesNotificationFilter(listing.verdict, settings.filter)) return false;
   if (!passesPriceRange(listing.price, settings.minPrice, settings.maxPrice)) return false;
 
   const placeholders = watchlistIds.map(() => "?").join(",");
   const rules = db
-    .prepare(`SELECT id, notify, min_discount_pct FROM watchlists WHERE id IN (${placeholders})`)
-    .all(...watchlistIds) as unknown as { id: number; notify: number; min_discount_pct: number | null }[];
+    .prepare(`SELECT id, notify, min_discount_pct FROM watchlists WHERE id IN (${placeholders}) AND user_id = ?`)
+    .all(...watchlistIds, scope) as unknown as { id: number; notify: number; min_discount_pct: number | null }[];
   const qualified = rules
     .filter(
       (rule) =>
@@ -210,10 +243,11 @@ export function enqueueListingNotification(
     { demo }
   );
 
+  const dedupeKey = isDefaultUser(db, scope) ? listing.id : `${scope}:${listing.id}`;
   return withTransaction(db, () => {
     const existing = db
       .prepare("SELECT id, status, watchlist_ids FROM notifications WHERE dedupe_key = ?")
-      .get(listing.id) as { id: number; status: string; watchlist_ids: string } | undefined;
+      .get(dedupeKey) as { id: number; status: string; watchlist_ids: string } | undefined;
     if (existing) {
       if (existing.status !== "pending") return false;
       const merged = mergeIds(existing.watchlist_ids, qualified);
@@ -226,11 +260,12 @@ export function enqueueListingNotification(
     }
     db.prepare(
       `INSERT INTO notifications (
-        dedupe_key, listing_id, kind, priority, status, attempts, next_attempt_at,
+        user_id, dedupe_key, listing_id, kind, priority, status, attempts, next_attempt_at,
         created_at, sent_at, text, digest_line, error, watchlist_ids, discount_pct, source
-      ) VALUES (?, ?, 'alert', ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, ?, ?, ?)`
+      ) VALUES (?, ?, ?, 'alert', ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, ?, ?, ?)`
     ).run(
-      listing.id,
+      scope,
+      dedupeKey,
       listing.id,
       priority,
       now,
@@ -263,7 +298,7 @@ export interface NotificationDispatcherOptions {
   now?: () => number;
   log?: (message: string) => void;
   /** Подмена отправки для тестов; по умолчанию Telegram. */
-  send?: (html: string, opts: { demo: boolean; signal?: AbortSignal }) => Promise<TelegramSendResult>;
+  send?: (html: string, opts: { demo: boolean; signal?: AbortSignal; userId: string }) => Promise<TelegramSendResult>;
 }
 
 export interface NotificationDispatcher {
@@ -275,14 +310,14 @@ export interface NotificationDispatcher {
   pumpNow: () => Promise<void>;
 }
 
-function selectDue(db: Db, now: number, limit: number): NotificationRow[] {
+function selectDue(db: Db, now: number, limit: number, userId: string): NotificationRow[] {
   return db
     .prepare(
       `SELECT * FROM notifications
-       WHERE status = 'pending' AND next_attempt_at <= ?
+       WHERE user_id = ? AND status = 'pending' AND next_attempt_at <= ?
        ORDER BY priority ASC, created_at ASC LIMIT ?`
     )
-    .all(now, limit) as unknown as NotificationRow[];
+    .all(userId, now, limit) as unknown as NotificationRow[];
 }
 
 function markSent(db: Db, ids: number[], now: number): void {
@@ -344,9 +379,9 @@ export function createNotificationDispatcher(
   const log = opts.log ?? (() => undefined);
   const send =
     opts.send ??
-    ((html: string, sendOpts: { demo: boolean; signal?: AbortSignal }) =>
+    ((html, sendOpts) =>
       sendTelegramMessage(html, { db, secretCipher: opts.secretCipher, fetchImpl: opts.fetchImpl,
-        demo: sendOpts.demo, maxAttempts: 1, signal: sendOpts.signal }));
+        ...sendOpts, maxAttempts: 1 }));
 
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -354,30 +389,28 @@ export function createNotificationDispatcher(
   let controller: AbortController | null = null;
   let inFlight: Promise<void> | null = null;
 
-  const runPump = async (signal: AbortSignal): Promise<void> => {
-    const now = clock();
-    cleanupNotifications(db, now);
-    if (stopped || signal.aborted) return;
-
-    const settings = getNotificationSettings(db);
+  const pumpUser = async (userId: string, now: number, signal: AbortSignal): Promise<void> => {
+    const settings = getNotificationSettings(db, userId);
     if (!settings.enabled) return;
-    if (!resolveTelegramTarget(db, mode, opts.secretCipher)) return;
+    if (!resolveTelegramTarget(db, mode, opts.secretCipher, userId)) return;
     if (isQuietHours(settings.quietHours, now)) return;
 
     if (settings.mode === "digest") {
-      const last = Number(getMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY) ?? "0");
+      const digestKey = lastDigestKey(db, userId);
+      const last = Number(getMeta(db, digestKey) ?? "0");
       if (last > 0 && now - last < settings.digestMinutes * 60_000) return;
-      const due = selectDue(db, now, NOTIFICATION_LIMITS.maxDigestItems);
+      const due = selectDue(db, now, NOTIFICATION_LIMITS.maxDigestItems, userId);
       if (due.length === 0) return;
       const pending = Number(
-        (db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE status = 'pending'").get() as { n: number }).n
+        (db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'pending'")
+          .get(userId) as { n: number }).n
       );
       const html = buildDigestMessage(due, mode === "demo", Math.max(0, pending - due.length));
-      const result = await send(html, { demo: mode === "demo", signal });
+      const result = await send(html, { demo: mode === "demo", signal, userId });
       if (stopped || signal.aborted) return;
       if (result.ok) {
         markSent(db, due.map((row) => row.id), now);
-        setMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY, String(now));
+        setMeta(db, digestKey, String(now));
       } else {
         markFailed(db, due, result, now);
         log(`[notifications] дайджест не отправлен: ${result.error ?? "неизвестная ошибка"}`);
@@ -387,11 +420,11 @@ export function createNotificationDispatcher(
 
     // Мгновенный режим: не больше трёх сообщений за тик, чтобы не устраивать
     // шторм после тихих часов и не упираться в лимиты Telegram.
-    const due = selectDue(db, now, 3);
+    const due = selectDue(db, now, 3, userId);
     for (const row of due) {
       if (stopped || signal.aborted) return;
-      if (!db.prepare("SELECT 1 FROM notifications WHERE id=? AND status='pending'").get(row.id)) continue;
-      const result = await send(row.text, { demo: mode === "demo", signal });
+      if (!db.prepare("SELECT 1 FROM notifications WHERE id=? AND user_id=? AND status='pending'").get(row.id, userId)) continue;
+      const result = await send(row.text, { demo: mode === "demo", signal, userId });
       if (stopped || signal.aborted) return;
       if (result.ok) {
         markSent(db, [row.id], now);
@@ -400,6 +433,16 @@ export function createNotificationDispatcher(
       markFailed(db, [row], result, now);
       log(`[notifications] сигнал ${row.id} не отправлен: ${result.error ?? "неизвестная ошибка"}`);
       if (result.retryable) break;
+    }
+  };
+
+  const runPump = async (signal: AbortSignal): Promise<void> => {
+    const now = clock();
+    cleanupNotifications(db, now);
+    const due = db.prepare("SELECT DISTINCT user_id FROM notifications WHERE status = 'pending' AND next_attempt_at <= ?").all(now);
+    for (const row of due) {
+      if (stopped || signal.aborted) return;
+      await pumpUser(String(row.user_id), now, signal);
     }
   };
 
@@ -471,27 +514,30 @@ export function createNotificationDispatcher(
   };
 }
 
-/** Ограничение тестовых отправок: 30 секунд на процесс и режим. */
-const lastTestAt = new WeakMap<Db, Partial<Record<TelegramMode, number>>>();
+/** Ограничение тестовых отправок по профилю и режиму. */
+const lastTestAt = new WeakMap<Db, Map<string, number>>();
 
 export async function sendTestNotification(
   db: Db,
   mode: TelegramMode,
   now: number = Date.now(),
   secretCipher?: SecretCipher,
-  fetchImpl?: typeof fetch
+  fetchImpl?: typeof fetch,
+  userId?: string
 ): Promise<{ ok: true } | { ok: false; status: 409 | 429 | 502; error: string }> {
-  const target = resolveTelegramTarget(db, mode, secretCipher);
+  const scope = resolveUserId(db, userId);
+  const target = resolveTelegramTarget(db, mode, secretCipher, scope);
   if (!target) {
     return { ok: false, status: 409, error: "Telegram не настроен" };
   }
-  const previous = lastTestAt.get(db)?.[mode] ?? 0;
+  const key = `${mode}:${scope}`;
+  const perDb = lastTestAt.get(db) ?? new Map<string, number>();
+  const previous = perDb.get(key) ?? 0;
   if (previous > 0 && now - previous < NOTIFICATION_LIMITS.testCooldownMs) {
     const wait = Math.ceil((NOTIFICATION_LIMITS.testCooldownMs - (now - previous)) / 1000);
     return { ok: false, status: 429, error: `Повторная проверка возможна через ${wait} с` };
   }
-  const perDb = lastTestAt.get(db) ?? {};
-  perDb[mode] = now;
+  perDb.set(key, now);
   lastTestAt.set(db, perDb);
 
   const result = await sendTelegramMessage(formatTestMessage({ demo: mode === "demo" }), {

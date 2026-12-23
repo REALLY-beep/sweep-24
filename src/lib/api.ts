@@ -33,6 +33,17 @@ export interface MetaDTO {
   confidenceLabels: Record<string, string>;
 }
 
+/** Ошибка HTTP-ответа API: сообщение безопасно показывать, статус нужен для точечной обработки. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 /** Верхняя граница ожидания ответа API: зависший fetch превращается в ошибку, а не блокирует опрос. */
 const REQUEST_TIMEOUT_MS = 12_000;
 const NETWORK_ERROR_TEXT = "Нет связи с API. Запустите npm run dev или npm start.";
@@ -81,7 +92,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         // Внешняя отмена во время чтения тела ошибки не должна превращаться в HTTP-ошибку
         if (external?.aborted) throw e;
       }
-      throw new Error(initData && res.status === 401 ? telegramErrorMessage("mini", 401) : message);
+      throw new ApiError(initData && res.status === 401 ? telegramErrorMessage("mini", 401) : message, res.status);
     }
     try {
       return (await res.json()) as T;

@@ -273,7 +273,7 @@ function seedResetBlockMessage(info: DatabaseInspection): string | null {
 export function seedStarterWatchlists(db: Db, now: number = Date.now()): number {
   return withTransaction(db, () => {
     if (getMeta(db, STARTER_WATCHLISTS_META_KEY) === "1") return 0;
-    const existing = Number((db.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n);
+    const existing = Number(db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE user_id = 'default'").get()?.n);
     if (existing > 0) {
       setMeta(db, STARTER_WATCHLISTS_META_KEY, "1");
       return 0;
@@ -315,11 +315,11 @@ export function seedDemo(
     const blocked = seedResetBlockMessage(info);
     if (blocked && !opts.allowDestroyLive) throw new Error(blocked);
     // Настройки уведомлений — пользовательские, их не сбрасываем вместе с демо-данными.
-    const preservedSettings = getMeta(db, NOTIFICATION_SETTINGS_META_KEY);
     db.exec(
-      "DELETE FROM notifications; DELETE FROM alerts; DELETE FROM watchlists; DELETE FROM listings; DELETE FROM crawl_runs; DELETE FROM meta;"
+      "DELETE FROM notifications; DELETE FROM alerts; DELETE FROM watchlists; DELETE FROM user_listing_states; DELETE FROM listings; DELETE FROM crawl_runs;"
     );
-    if (preservedSettings != null) setMeta(db, NOTIFICATION_SETTINGS_META_KEY, preservedSettings);
+    db.prepare("DELETE FROM meta WHERE key != ? AND key NOT GLOB ?")
+      .run(NOTIFICATION_SETTINGS_META_KEY, `${NOTIFICATION_SETTINGS_META_KEY}:*`);
 
   // 1. Расписание появления случайных объявлений
     const caughtTimes: number[] = [];

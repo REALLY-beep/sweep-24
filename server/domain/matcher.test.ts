@@ -127,7 +127,11 @@ describe("матчер поисков", () => {
     expect(ps5.keywords).toEqual(["playstation", "5"]);
     expect(matchListing(ps5, generic("Sony PlayStation 5 Slim"))).toBe(true);
     expect(matchListing(ps5, generic("Sony PlayStation5"))).toBe(true);
+    expect(matchListing(ps5, generic("Sony PS5 Slim"))).toBe(true);
+    expect(matchListing(ps5, generic("Плейстешен 5 в хорошем состоянии"))).toBe(true);
+    expect(matchListing(parseQuery("пс5"), generic("Sony PlayStation 5"))).toBe(true);
     expect(matchListing(ps5, generic("Sony PlayStation 4"))).toBe(false);
+    expect(matchListing(ps5, generic("Sony PS4, 5 игр в комплекте"))).toBe(false);
 
     const glued = parseQuery("playstation5");
     expect(matchListing(glued, generic("Sony PlayStation 5"))).toBe(true);

@@ -57,8 +57,9 @@ describe("Подсказки при ошибках Telegram", () => {
     expect(telegramErrorMessage("test", 429)).toMatch(/через 30 секунд/);
   });
 
-  it("при 401 в Mini App предлагает открыть пульт заново через бота", () => {
-    expect(telegramErrorMessage("mini", 401)).toMatch(/Сеанс завершён.*\/app.*снова откройте пульт/);
+  it("при 401 в Mini App предлагает открыть пульт кнопкой в боте, без /app", () => {
+    expect(telegramErrorMessage("mini", 401)).toMatch(/Сеанс завершён.*«App»/);
+    expect(telegramErrorMessage("mini", 401)).not.toContain("/app");
   });
 
   it("не передаёт секреты и технические детали даже при неизвестной ошибке", () => {

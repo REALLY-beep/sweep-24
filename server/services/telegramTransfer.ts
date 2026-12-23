@@ -3,6 +3,7 @@ import { TELEGRAM_TRANSFER_MAX_BYTES, type TelegramTransferFile } from "../../sh
 import { type Db, withTransaction } from "../db";
 import { parseQuery } from "../domain/normalize";
 import { getNotificationSettings, saveNotificationSettings } from "./notifications";
+import { DEFAULT_PROFILE_ID, resolveUserId } from "./profiles";
 import { MAX_WATCHLISTS, validateWatchlistName, validateWatchlistQuery } from "./queries";
 
 type Mode = TelegramTransferFile["mode"];
@@ -62,15 +63,21 @@ export function validateTelegramTransfer(raw: unknown, mode: Mode): TelegramTran
   return { ...file, watchlists, notificationSettings: settings.settings };
 }
 
-export function exportTelegramTransfer(db: Db, mode: Mode, now = Date.now()): TelegramTransferFile {
+export function exportTelegramTransfer(db: Db, mode: Mode, now = Date.now(), userId?: string): TelegramTransferFile {
+  const scope = resolveUserId(db, userId);
   const watchlists = db.prepare(`SELECT query, name, active, notify, min_discount_pct AS minDiscountPct
-    FROM watchlists ORDER BY id`).all().map(w => ({ ...w, active: !!w.active, notify: !!w.notify }));
-  const listingStates = db.prepare(`SELECT source, external_id AS externalId, favorite, status FROM listings
-    WHERE source=? AND (favorite=1 OR status!='new') ORDER BY external_id LIMIT 20000`)
-    .all(mode).map(s => ({ ...s, favorite: !!s.favorite }));
+    FROM watchlists WHERE user_id = ? ORDER BY id`).all(scope).map(w => ({ ...w, active: !!w.active, notify: !!w.notify }));
+  const rows = scope === DEFAULT_PROFILE_ID
+    ? db.prepare(`SELECT source, external_id AS externalId, favorite, status FROM listings
+        WHERE source = ? AND (favorite = 1 OR status != 'new') ORDER BY external_id LIMIT 20000`).all(mode)
+    : db.prepare(`SELECT l.source, l.external_id AS externalId, s.favorite, s.status
+        FROM user_listing_states s JOIN listings l ON l.id = s.listing_id
+        WHERE l.source = ? AND s.user_id = ? AND (s.favorite = 1 OR s.status != 'new')
+        ORDER BY l.external_id LIMIT 20000`).all(mode, scope);
+  const listingStates = rows.map(s => ({ ...s, favorite: !!s.favorite }));
   return validateTelegramTransfer({
     format: "sweep-transfer", version: 1, exportedAt: now, mode, watchlists,
-    notificationSettings: getNotificationSettings(db), listingStates
+    notificationSettings: getNotificationSettings(db, scope), listingStates
   }, mode);
 }
 
@@ -78,16 +85,16 @@ function key(query: string) {
   return query.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-function plan(db: Db, file: TelegramTransferFile) {
-  const known = new Set(db.prepare("SELECT query FROM watchlists").all().map(row => key(String(row.query))));
+function plan(db: Db, file: TelegramTransferFile, scope: string) {
+  const existing = db.prepare("SELECT query FROM watchlists WHERE user_id = ?").all(scope);
+  const known = new Set(existing.map(row => key(String(row.query))));
   const additions = file.watchlists.filter(w => {
     const normalized = key(w.query);
     if (known.has(normalized)) return false;
     known.add(normalized);
     return true;
   });
-  const count = db.prepare("SELECT count(*) AS total FROM watchlists").get();
-  check(Number(count?.total) + additions.length <= MAX_WATCHLISTS);
+  check(existing.length + additions.length <= MAX_WATCHLISTS);
   const find = db.prepare("SELECT 1 FROM listings WHERE source=? AND external_id=?");
   const states = file.listingStates.filter(s => find.get(s.source, s.externalId));
   const report = {
@@ -97,23 +104,32 @@ function plan(db: Db, file: TelegramTransferFile) {
   return { additions, states, report };
 }
 
-export function previewTelegramTransfer(db: Db, raw: unknown, mode: Mode) {
-  return plan(db, validateTelegramTransfer(raw, mode)).report;
+export function previewTelegramTransfer(db: Db, raw: unknown, mode: Mode, userId?: string) {
+  return plan(db, validateTelegramTransfer(raw, mode), resolveUserId(db, userId)).report;
 }
 
-export function importTelegramTransfer(db: Db, raw: unknown, mode: Mode, now = Date.now()) {
+export function importTelegramTransfer(db: Db, raw: unknown, mode: Mode, now = Date.now(), userId?: string) {
   const file = validateTelegramTransfer(raw, mode);
+  const scope = resolveUserId(db, userId);
   return withTransaction(db, () => {
-    const { additions, states, report } = plan(db, file);
+    const { additions, states, report } = plan(db, file, scope);
     // Прямое создание без ретро-проверки и пополнения очереди.
-    const insert = db.prepare(`INSERT INTO watchlists(query,name,parsed_json,active,notify,min_discount_pct,created_at,matches_total)
-      VALUES(?,?,?,?,?,?,?,0)`);
+    const insert = db.prepare(`INSERT INTO watchlists(user_id,query,name,parsed_json,active,notify,min_discount_pct,created_at,matches_total)
+      VALUES(?,?,?,?,?,?,?,?,0)`);
     for (const w of additions) {
-      insert.run(w.query, w.name, JSON.stringify(parseQuery(w.query)), +w.active, +w.notify, w.minDiscountPct, now);
+      insert.run(scope, w.query, w.name, JSON.stringify(parseQuery(w.query)), +w.active, +w.notify, w.minDiscountPct, now);
     }
-    const update = db.prepare("UPDATE listings SET favorite=?, status=? WHERE source=? AND external_id=?");
-    for (const s of states) update.run(+s.favorite, s.status, s.source, s.externalId);
-    saveNotificationSettings(db, file.notificationSettings);
+    if (scope === DEFAULT_PROFILE_ID) {
+      const update = db.prepare("UPDATE listings SET favorite=?, status=? WHERE source=? AND external_id=?");
+      for (const s of states) update.run(+s.favorite, s.status, s.source, s.externalId);
+    } else {
+      const upsert = db.prepare(`INSERT INTO user_listing_states(user_id, listing_id, favorite, status, updated_at)
+        SELECT ?, id, ?, ?, ? FROM listings WHERE source = ? AND external_id = ?
+        ON CONFLICT(user_id, listing_id) DO UPDATE SET favorite = excluded.favorite,
+          status = excluded.status, updated_at = excluded.updated_at`);
+      for (const s of states) upsert.run(scope, +s.favorite, s.status, now, s.source, s.externalId);
+    }
+    saveNotificationSettings(db, file.notificationSettings, scope);
     return report;
   });
 }

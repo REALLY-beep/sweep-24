@@ -5,7 +5,8 @@ export const TELEGRAM_OFFICIAL_BOT_USERNAME = "sweep24_kz_bot";
 export const TELEGRAM_OFFICIAL_BOT_URL = `https://t.me/${TELEGRAM_OFFICIAL_BOT_USERNAME}`;
 export const TELEGRAM_PAIRING_TTL_MS = 10 * 60_000;
 export const TELEGRAM_TRANSFER_MAX_BYTES = 1_048_576;
-export const TELEGRAM_MINI_AUTH_MAX_AGE_SEC = 300;
+/** Допустимое опережение часов устройства при проверке auth_date (сек). */
+export const TELEGRAM_MINI_AUTH_CLOCK_SKEW_SEC = 300;
 /** Сессия Mini App, выданная после проверки initData; продлевается при каждом запросе. */
 export const TELEGRAM_MINI_SESSION_TTL_SEC = 12 * 3600;
 export const TELEGRAM_META = {

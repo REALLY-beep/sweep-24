@@ -14,6 +14,7 @@ import {
   normalizeWatchlistName,
   searchListings,
   setWatchlistActive,
+  updateListing,
   updateWatchlist,
   validateWatchlistName,
   watchlistDisplayName
@@ -560,6 +561,84 @@ describe("поиск по ленте", () => {
       watchlistQuery: "iphone 13 128",
       watchlistName: "iphone 13 128"
     });
+    fresh.close();
+  });
+
+  it("getAlerts изолирует алерты пользователей и отдаёт персональные статусы друга", () => {
+    const fresh = openDb(":memory:");
+    insertCustomListing(fresh, { id: "f-1", caughtAt: NOW - 3000, price: 120000, modelKey: "iphone-13", storageGb: 128 });
+    insertCustomListing(fresh, { id: "f-2", caughtAt: NOW - 2000, price: 130000, modelKey: "iphone-13", storageGb: 128 });
+    // Legacy-статусы владельца не должны попадать в карточки друга.
+    fresh.prepare("UPDATE listings SET favorite = 1, status = 'contacted' WHERE id = ?").run("f-1");
+
+    const owner = createWatchlist(fresh, "iphone 13 128", NOW);
+    expect(owner.ok).toBe(true);
+    if (!owner.ok) throw new Error("unreachable");
+    const ownerId = owner.data.watchlist.id;
+
+    const friend = createWatchlist(fresh, "iphone 13 128", NOW, {}, "43");
+    expect(friend.ok).toBe(true);
+    if (!friend.ok) throw new Error("unreachable");
+    expect(friend.data.retroMatched).toBe(2);
+    expect(friend.data.watchlist.matchesTotal).toBe(2);
+    const friendId = friend.data.watchlist.id;
+
+    const ownerAlerts = getAlerts(fresh, 10);
+    expect(ownerAlerts.every((a) => a.watchlistId === ownerId)).toBe(true);
+    expect(ownerAlerts.map((a) => a.listingId).sort()).toEqual(["f-1", "f-2"]);
+
+    const friendAlerts = getAlerts(fresh, 10, "43");
+    expect(friendAlerts.every((a) => a.watchlistId === friendId)).toBe(true);
+    expect(friendAlerts.map((a) => a.listingId).sort()).toEqual(["f-1", "f-2"]);
+    expect(friendAlerts.find((a) => a.listingId === "f-1")?.listing).toMatchObject({
+      favorite: false,
+      status: "new"
+    });
+    expect(friendAlerts.find((a) => a.listingId === "f-2")?.listing).toMatchObject({
+      favorite: false,
+      status: "new"
+    });
+
+    // Личная отметка друга не меняет legacy-статус владельца.
+    updateListing(fresh, "f-2", { favorite: true, status: "bought" }, "43");
+    expect(getAlerts(fresh, 10, "43").find((a) => a.listingId === "f-2")?.listing).toMatchObject({
+      favorite: true,
+      status: "bought"
+    });
+    expect(getAlerts(fresh, 10).find((a) => a.listingId === "f-2")?.listing).toMatchObject({
+      favorite: false,
+      status: "new"
+    });
+
+    // И наоборот: отметка друга на f-1 подменяет legacy-статус только для него.
+    updateListing(fresh, "f-1", { favorite: true, status: "contacted" }, "43");
+    expect(getAlerts(fresh, 10, "43").find((a) => a.listingId === "f-1")?.listing).toMatchObject({
+      favorite: true,
+      status: "contacted"
+    });
+    expect(getAlerts(fresh, 10).find((a) => a.listingId === "f-1")?.listing).toMatchObject({
+      favorite: true,
+      status: "contacted"
+    });
+    fresh.close();
+  });
+
+  it("getAlerts применяет лимит до JOIN и пропускает удалённые лоты", () => {
+    const fresh = openDb(":memory:");
+    insertCustomListing(fresh, { id: "d-1", caughtAt: NOW - 3000, price: 120000, modelKey: "iphone-13", storageGb: 128 });
+    insertCustomListing(fresh, { id: "d-2", caughtAt: NOW - 2000, price: 130000, modelKey: "iphone-13", storageGb: 128 });
+    insertCustomListing(fresh, { id: "d-3", caughtAt: NOW - 1000, price: 140000, modelKey: "iphone-13", storageGb: 128 });
+    const friend = createWatchlist(fresh, "iphone 13 128", NOW, {}, "43");
+    expect(friend.ok).toBe(true);
+    if (!friend.ok) throw new Error("unreachable");
+    expect(friend.data.retroMatched).toBe(3);
+
+    // Самый свежий алерт ссылается на удалённый лот: лимит 2 сначала выбирает d-3 и d-2,
+    // после JOIN остаётся только d-2 — более старый d-1 за пределы лимита не подтягивается.
+    fresh.prepare("DELETE FROM listings WHERE id = ?").run("d-3");
+    const alerts = getAlerts(fresh, 2, "43");
+    expect(alerts.map((a) => a.listingId)).toEqual(["d-2"]);
+    expect(alerts[0].listing.alertCount).toBe(0);
     fresh.close();
   });
 });

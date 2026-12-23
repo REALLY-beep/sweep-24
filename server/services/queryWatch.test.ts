@@ -106,6 +106,63 @@ afterAll(() => {
 });
 
 describe("queryWatch: проверка поисков без модели", () => {
+  it("проверяет конкретную модель телефона за пределами суточной ленты и сохраняет только совпадения", async () => {
+    const db = openDb(":memory:");
+    try {
+      const query = "айфон 13 pro 256 до 250к не битый";
+      addWatchlist(db, query);
+      const { adapter, calls } = adapterWith(() => [
+        queryOffer("catalog-match", "iPhone 13 Pro 256GB", 230_000),
+        queryOffer("catalog-storage", "iPhone 13 Pro 128GB", 230_000),
+        queryOffer("catalog-model", "iPhone 13 Pro Max 256GB", 230_000),
+        queryOffer("catalog-price", "iPhone 13 Pro 256GB", 270_000),
+        queryOffer("catalog-damage", "iPhone 13 Pro 256GB, разбит экран", 120_000)
+      ]);
+      const result = await checkQueryWatchlists(db, adapter, { includeCatalog: true, now: NOW, queue: true });
+      expect(result).toMatchObject({ status: "ok", checked: 1, fetched: 5, inserted: 1, matched: 1 });
+      expect(calls[0].searchParams.get("query")).toBe("iPhone 13 Pro");
+      expect(calls[0].searchParams.get("category_id")).toBe("85");
+      expect(db.prepare("SELECT external_id, model_key, storage_gb FROM listings").all()).toEqual([
+        { external_id: "catalog-match", model_key: "iphone-13-pro", storage_gb: 256 }
+      ]);
+      expect(count(db, "notifications")).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("сохраняет выдачу за первой страницей и продолжает с правильного смещения после ошибки OLX", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "playstation 5");
+      const [target] = getActiveQueryWatchlists(db);
+      let failDeep = true;
+      const { adapter, calls } = responseAdapter(url => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (offset === 50 && failDeep) return new Response("", { status: 429, headers: { "Retry-After": "60" } });
+        const offer = queryOffer(`ps-${offset}`, `Sony PS5 Slim ${offset}`, 150_000);
+        return Response.json({
+          ...payload([offer]),
+          links: offset < 100 ? { next: { href: `${API}?offset=${offset + 50}` } } : {}
+        });
+      });
+      const first = await checkQueryWatchlist(db, adapter, target, { now: NOW, deepOffset: 50, queue: true });
+      expect(first).toMatchObject({ status: "blocked", fetched: 1, inserted: 1, nextOffset: 50, retryAfterMs: 60_000 });
+      failDeep = false;
+      const second = await checkQueryWatchlist(db, adapter, target, { now: NOW, deepOffset: first.nextOffset, queue: true });
+      expect(second).toMatchObject({ status: "ok", fetched: 2, inserted: 1, nextOffset: 100 });
+      const third = await checkQueryWatchlist(db, adapter, target, { now: NOW, deepOffset: second.nextOffset, queue: true });
+      expect(third).toMatchObject({ status: "ok", fetched: 2, inserted: 1 });
+      expect(third.nextOffset).toBeUndefined();
+      expect(calls.map(url => url.searchParams.get("offset"))).toEqual(["0", "50", "0", "50", "0", "100"]);
+      expect(calls.every(url => url.searchParams.get("sort_by") === "created_at:desc")).toBe(true);
+      expect(count(db, "alerts")).toBe(3);
+      expect(count(db, "notifications")).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
   it("isQueryWatchlist отличает произвольный поиск от телефонного", () => {
     expect(isQueryWatchlist(parseQuery("ноутбук"))).toBe(true);
     expect(isQueryWatchlist(parseQuery("iphone 13 pro 256"))).toBe(false);
@@ -160,8 +217,8 @@ describe("queryWatch: проверка поисков без модели", () =
     expect(row).toMatchObject({
       external_id: "101",
       category: "electronics",
-      model_key: null,
-      model_name: null,
+      model_key: "g:asus-vivobook-16",
+      model_name: "ASUS VivoBook 16",
       brand: null,
       storage_gb: null,
       ram_gb: null,
@@ -408,6 +465,18 @@ describe("queryWatch: проверка поисков без модели", () =
       external_id: string;
     }[];
     expect(rows.map((r) => r.external_id)).toEqual(["701", "703"]);
+    const valuation = db.prepare(
+      "SELECT model_name, comps, market_estimate, range_low, range_high FROM listings WHERE external_id = '703'"
+    ).get();
+    expect(valuation).toMatchObject({
+      model_name: "ASUS VivoBook 16",
+      comps: 1,
+      market_estimate: 224000,
+      range_low: 168000,
+      range_high: 280000
+    });
+    expect(db.prepare("SELECT market_estimate FROM listings WHERE external_id = '701'").get())
+      .toMatchObject({ market_estimate: null });
     db.close();
   });
 

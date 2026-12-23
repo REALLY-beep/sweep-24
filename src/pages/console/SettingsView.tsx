@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { BellRing, Check, Monitor, RefreshCw, Save, TriangleAlert } from "lucide-react";
 import { useOutletContext } from "react-router-dom";
-import type { TelegramConnectionDTO } from "../../../shared/telegram";
 import { TelegramConnect } from "../../components/TelegramConnect";
+import { DataTransfer } from "../../components/DataTransfer";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import {
   NOTIFICATION_LIMITS,
@@ -19,6 +19,7 @@ import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { Led, Screw } from "../../components/ui";
 import { getDesktopBridge, type DesktopPreferences } from "../../lib/desktop";
+import type { ConsoleOutletContext } from "./ConsoleLayout";
 
 interface FormState {
   enabled: boolean;
@@ -110,16 +111,9 @@ export function SettingsView() {
   const [saving, setSaving] = useState(false);
   const [saveNote, setSaveNote] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const mini = isTelegramMiniApp();
-  const { telegram } = useOutletContext<{ telegram: ReturnType<typeof usePolling<TelegramConnectionDTO>> }>();
+  const { telegram, stats, watchlists, coverage } = useOutletContext<ConsoleOutletContext>();
   const connection = telegram.data;
-  const [demo, setDemo] = useState(false);
-  useEffect(() => {
-    const controller = new AbortController();
-    void api.stats(controller.signal).then(stats => setDemo(stats.ingestMode === "demo")).catch(() => {
-      // Не определяем режим по недоступности канала.
-    });
-    return () => controller.abort();
-  }, []);
+  const demo = stats.data?.ingestMode === "demo";
   useEffect(() => {
     notifications.refresh();
   }, [connection?.linked, notifications.refresh]);
@@ -291,7 +285,6 @@ export function SettingsView() {
       )}
 
       {data && status && form && settings && (
-        <>
           <div className="settings__grid">
             {/* ── Состояние канала ── */}
             <section className="panel setpanel" aria-labelledby="set-channel-title">
@@ -570,9 +563,36 @@ export function SettingsView() {
               </div>
             </section>
           </div>
+      )}
 
-          {/* ── Настольное приложение: фон и автозапуск ── */}
-          {!mini && <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">
+      {/* ── Перенос данных: локальный ПК всегда, Mini App — импорт для текущего профиля ── */}
+      <section className="panel setpanel setpanel--transfer" aria-labelledby="set-transfer-title">
+        <Screw className="panel__screw panel__screw--tl" />
+        <Screw className="panel__screw panel__screw--tr" />
+        <Screw className="panel__screw panel__screw--bl" />
+        <Screw className="panel__screw panel__screw--br" />
+        <div className="panel__head">
+          <div>
+            <span className="mono-label">СЕКЦИЯ 04.3 / ПЕРЕНОС ДАННЫХ</span>
+            <h2 id="set-transfer-title" className="panel__title">
+              Перенос данных
+            </h2>
+          </div>
+        </div>
+        <DataTransfer
+          dirty={dirty || saving}
+          onImported={() => {
+            setSaveNote(null);
+            notifications.refresh();
+            watchlists.refresh();
+            stats.refresh();
+            coverage.refresh();
+          }}
+        />
+      </section>
+
+      {/* ── Настольное приложение: фон и автозапуск ── */}
+      {data && status && form && settings && !mini && <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">
             <Screw className="panel__screw panel__screw--tl" />
             <Screw className="panel__screw panel__screw--tr" />
             <Screw className="panel__screw panel__screw--bl" />
@@ -707,8 +727,6 @@ export function SettingsView() {
               </>
             )}
           </section>}
-        </>
-      )}
     </div>
   );
 }

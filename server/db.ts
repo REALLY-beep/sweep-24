@@ -5,6 +5,10 @@ import type { Valuation } from "./domain/valuation";
 
 export type Db = DatabaseSync;
 
+export const NO_PERSONAL_LISTING_MARKS = `NOT EXISTS (
+  SELECT 1 FROM user_listing_states s WHERE s.listing_id = listings.id AND (s.favorite = 1 OR s.status != 'new')
+)`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS listings (
   id TEXT PRIMARY KEY,
@@ -52,7 +56,9 @@ CREATE TABLE IF NOT EXISTS listings (
   phone_processed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_listings_caught ON listings(caught_at DESC);
+CREATE INDEX IF NOT EXISTS idx_listings_source_caught ON listings(source, caught_at DESC);
 CREATE INDEX IF NOT EXISTS idx_listings_model ON listings(model_key);
+CREATE INDEX IF NOT EXISTS idx_listings_model_source_caught ON listings(model_key, source, caught_at DESC);
 CREATE INDEX IF NOT EXISTS idx_listings_city ON listings(city);
 CREATE INDEX IF NOT EXISTS idx_listings_verdict ON listings(verdict);
 CREATE INDEX IF NOT EXISTS idx_listings_price ON listings(price);
@@ -60,6 +66,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_listings_source_external ON listings(sourc
 
 CREATE TABLE IF NOT EXISTS watchlists (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT 'default',
   query TEXT NOT NULL,
   name TEXT,
   parsed_json TEXT NOT NULL,
@@ -79,9 +86,11 @@ CREATE TABLE IF NOT EXISTS alerts (
   UNIQUE(listing_id, watchlist_id)
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alerts_watchlist_created ON alerts(watchlist_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS notifications (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL DEFAULT 'default',
   dedupe_key TEXT NOT NULL UNIQUE,
   listing_id TEXT NOT NULL,
   kind TEXT NOT NULL DEFAULT 'alert',
@@ -101,6 +110,30 @@ CREATE TABLE IF NOT EXISTS notifications (
 CREATE INDEX IF NOT EXISTS idx_notifications_due ON notifications(status, next_attempt_at);
 CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS user_profiles (
+  user_id TEXT PRIMARY KEY,
+  chat_id TEXT NOT NULL,
+  username TEXT,
+  first_name TEXT,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_listing_states (
+  user_id TEXT NOT NULL,
+  listing_id TEXT NOT NULL,
+  favorite INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'new',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(user_id, listing_id)
+);
+CREATE INDEX IF NOT EXISTS idx_user_listing_states_user_fav ON user_listing_states(user_id, favorite);
+CREATE INDEX IF NOT EXISTS idx_user_listing_states_listing ON user_listing_states(listing_id);
+CREATE TRIGGER IF NOT EXISTS clear_deleted_listing_states AFTER DELETE ON listings
+BEGIN
+  DELETE FROM user_listing_states WHERE listing_id = OLD.id;
+END;
+
 CREATE TABLE IF NOT EXISTS crawl_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   source TEXT NOT NULL,
@@ -113,6 +146,7 @@ CREATE TABLE IF NOT EXISTS crawl_runs (
   note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_crawl_runs_started ON crawl_runs(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_crawl_runs_source_started ON crawl_runs(source, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_crawl_runs_source_status ON crawl_runs(source, status, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_crawl_runs_city_started ON crawl_runs(city, started_at DESC);
 
@@ -144,6 +178,15 @@ function migrateSchema(db: Db): void {
   if (!names.has("name")) {
     db.exec("ALTER TABLE watchlists ADD COLUMN name TEXT");
   }
+  if (!names.has("user_id")) {
+    db.exec("ALTER TABLE watchlists ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_watchlists_user ON watchlists(user_id, active)");
+  const notificationColumns = db.prepare("PRAGMA table_info(notifications)").all() as unknown as { name: string }[];
+  if (!notificationColumns.some((c) => c.name === "user_id")) {
+    db.exec("ALTER TABLE notifications ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, status, next_attempt_at)");
   const listingColumns = db.prepare("PRAGMA table_info(listings)").all() as unknown as { name: string }[];
   const listingNames = new Set(listingColumns.map((c) => c.name));
   if (!listingNames.has("phone_processed_at")) {
@@ -160,6 +203,39 @@ function migrateSchema(db: Db): void {
   }
 }
 
+const PREPARED_CACHE_LIMIT = 256;
+const preparedCaches = new WeakMap<Db, Map<string, ReturnType<Db["prepare"]>>>();
+
+/**
+ * Кэширует подготовленные SQLite-выражения на соединение (LRU).
+ * node:sqlite перекомпилирует statement при изменении схемы, а при закрытии базы
+ * финализирует его сам; ручной close() здесь не нужен.
+ */
+function installPreparedStatementCache(db: Db): void {
+  const originalPrepare = db.prepare;
+  const cache = new Map<string, ReturnType<Db["prepare"]>>();
+  preparedCaches.set(db, cache);
+  Object.defineProperty(db, "prepare", {
+    value(sql: string) {
+      const cached = cache.get(sql);
+      if (cached) {
+        cache.delete(sql);
+        cache.set(sql, cached);
+        return cached;
+      }
+      const stmt = originalPrepare.call(db, sql);
+      if (cache.size >= PREPARED_CACHE_LIMIT) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(sql, stmt);
+      return stmt;
+    },
+    writable: true,
+    configurable: true
+  });
+}
+
 export function openDb(dbPath?: string): Db {
   const file = dbPath ?? process.env.SWEEP_DB ?? path.join(process.cwd(), "data", "sweep.db");
   if (file !== ":memory:") {
@@ -168,7 +244,10 @@ export function openDb(dbPath?: string): Db {
   const db = new DatabaseSync(file);
   // SQLite lower() понимает только ASCII — для кириллицы в поиске по ленте нужна своя функция
   db.function("ru_lower", (s) => String(s ?? "").toLowerCase().replace(/ё/g, "е"));
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+  db.exec(
+    "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; " +
+      "PRAGMA busy_timeout = 5000; PRAGMA cache_size = -4000; PRAGMA foreign_keys = ON;"
+  );
   db.exec(SCHEMA);
   migrateSchema(db);
   // История увиденных OLX-лотов переживает ретеншн объявлений: старый лот,
@@ -176,6 +255,19 @@ export function openDb(dbPath?: string): Db {
   db.exec(
     "INSERT OR IGNORE INTO olx_seen_offers(external_id, first_seen_at, last_seen_at) SELECT external_id, caught_at, caught_at FROM listings WHERE source = 'olx'"
   );
+  // Профиль Telegram-владельца мог быть создан до появления мультиюзер-схемы.
+  const owner = db.prepare("SELECT value FROM meta WHERE key = 'telegram.owner_user_id'").get() as
+    | { value: string }
+    | undefined;
+  const chat = db.prepare("SELECT value FROM meta WHERE key = 'telegram.chat_id'").get() as
+    | { value: string }
+    | undefined;
+  if (owner && /^[1-9]\d{0,15}$/.test(owner.value) && chat?.value === owner.value) {
+    db.prepare(
+      `INSERT OR IGNORE INTO user_profiles(user_id, chat_id, created_at, last_seen_at) VALUES (?, ?, ?, ?)`
+    ).run(owner.value, chat.value, Date.now(), Date.now());
+  }
+  installPreparedStatementCache(db);
   return db;
 }
 

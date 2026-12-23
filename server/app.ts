@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { getMeta, type Db } from "./db";
-import { installApiAuth, isDirectLocalRequest } from "./apiAuth";
+import { installApiAuth, isDirectLocalRequest, requestUserId } from "./apiAuth";
+import { DEFAULT_PROFILE_ID, getUserProfile } from "./services/profiles";
 import { TELEGRAM_META, TELEGRAM_TRANSFER_MAX_BYTES } from "../shared/telegram";
 import {
   configureTelegramBot, createTelegramLink, disconnectTelegram, getTelegramStatus, registerTelegramCipher,
@@ -55,8 +56,8 @@ export interface AppOptions {
   db: Db;
   mode: "demo" | "olx";
   /**
-   * Немедленная проверка поиска без модели (произвольный запрос к OLX) после создания.
-   * Вызывается только для query-поисков; ошибки/таймаут не должны ломать создание поиска.
+   * Немедленная проверка поиска по тексту или одной модели после создания.
+   * Ошибки и таймаут не должны ломать создание поиска.
    */
   checkQueryWatchlists?: (opts: QueryCheckHookOptions) => Promise<QueryCheckHookResult> | QueryCheckHookResult;
   /**
@@ -230,7 +231,17 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       const large = error instanceof Error && "statusCode" in error && error.statusCode === 413;
       reply.code(large ? 413 : 400).send({ error: large ? "Файл больше 1 МиБ" : "Не удалось выполнить запрос Telegram" });
     });
-    telegram.get("/status", async () => status());
+    telegram.get("/status", async req => {
+      const current = status();
+      const scope = requestUserId(req, db);
+      return scope === DEFAULT_PROFILE_ID ? current : {
+        ...current,
+        linked: current.configured && Boolean(getUserProfile(db, scope)?.chatId),
+        linkedAt: null,
+        pairing: null,
+        lastError: null
+      };
+    });
     telegram.post("/configure", async (req, reply) => {
       const token = field(req.body, "token");
       if (typeof token !== "string") throw new Error();
@@ -259,16 +270,16 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       const url = field(req.body, "url");
       if (url !== null && typeof url !== "string") throw new Error();
       setTelegramMiniAppUrl(db, url);
-      return status();
+      return changed();
     });
-    telegram.get("/export", async (_req, reply) => {
-      const file = exportTelegramTransfer(db, mode, opts.now?.());
+    telegram.get("/export", async (req, reply) => {
+      const file = exportTelegramTransfer(db, mode, opts.now?.(), requestUserId(req, db));
       reply.header("Content-Disposition", `attachment; filename="${TRANSFER_FILENAME}"`);
       return file;
     });
     const limit = { bodyLimit: TELEGRAM_TRANSFER_MAX_BYTES };
-    telegram.post("/import/preview", limit, async req => previewTelegramTransfer(db, req.body, mode));
-    telegram.post("/import", limit, async req => importTelegramTransfer(db, req.body, mode, opts.now?.()));
+    telegram.post("/import/preview", limit, async req => previewTelegramTransfer(db, req.body, mode, requestUserId(req, db)));
+    telegram.post("/import", limit, async req => importTelegramTransfer(db, req.body, mode, opts.now?.(), requestUserId(req, db)));
   }, { prefix: "/api/telegram" });
 
   app.get("/api/health", async () => ({ ok: true, mode, now: Date.now() }));
@@ -310,7 +321,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     confidenceLabels: CONFIDENCE_LABELS
   }));
 
-  app.get("/api/stats", async () => getStats(db, mode));
+  app.get("/api/stats", async req => getStats(db, mode, opts.now?.(), requestUserId(req, db)));
 
   app.get("/api/listings", async (req, reply) => {
     const raw: Record<string, string | undefined> = {};
@@ -395,12 +406,12 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       limit: limit.value,
       offset: offset.value
     };
-    return searchListings(db, params);
+    return searchListings(db, params, requestUserId(req, db));
   });
 
   app.get("/api/listings/:id", async (req, reply) => {
     const { id } = req.params as { id: string };
-    const item = getListingDetail(db, id);
+    const item = getListingDetail(db, id, requestUserId(req, db));
     if (!item) {
       return reply.code(404).send({ error: "Объявление не найдено" });
     }
@@ -434,7 +445,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (patch.favorite === undefined && patch.status === undefined) {
       return reply.code(400).send({ error: "Укажите хотя бы одно поле: favorite или status" });
     }
-    const item = updateListing(db, id, patch);
+    const item = updateListing(db, id, patch, requestUserId(req, db));
     if (!item) {
       return reply.code(404).send({ error: "Объявление не найдено" });
     }
@@ -457,7 +468,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     return { parsed: parseQuery(raw.replace(/\s+/g, " ").trim()) };
   });
 
-  app.get("/api/watchlists", async () => ({ items: getWatchlists(db) }));
+  app.get("/api/watchlists", async req => ({ items: getWatchlists(db, requestUserId(req, db)) }));
 
   app.post("/api/watchlists", async (req, reply) => {
     if (!isRecord(req.body)) {
@@ -488,15 +499,16 @@ export function buildApp(opts: AppOptions): FastifyInstance {
         });
       }
     }
+    const scope = requestUserId(req, db);
     const res = createWatchlist(db, validated.clean, Date.now(), {
       name,
       notify: req.body.notify as boolean | undefined,
       minDiscountPct: req.body.minDiscountPct as number | null | undefined
-    });
+    }, scope);
     if (!res.ok) return reply.code(400).send({ error: res.error });
     let matched = 0;
     let watchlist = res.data.watchlist;
-    if (opts.checkQueryWatchlists && Array.isArray(watchlist.parsed.models) && watchlist.parsed.models.length === 0) {
+    if (opts.checkQueryWatchlists && Array.isArray(watchlist.parsed.models) && watchlist.parsed.models.length <= 1) {
       try {
         const checked = await opts.checkQueryWatchlists({ watchlistId: watchlist.id, queue: false });
         const n = Number(checked?.matched ?? 0);
@@ -506,7 +518,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       }
       // Всегда обновляем DTO после проверки: currentMatches должен учесть и ретро-алерты,
       // и совпадения немедленной проверки (даже если matched оказался 0 или хук упал).
-      watchlist = getWatchlists(db).find((w) => w.id === watchlist.id) ?? watchlist;
+      watchlist = getWatchlists(db, scope).find((w) => w.id === watchlist.id) ?? watchlist;
     }
     return reply.code(201).send({ ...res.data, watchlist, matched });
   });
@@ -553,19 +565,20 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (Object.keys(patch).length === 0) {
       return reply.code(400).send({ error: "Укажите хотя бы одно поле: name, active, notify или minDiscountPct" });
     }
-    if (!updateWatchlist(db, id, patch)) return reply.code(404).send({ error: "Поиск не найден" });
+    if (!updateWatchlist(db, id, patch, requestUserId(req, db))) return reply.code(404).send({ error: "Поиск не найден" });
     return { ok: true };
   });
 
-  app.get("/api/notifications", async () => getNotificationState(db, mode, opts.now?.() ?? Date.now()));
+  app.get("/api/notifications", async req => getNotificationState(db, mode, opts.now?.(), requestUserId(req, db)));
 
   app.patch("/api/notifications/settings", async (req, reply) => {
     if (!isRecord(req.body)) {
       return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
     }
-    const res = patchNotificationSettings(db, req.body);
+    const scope = requestUserId(req, db);
+    const res = patchNotificationSettings(db, req.body, scope);
     if (!res.ok) return reply.code(400).send({ error: res.error });
-    return getNotificationState(db, mode, opts.now?.() ?? Date.now());
+    return getNotificationState(db, mode, opts.now?.(), scope);
   });
 
   app.post("/api/notifications/test", async (req, reply) => {
@@ -575,7 +588,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (req.body && Object.keys(req.body).length > 0) {
       return reply.code(400).send({ error: "Тело запроса должно быть пустым" });
     }
-    const res = await sendTestNotification(db, mode, opts.now?.() ?? Date.now(), opts.secretCipher, opts.telegramFetchImpl);
+    const res = await sendTestNotification(db, mode, opts.now?.(), opts.secretCipher, opts.telegramFetchImpl, requestUserId(req, db));
     if (!res.ok) return reply.code(res.status).send({ error: res.error });
     return { ok: true };
   });
@@ -583,7 +596,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   app.delete("/api/watchlists/:id", async (req, reply) => {
     const id = parseId((req.params as { id?: unknown }).id);
     if (id === null) return reply.code(400).send({ error: "Некорректный id" });
-    if (!deleteWatchlist(db, id)) return reply.code(404).send({ error: "Поиск не найден" });
+    if (!deleteWatchlist(db, id, requestUserId(req, db))) return reply.code(404).send({ error: "Поиск не найден" });
     return { ok: true };
   });
 
@@ -592,10 +605,10 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (!rawLimit.ok) return reply.code(400).send({ error: rawLimit.error });
     const limit = parseIntegerParam(rawLimit.value, "limit", 24, 1, MAX_ALERTS_LIMIT);
     if (!limit.ok) return reply.code(400).send({ error: limit.error });
-    return { items: getAlerts(db, limit.value) };
+    return { items: getAlerts(db, limit.value, requestUserId(req, db)) };
   });
 
-  app.get("/api/coverage", async () => getCoverage(db, mode));
+  app.get("/api/coverage", async req => getCoverage(db, mode, opts.now?.(), requestUserId(req, db)));
 
   app.post("/api/demo/tick", async (req, reply) => {
     if (mode !== "demo") {

@@ -1,12 +1,12 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useOutletContext } from "react-router-dom";
 import { Info, MapPin, Plus, RefreshCw, TriangleAlert } from "lucide-react";
 import { api } from "../../lib/api";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import { cx, formatClock, formatNumber, formatTime, formatTimeSec, timeAgo } from "../../lib/format";
-import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { Led, RadarGlyph, Screw } from "../../components/ui";
+import type { ConsoleOutletContext } from "./ConsoleLayout";
 
 const RUN_STATUS: Record<string, { label: string; tone: "ok" | "warn" | "err" }> = {
   ok: { label: "ОК", tone: "ok" },
@@ -22,7 +22,7 @@ function formatAvgLatency(sec: number | null | undefined): string {
 
 export function CoverageView() {
   const now = useNow(1000);
-  const coverage = usePolling(api.coverage, 5000, []);
+  const { coverage } = useOutletContext<ConsoleOutletContext>();
   const [ticking, setTicking] = useState(false);
   const [tickNote, setTickNote] = useState<string | null>(null);
 

@@ -26,6 +26,7 @@ import type { Db } from "../db";
 import {
   getComps,
   getListingRow,
+  NO_PERSONAL_LISTING_MARKS,
   insertListing,
   nextListingId,
   withTransaction,
@@ -102,6 +103,7 @@ export interface OlxFeedBatch {
   offers: RawOlxListing[];
   organicCount: number;
   promotedCount: number;
+  hasNextPage?: boolean;
   skipped: { stale: number; noPrice: number; invalid: number; inactive: number; currency: number };
 }
 
@@ -222,6 +224,7 @@ interface OlxApiOffer {
 
 interface OlxApiPayload {
   data?: unknown;
+  links?: { next?: { href?: unknown } | null } | null;
   metadata?: {
     source?: { organic?: unknown; promoted?: unknown } | null;
   } | null;
@@ -313,7 +316,8 @@ function parseOffer(
   offer: OlxApiOffer | null | undefined,
   now: number,
   maxAgeMs: number | null,
-  queryMode = false
+  queryMode = false,
+  catalogPhone = false
 ): { listing?: RawOlxListing; skip?: SkipReason } {
   if (!offer || typeof offer !== "object") return { skip: "invalid" };
   const rawId = typeof offer.id === "number" || typeof offer.id === "string" ? String(offer.id).trim() : "";
@@ -373,8 +377,8 @@ function parseOffer(
   let isDamaged = false;
   let category = "phones";
 
-  if (queryMode) {
-    // Не-телефонное объявление: не применяем телефонные extractAttributes/модель/память.
+  if (queryMode && !catalogPhone) {
+    // Произвольный поиск: не применяем телефонные extractAttributes/модель/память.
     const text = norm(`${title} ${description}`);
     isDamaged = hasDamageText(text);
     let baseCondition: RawOlxListing["condition"] = "good";
@@ -441,7 +445,7 @@ function parseOffer(
 export function parseOlxApiBatch(
   payload: unknown,
   now: number,
-  opts: { maxAgeHours?: number | null; queryMode?: boolean } = {}
+  opts: { maxAgeHours?: number | null; queryMode?: boolean; catalogPhone?: boolean } = {}
 ): OlxFeedBatch {
   // Валидируем конверт ответа: 200 с JSON-ошибкой или изменившейся схемой не должен
   // выглядеть как успешный пустой обход. Пустой массив data — валидная пустая лента.
@@ -483,7 +487,7 @@ export function parseOlxApiBatch(
   const seen = new Set<string>();
 
   for (const idx of indices) {
-    const parsed = parseOffer(data[idx], now, maxAgeMs, queryMode);
+    const parsed = parseOffer(data[idx], now, maxAgeMs, queryMode, opts.catalogPhone);
     if (!parsed.listing) {
       if (parsed.skip === "stale") skipped.stale++;
       else if (parsed.skip === "no_price") skipped.noPrice++;
@@ -501,6 +505,7 @@ export function parseOlxApiBatch(
     offers,
     organicCount: indices.length,
     promotedCount: Math.max(0, data.length - indices.length),
+    hasNextPage: root.links == null ? undefined : Boolean(asString(root.links.next?.href)),
     skipped
   };
 }
@@ -577,6 +582,7 @@ export class OlxKzAdapter {
     url.searchParams.set("offset", String(Math.max(0, Math.floor(offset))));
     url.searchParams.set("limit", String(this.limit));
     url.searchParams.set("category_id", String(this.categoryId));
+    if (!url.searchParams.has("sort_by")) url.searchParams.set("sort_by", "created_at:desc");
     return url.toString();
   }
 
@@ -588,6 +594,7 @@ export class OlxKzAdapter {
     // category_id мог прийти в настроенном OLX_API_URL — произвольный поиск идёт без категории.
     url.searchParams.delete("category_id");
     url.searchParams.set("query", query);
+    if (!url.searchParams.has("sort_by")) url.searchParams.set("sort_by", "created_at:desc");
     return url.toString();
   }
 
@@ -595,17 +602,20 @@ export class OlxKzAdapter {
     return this.fetchBatch(this.buildUrl(opts.offset ?? 0), now, opts.signal, { maxAgeHours: this.maxAgeHours });
   }
 
-  /** Запрос произвольного поиска: старые объявления допускаются, разбор без телефонной модели. */
+  /** Поиск OLX по тексту: старые объявления допускаются. */
   async fetchQueryListings(
     query: string,
     now: number = Date.now(),
-    opts: { signal?: AbortSignal; offset?: number } = {}
+    opts: { signal?: AbortSignal; offset?: number; catalogPhone?: boolean } = {}
   ): Promise<OlxFeedBatch> {
     const q = query.trim();
     if (!q) throw new Error("Пустой поисковый запрос");
-    return this.fetchBatch(this.buildQueryUrl(q, opts.offset ?? 0), now, opts.signal, {
+    const url = new URL(this.buildQueryUrl(q, opts.offset ?? 0));
+    if (opts.catalogPhone) url.searchParams.set("category_id", String(this.categoryId));
+    return this.fetchBatch(url.toString(), now, opts.signal, {
       queryMode: true,
-      maxAgeHours: null
+      maxAgeHours: null,
+      catalogPhone: opts.catalogPhone
     });
   }
 
@@ -613,7 +623,7 @@ export class OlxKzAdapter {
     url: string,
     now: number,
     signal: AbortSignal | undefined,
-    parseOpts: { maxAgeHours?: number | null; queryMode?: boolean }
+    parseOpts: { maxAgeHours?: number | null; queryMode?: boolean; catalogPhone?: boolean }
   ): Promise<OlxFeedBatch> {
     const controller = new AbortController();
     let timedOut = false;
@@ -713,8 +723,10 @@ export interface OlxPollOptions {
   now?: number;
   silent?: boolean;
   signal?: AbortSignal;
-  /** Сколько страниц ленты запросить (1–2): 2 имеет смысл только для первичного заполнения */
+  /** Максимум страниц ленты за проход. */
   pages?: number;
+  /** Во время планового опроса следующая страница нужна только если первая не пересеклась с базой. */
+  stopAtKnownOffer?: boolean;
   /** Пауза между страницами ленты, мс (по умолчанию 1200) */
   pageDelayMs?: number;
   /** true — это первичный добор после запуска: замер перехвата помечается backfill и не идёт в статистику */
@@ -772,6 +784,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /** Generic-лот из произвольного поиска ещё не проходил телефонный конвейер. */
 function needsPhoneEnrichment(row: ListingRow): boolean {
   if (row.phone_processed_at != null) return false;
+  if (row.discovery_kind === "query" && row.model_key?.startsWith("g:")) return true;
   if (row.model_key != null || row.brand != null || row.storage_gb != null || row.ram_gb != null) return false;
   try {
     return (JSON.parse(row.valuation_json) as { method?: unknown }).method === "none";
@@ -785,12 +798,13 @@ function needsPhoneEnrichment(row: ListingRow): boolean {
  * id, favorite, status, caught_at и все прежние алерты. Новые телефонные поиски
  * получают алерты через matchAndAlert; очередь уведомлений дедуплицируется по лоту.
  */
-function enrichGenericPhoneListing(
+export function enrichGenericPhoneListing(
   db: Db,
   existing: ListingRow,
   r: RawOlxListing,
   now: number,
-  queue: boolean
+  queue: boolean,
+  watchlistId?: number
 ): number {
   return withTransaction(db, () => {
     const current = getListingRow(db, existing.id);
@@ -846,21 +860,29 @@ function enrichGenericPhoneListing(
         condition: r.condition
       },
       now,
-      { queue }
+      { queue, watchlistId }
     );
     return hits.length;
   });
 }
 
+const OLX_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+const lastOlxPruneAt = new WeakMap<Db, number>();
+
 function pruneOldOlxListings(db: Db, now: number): void {
+  // Ретеншн не нужно проверять каждые 25 секунд: тяжёлые DELETE по трём таблицам
+  // достаточно выполнять раз в 10 минут. Часы, ушедшие назад, запускают очистку снова.
+  const last = lastOlxPruneAt.get(db);
+  if (last !== undefined && now >= last && now - last < OLX_PRUNE_INTERVAL_MS) return;
   const cutoff = now - REAL_LISTING_RETENTION_MS;
   db.prepare(
-    "DELETE FROM notifications WHERE status = 'pending' AND listing_id IN (SELECT id FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new')"
+    `DELETE FROM notifications WHERE status = 'pending' AND listing_id IN (SELECT id FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new' AND ${NO_PERSONAL_LISTING_MARKS})`
   ).run(cutoff);
   db.prepare(
-    "DELETE FROM alerts WHERE listing_id IN (SELECT id FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new')"
+    `DELETE FROM alerts WHERE listing_id IN (SELECT id FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new' AND ${NO_PERSONAL_LISTING_MARKS})`
   ).run(cutoff);
-  db.prepare("DELETE FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new'").run(cutoff);
+  db.prepare(`DELETE FROM listings WHERE source = 'olx' AND caught_at < ? AND favorite = 0 AND status = 'new' AND ${NO_PERSONAL_LISTING_MARKS}`).run(cutoff);
+  lastOlxPruneAt.set(db, now);
 }
 
 /**
@@ -870,7 +892,7 @@ function pruneOldOlxListings(db: Db, now: number): void {
 export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOptions = {}): Promise<OlxPollResult> {
   const started = Date.now();
   const now = opts.now ?? started;
-  const pages = Math.min(2, Math.max(1, Math.floor(opts.pages ?? 1)));
+  const pages = Math.min(3, Math.max(1, Math.floor(opts.pages ?? 1)));
   try {
     const merged: RawOlxListing[] = [];
     // Время получения ответа страницы для каждого лота: в бою это момент после ответа OLX,
@@ -878,6 +900,7 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
     const detectedAtByExternal = new Map<string, number>();
     const discoveryKind = opts.backfill === true ? "backfill" : "category";
     const seen = new Set<string>();
+    const seenStmt = db.prepare("SELECT 1 AS x FROM olx_seen_offers WHERE external_id = ? LIMIT 1");
     let organicCount = 0;
     // Страницы обрабатываются независимо: если первая получена, а вторая упала,
     // результаты первой всё равно попадут в базу, а добор повторится на следующем опросе.
@@ -913,7 +936,8 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         detectedAtByExternal.set(offer.externalId, receivedAt);
         merged.push(offer);
       }
-      if (batch.organicCount < adapter.pageSize) break;
+      if (!(batch.hasNextPage ?? batch.organicCount >= adapter.pageSize)) break;
+      if (opts.stopAtKnownOffer && batch.offers.some(offer => seenStmt.get(offer.externalId))) break;
     }
     if (pagesFetched === 0 && pageError !== null) throw pageError;
 
@@ -921,7 +945,6 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
     merged.sort((a, b) => a.postedAt - b.postedAt);
 
     const existsStmt = db.prepare("SELECT * FROM listings WHERE source = 'olx' AND external_id = ? LIMIT 1");
-    const seenStmt = db.prepare("SELECT 1 AS x FROM olx_seen_offers WHERE external_id = ? LIMIT 1");
     let inserted = 0;
     let alerts = 0;
     const insertedIds: string[] = [];

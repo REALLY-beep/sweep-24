@@ -1,7 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { getMeta, openDb, setMeta, type Db } from "../db";
+import { DEFAULT_NOTIFICATION_SETTINGS } from "../../shared/notifications";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
+import { getUserProfile } from "./profiles";
+import { createWatchlist, getWatchlists } from "./queries";
 import type { SecretCipher } from "./telegramConnection";
 import { createTelegramBot, parsePriceInput } from "./telegramBot";
 
@@ -19,23 +22,26 @@ type Update = Record<string, unknown>;
 type Button = { text: string; callback_data?: string; web_app?: { url: string } };
 type Markup = { inline_keyboard: Button[][] };
 
-function msg(id: number, text: string): Update {
-  return { update_id: id, message: { from: { id: 42 }, chat: { type: "private", id: 42 }, text } };
+function msg(id: number, text: string, userId = 42): Update {
+  return { update_id: id, message: { from: { id: userId }, chat: { type: "private", id: userId }, text } };
 }
 
-function cb(id: number, data: string): Update {
+function cb(id: number, data: string, userId = 42): Update {
   return {
     update_id: id,
     callback_query: {
       id: `cb-${id}`,
-      from: { id: 42 },
+      from: { id: userId },
       data,
-      message: { message_id: 10, chat: { type: "private", id: 42 } }
+      message: { message_id: 10, chat: { type: "private", id: userId } }
     }
   };
 }
 
-async function runUpdates(updates: Update[], opts: { setup?: (db: Db) => void; holdEdit?: boolean } = {}) {
+async function runUpdates(
+  updates: Update[],
+  opts: { setup?: (db: Db) => void; holdEdit?: boolean; fileJson?: string } = {}
+) {
   const db = openDb(":memory:");
   setMeta(db, K.provider, "personal");
   setMeta(db, K.username, "sweep_test_bot");
@@ -59,6 +65,15 @@ async function runUpdates(updates: Update[], opts: { setup?: (db: Db) => void; h
       ? JSON.parse(init.body) as Record<string, unknown>
       : {};
     calls.push({ method, body });
+    if (url.includes("/file/bot")) {
+      return new Response(opts.fileJson ?? "", { status: 200 });
+    }
+    if (method === "getFile") {
+      return Response.json({
+        ok: true,
+        result: { file_path: "documents/settings.json", file_size: Buffer.byteLength(opts.fileJson ?? "") }
+      });
+    }
     if (method === "editMessageText" && opts.holdEdit) {
       return await new Promise<Response>((_, reject) => {
         const signal = init?.signal;
@@ -94,6 +109,13 @@ describe("Telegram-бот: меню и настройки", () => {
   it("/start присылает главное меню ровно из трёх кнопок, а «Статус» открывает поиски и пульт", async () => {
     const { calls } = await runUpdates([msg(1, "/start"), cb(2, "status")]);
 
+    const menuCall = calls.find((c) => c.method === "setChatMenuButton" && c.body.chat_id === undefined);
+    expect(menuCall?.body).toEqual({
+      menu_button: { type: "web_app", text: "App", web_app: { url: "https://example.test/" } }
+    });
+    const defaultMenu = calls.find((c) => c.method === "setChatMenuButton" && c.body.chat_id === 42);
+    expect(defaultMenu?.body).toEqual({ chat_id: 42, menu_button: { type: "default" } });
+
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(sent).toBeDefined();
     const mainButtons = flatButtons(sent!.body.reply_markup);
@@ -110,6 +132,61 @@ describe("Telegram-бот: меню и настройки", () => {
     const statusButtons = flatButtons(editedCall!.body.reply_markup);
     expect(statusButtons.some((b) => b.callback_data === "searches")).toBe(true);
     expect(statusButtons.some((b) => b.web_app?.url === "https://example.test/")).toBe(true);
+  });
+
+  it("на любое обычное или неизвестное сообщение подсказывает написать /start", async () => {
+    const { calls } = await runUpdates([msg(1, "привет"), msg(2, "/unknown")]);
+    const sent = calls.filter((c) => c.method === "sendMessage");
+    expect(sent).toHaveLength(2);
+    for (const message of sent) {
+      expect(String(message.body.text)).toContain("/start");
+      expect(flatButtons(message.body.reply_markup)).toHaveLength(3);
+    }
+  });
+
+  it("открывает второму аккаунту меню, свои поиски и отдельный ввод настроек", async () => {
+    const { calls, db } = await runUpdates([{
+      update_id: 1,
+      message: { from: { id: 43, username: "friend", first_name: "Друг" }, chat: { type: "private", id: 43 }, text: "/start" }
+    }, msg(2, "/searches", 43), cb(3, "price:min", 43), msg(4, "10к"), msg(5, "50к", 43)], {
+      setup: db => {
+        createWatchlist(db, "ноутбук", 1);
+        createWatchlist(db, "playstation 5", 1, {}, "43");
+      }
+    });
+    const friend = calls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 43);
+    expect(flatButtons(friend[0].body.reply_markup)).toHaveLength(3);
+    expect(String(friend[1].body.text)).toContain("playstation 5");
+    expect(String(friend[1].body.text)).not.toContain("ноутбук");
+    expect(getUserProfile(db, "43")).toMatchObject({ chatId: "43", username: "friend", firstName: "Друг" });
+    expect(getNotificationSettings(db).minPrice).toBeNull();
+    expect(getNotificationSettings(db, "43").minPrice).toBe(50_000);
+  });
+
+  it("принимает JSON настроек сразу документом, без команды /import, и применяет после подтверждения", async () => {
+    const transfer = JSON.stringify({
+      format: "sweep-transfer", version: 1, exportedAt: 1, mode: "olx",
+      watchlists: [{ query: "ноутбук", name: "ноут", active: true, notify: true, minDiscountPct: null }],
+      notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, filter: "deals" },
+      listingStates: []
+    });
+    const update: Update = {
+      update_id: 1,
+      message: {
+        from: { id: 43 }, chat: { type: "private", id: 43 },
+        document: { file_id: "doc-1", file_name: "sweep-transfer-v1.json", file_size: transfer.length }
+      }
+    };
+    const { calls, db } = await runUpdates([update, msg(2, "/confirm_import"), msg(3, "/confirm_import", 43)], { fileJson: transfer });
+    const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(sent[0]).toContain("Новых поисков: 1");
+    expect(sent[0]).toContain("/confirm_import");
+    expect(sent[1]).toContain("Сначала отправьте файл");
+    expect(sent[2]).toContain("Добавлено поисков: 1");
+    expect(getNotificationSettings(db).filter).not.toBe("deals");
+    expect(getNotificationSettings(db, "43").filter).toBe("deals");
+    expect(getWatchlists(db)).toEqual([]);
+    expect(getWatchlists(db, "43").map(w => w.query)).toEqual(["ноутбук"]);
   });
 
   it("callback отвечает сразу и не ждёт зависшего редактирования сообщения", async () => {

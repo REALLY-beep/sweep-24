@@ -72,7 +72,7 @@ export interface StartRadarOptions {
   tickMs?: number;
   /** Интервал опроса OLX в боевом режиме, мс (по умолчанию OLX_POLL_MS или 25 000) */
   olxPollMs?: number;
-  /** Интервал проверки поисков без модели (произвольные запросы), мс (по умолчанию OLX_QUERY_MS или 5 минут) */
+  /** Интервал целевых запросов OLX, мс (по умолчанию OLX_QUERY_MS или 5 минут). */
   olxQueryMs?: number;
   /** Сетевой стек для запросов к OLX (в Electron — net.fetch); по умолчанию fetch Node.js */
   fetchImpl?: FetchLike;
@@ -233,7 +233,8 @@ export function createOlxLoop(
     try {
       res = await pollOlxOnce(db, adapter, {
         signal: controller.signal,
-        pages: backfillDone ? 1 : 2,
+        pages: backfillDone ? 3 : 2,
+        stopAtKnownOffer: backfillDone,
         pageDelayMs,
         backfill: !backfillDone
       });
@@ -427,7 +428,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
           });
           try {
             const res = await Promise.race([
-              checkQueryWatchlists(db, olxAdapter, { watchlistId, queue: false, signal: controller.signal }),
+              checkQueryWatchlists(db, olxAdapter, { watchlistId, queue: false, signal: controller.signal, includeCatalog: true }),
               timeout
             ]);
             return { matched: res ? res.matched : 0 };
@@ -503,7 +504,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
       loop = createOlxLoop(db, adapter, pollMs, log);
       queryLoop = createQueryWatchLoop(db, adapter, queryPollMs, log);
       log(
-        `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч; поиски без модели — каждые ${Math.round(queryPollMs / 1000)} с`
+        `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч; целевые поиски — каждые ${Math.round(queryPollMs / 1000)} с`
       );
       loop.start();
       queryLoop.start();

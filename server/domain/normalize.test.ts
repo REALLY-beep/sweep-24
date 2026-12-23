@@ -316,4 +316,72 @@ describe("нормализатор запросов", () => {
     expect(elapsed).toBeLessThan(250);
     expect(hasDamageText("сколько ".repeat(5000))).toBe(false);
   });
+
+  it("кэшированные parseQuery и extractAttributes возвращают независимые копии", () => {
+    const first = parseQuery("iPhone 13 128 Алматы до 250к");
+    const second = parseQuery("iPhone 13 128 Алматы до 250к");
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
+    expect(first.tokens.length).toBeGreaterThan(0);
+
+    first.models.push("hacked-model");
+    first.keywords.push("hacked-keyword");
+    first.tokens[0].label = "hacked-label";
+    first.summary = "hacked-summary";
+
+    const third = parseQuery("iPhone 13 128 Алматы до 250к");
+    expect(third).toEqual(second);
+    expect(third.models).toEqual(["iphone-13"]);
+    expect(third.keywords).toEqual([]);
+    expect(third.tokens[0].label).not.toBe("hacked-label");
+    expect(third.summary).not.toBe("hacked-summary");
+
+    const attrs1 = extractAttributes("Samsung Galaxy S23 Ultra 256gb", "Состояние отличное");
+    const attrs2 = extractAttributes("Samsung Galaxy S23 Ultra 256gb", "Состояние отличное");
+    expect(attrs2).toEqual(attrs1);
+    expect(attrs2).not.toBe(attrs1);
+    attrs1.modelKey = "hacked";
+    attrs1.condition = "damaged";
+    const attrs3 = extractAttributes("Samsung Galaxy S23 Ultra 256gb", "Состояние отличное");
+    expect(attrs3).toEqual(attrs2);
+    expect(attrs3.modelKey).toBe("galaxy-s23-ultra");
+    expect(attrs3.condition).not.toBe("damaged");
+  });
+
+  it("extractStorageFromText корректно кэширует и число, и null", () => {
+    expect(extractStorageFromText("Pixel 8 16 ГБ ОЗУ")).toBeNull();
+    expect(extractStorageFromText("Pixel 8 16 ГБ ОЗУ")).toBeNull();
+    expect(extractStorageFromText("Pixel 8 16 ГБ ОЗУ 256 ГБ")).toBe(256);
+    expect(extractStorageFromText("Pixel 8 16 ГБ ОЗУ 256 ГБ")).toBe(256);
+  });
+
+  it("osaDistance переживает рост буферов на строках длиннее 64 символов", () => {
+    const referenceOsa = (a: string, b: string): number => {
+      const d = Array.from({ length: a.length + 1 }, () => new Array<number>(b.length + 1).fill(0));
+      for (let i = 0; i <= a.length; i++) d[i][0] = i;
+      for (let j = 0; j <= b.length; j++) d[0][j] = j;
+      for (let i = 1; i <= a.length; i++) {
+        for (let j = 1; j <= b.length; j++) {
+          const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+          d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
+          if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+            d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+          }
+        }
+      }
+      return d[a.length][b.length];
+    };
+
+    const longA = "iphone13pro256gb ".repeat(6) + "tail";
+    const longB = "iphone12pro128gb ".repeat(6) + "tale";
+    expect(longA.length).toBeGreaterThan(64);
+    expect(longB.length).toBeGreaterThan(64);
+    const expected = referenceOsa(longA, longB);
+    expect(osaDistance(longA, longB)).toBe(expected);
+    expect(osaDistance(longB, longA)).toBe(expected);
+    // После роста буферов короткие строки считаются как раньше.
+    expect(osaDistance("нот", "note")).toBe(4);
+    expect(osaDistance("abcd", "abdc")).toBe(1);
+    expect(osaDistance("a".repeat(80), "a".repeat(65))).toBe(15);
+  });
 });

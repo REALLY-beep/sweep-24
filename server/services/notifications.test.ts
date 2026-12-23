@@ -3,7 +3,11 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { getMeta, insertListing, openDb, type Db } from "../db";
+import { getMeta, insertListing, openDb, setMeta, type Db } from "../db";
+import { TELEGRAM_META } from "../../shared/telegram";
+import { ensureUserProfile } from "./profiles";
+import { createWatchlist, getWatchlists } from "./queries";
+import { registerTelegramCipher } from "./telegramConnection";
 import { matchAndAlert } from "../domain/alerts";
 import { parseQuery } from "../domain/normalize";
 import { buildValuation } from "../domain/valuation";
@@ -134,6 +138,58 @@ function snapshot(id: string, overrides: Partial<Parameters<typeof enqueueListin
   };
 }
 
+it("ставит один общий лот в две личные очереди и доставляет в разные чаты по их настройкам", async () => {
+  const db = openDb(":memory:");
+  try {
+    setMeta(db, TELEGRAM_META.provider, "personal");
+    setMeta(db, TELEGRAM_META.token, "fixture");
+    setMeta(db, TELEGRAM_META.owner, "101");
+    setMeta(db, TELEGRAM_META.chat, "101");
+    registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
+    ensureUserProfile(db, "202", { chatId: 202 }, NOW);
+    const owner = createWatchlist(db, "iphone 13 pro", NOW);
+    const friend = createWatchlist(db, "iphone 13 pro", NOW, {}, "202");
+    if (!owner.ok || !friend.ok) throw new Error("Не создались тестовые поиски");
+    patchNotificationSettings(db, { mode: "digest", digestMinutes: 30 }, "202");
+    const id = insertLot(db);
+    const hits = matchAndAlert(db, {
+      id, modelKey: "iphone-13-pro", modelName: "iPhone 13 Pro", storageGb: 128,
+      title: "iPhone 13 Pro", description: "", price: 150_000, city: "Алматы", condition: "good"
+    }, NOW, { queue: true });
+    expect(hits).toEqual([owner.data.watchlist.id, friend.data.watchlist.id]);
+    expect(db.prepare("SELECT user_id, dedupe_key, watchlist_ids FROM notifications ORDER BY id").all()).toEqual([
+      { user_id: "default", dedupe_key: id, watchlist_ids: JSON.stringify([owner.data.watchlist.id]) },
+      { user_id: "202", dedupe_key: `202:${id}`, watchlist_ids: JSON.stringify([friend.data.watchlist.id]) }
+    ]);
+    expect(getNotificationStatus(db, "olx", NOW).pending).toBe(1);
+    expect(getNotificationStatus(db, "olx", NOW, undefined, "202").pending).toBe(1);
+
+    const delivered = new Map<string, string>();
+    const fetchImpl: typeof fetch = async (_request, init) => {
+      const body = JSON.parse(String(init?.body)) as { chat_id: string; text: string };
+      delivered.set(String(body.chat_id), body.text);
+      return Response.json({ ok: true });
+    };
+    const dispatcher = createNotificationDispatcher(db, { mode: "olx", now: () => NOW, fetchImpl });
+    await dispatcher.pumpNow();
+    dispatcher.stop();
+    expect(delivered.size).toBe(2);
+    expect(delivered.get("101")).toContain("iPhone 13 Pro");
+    expect(delivered.get("101")).not.toContain("ДАЙДЖЕСТ");
+    expect(delivered.get("202")).toContain("ДАЙДЖЕСТ");
+    expect(getMeta(db, `${NOTIFICATION_LAST_DIGEST_META_KEY}:202`)).toBe(String(NOW));
+    expect(getMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY)).toBeNull();
+    expect(getNotificationStatus(db, "olx", NOW).sent24h).toBe(1);
+    expect(getNotificationStatus(db, "olx", NOW, undefined, "202").sent24h).toBe(1);
+
+    expect(await sendTestNotification(db, "olx", NOW, undefined, fetchImpl, "202")).toEqual({ ok: true });
+    expect(await sendTestNotification(db, "olx", NOW, undefined, fetchImpl)).toEqual({ ok: true });
+    expect(await sendTestNotification(db, "olx", NOW, undefined, fetchImpl, "202")).toMatchObject({ status: 429 });
+  } finally {
+    db.close();
+  }
+});
+
 beforeEach(() => {
   savedEnv = {};
   for (const key of ENV_KEYS) {
@@ -167,6 +223,18 @@ describe("миграция схемы уведомлений", () => {
       );
       INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total)
       VALUES ('iphone 13', '{"meaningful":true}', 1, 1, 0);
+      CREATE TABLE notifications (
+        id INTEGER PRIMARY KEY, dedupe_key TEXT NOT NULL UNIQUE, listing_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'alert', priority INTEGER NOT NULL DEFAULT 3,
+        status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at INTEGER NOT NULL, created_at INTEGER NOT NULL, sent_at INTEGER,
+        text TEXT NOT NULL, digest_line TEXT NOT NULL, error TEXT,
+        watchlist_ids TEXT NOT NULL DEFAULT '[]', discount_pct REAL, source TEXT NOT NULL DEFAULT 'olx'
+      );
+      INSERT INTO notifications(dedupe_key, listing_id, next_attempt_at, created_at, text, digest_line)
+      VALUES ('legacy-1', 'legacy-1', 2000, 2000, 'Старый сигнал', 'Старый сигнал');
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO meta VALUES ('telegram.owner_user_id', '101'), ('telegram.chat_id', '101');
       CREATE TABLE listings (
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL,
@@ -217,7 +285,7 @@ describe("миграция схемы уведомлений", () => {
 
     const db = openDb(file);
     const cols = (db.prepare("PRAGMA table_info(watchlists)").all() as unknown as { name: string }[]).map((c) => c.name);
-    expect(cols).toEqual(expect.arrayContaining(["notify", "min_discount_pct", "name"]));
+    expect(cols).toEqual(expect.arrayContaining(["notify", "min_discount_pct", "name", "user_id"]));
     const row = db.prepare("SELECT notify, min_discount_pct, name FROM watchlists").get() as {
       notify: number;
       min_discount_pct: number | null;
@@ -226,6 +294,10 @@ describe("миграция схемы уведомлений", () => {
     expect(row.notify).toBe(1);
     expect(row.min_discount_pct).toBeNull();
     expect(row.name).toBeNull();
+    expect(getWatchlists(db, "101")).toHaveLength(1);
+    expect(getWatchlists(db, "202")).toEqual([]);
+    expect(getNotificationStatus(db, "olx", 2000, undefined, "101").pending).toBe(1);
+    expect(getNotificationStatus(db, "olx", 2000, undefined, "202").pending).toBe(0);
 
     const listingCols = (db.prepare("PRAGMA table_info(listings)").all() as unknown as { name: string }[]).map(
       (c) => c.name
@@ -278,6 +350,7 @@ describe("миграция схемы уведомлений", () => {
         "sent_at",
         "watchlist_ids",
         "discount_pct",
+        "user_id",
         "source"
       ])
     );

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { Link, useNavigate, useOutletContext } from "react-router-dom";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -17,6 +17,7 @@ import { cx, formatTenge, timeAgo } from "../../lib/format";
 import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
+import type { ConsoleOutletContext } from "./ConsoleLayout";
 
 const EXAMPLES = [
   "ноутбук ASUS Vivobook 16 до 250к Алматы",
@@ -86,7 +87,7 @@ export function WatchlistsView() {
   const [discountDrafts, setDiscountDrafts] = useState<Record<number, string>>({});
   const [ruleNotice, setRuleNotice] = useState<string | null>(null);
 
-  const watchlists = usePolling(api.watchlists, 6000, []);
+  const { watchlists } = useOutletContext<ConsoleOutletContext>();
   const alerts = usePolling((signal) => api.alerts(6, signal), 5000, []);
   const notifications = usePolling(api.notifications, 30000, []);
 

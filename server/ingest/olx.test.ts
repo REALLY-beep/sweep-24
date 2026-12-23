@@ -1134,4 +1134,69 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
     expect(ageReason?.value).toContain("60 с");
     db.close();
   });
+
+  it("ретеншн удаляет старые лоты не чаще раза в 10 минут и срабатывает при откате часов", async () => {
+    const db = memoryDb();
+    const retention = 14 * 24 * 3600 * 1000;
+    const insertOld = (id: string, externalId: string, caughtAt: number) => {
+      db.prepare(
+        `INSERT INTO listings (
+           id, source, external_id, url, title, description, price, city, condition,
+           seller_name, posted_at, caught_at, latency_ms, valuation_json, created_at
+         ) VALUES (?, 'olx', ?, ?, 'iPhone 13 128GB', 'old', 100000, 'Алматы', 'good',
+           'Продавец', ?, ?, 1000, '{}', ?)`
+      ).run(
+        id,
+        externalId,
+        `https://www.olx.kz/d/obyavlenie/${externalId}.html`,
+        caughtAt - 1000,
+        caughtAt,
+        caughtAt
+      );
+    };
+    const listingIds = () =>
+      (db.prepare("SELECT id FROM listings ORDER BY id").all() as unknown as { id: string }[]).map((r) => r.id);
+
+    const { fetchImpl } = plannedFetch(() => jsonResponse(singleOrganic(makeOffer({ id: 501 }))));
+    const adapter = makeAdapter(fetchImpl);
+
+    // Первый проход всегда проверяет ретеншн: удаляет старый лот, его алерт и уведомление.
+    db.prepare(
+      "INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)"
+    ).run("pixel 8 256", JSON.stringify(parseQuery("pixel 8 256")), NOW);
+    const watchlistId = Number((db.prepare("SELECT last_insert_rowid() AS id").get() as { id: number }).id);
+    insertOld("old-1", "9001", NOW - retention - 1000);
+    db.prepare("INSERT INTO alerts(listing_id, watchlist_id, created_at, channel) VALUES ('old-1', ?, ?, 'in_app')").run(
+      watchlistId,
+      NOW
+    );
+    db.prepare(
+      `INSERT INTO notifications(user_id, dedupe_key, listing_id, kind, status, next_attempt_at, created_at, text, digest_line)
+       VALUES ('default', 'old-1', 'old-1', 'alert', 'pending', ?, ?, 'old', 'old')`
+    ).run(NOW, NOW);
+
+    await pollOlxOnce(db, adapter, { now: NOW, pages: 1, silent: true });
+    expect(listingIds()).not.toContain("old-1");
+    expect(
+      Number((db.prepare("SELECT COUNT(*) AS n FROM alerts WHERE listing_id = 'old-1'").get() as { n: number }).n)
+    ).toBe(0);
+    expect(
+      Number((db.prepare("SELECT COUNT(*) AS n FROM notifications WHERE listing_id = 'old-1'").get() as { n: number }).n)
+    ).toBe(0);
+
+    // В пределах 10 минут просроченный лот остаётся в базе.
+    insertOld("old-2", "9002", NOW - retention - 1000);
+    await pollOlxOnce(db, adapter, { now: NOW + 5 * 60 * 1000, pages: 1, silent: true });
+    expect(listingIds()).toContain("old-2");
+
+    // Через 10 минут очистка выполняется снова.
+    await pollOlxOnce(db, adapter, { now: NOW + 10 * 60 * 1000, pages: 1, silent: true });
+    expect(listingIds()).not.toContain("old-2");
+
+    // Если часы ушли назад, троттлинг не должен блокировать очистку.
+    insertOld("old-3", "9003", NOW - retention - 20_000);
+    await pollOlxOnce(db, adapter, { now: NOW + 60_000, pages: 1, silent: true });
+    expect(listingIds()).not.toContain("old-3");
+    db.close();
+  });
 });

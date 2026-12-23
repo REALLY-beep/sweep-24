@@ -10,6 +10,25 @@ import {
 } from "./ontology";
 import { expandTokens, fuzzyTokenEquals, hasAnySynonym, norm, words } from "./text";
 
+/** Небольшой LRU-кэш для чистых функций разбора: телефон перепарсивает те же тексты. */
+function lruGet<K, V>(cache: Map<K, V>, key: K): V | undefined {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
+
+function lruSet<K, V>(cache: Map<K, V>, key: K, value: V, limit: number): void {
+  if (!cache.has(key) && cache.size >= limit) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.delete(key);
+  cache.set(key, value);
+}
+
 export type TokenKind =
   | "model"
   | "storage"
@@ -100,13 +119,12 @@ function isNegationRoot(token: string): boolean {
   return NEGATION_ROOT_RES.some((re) => re.test(token));
 }
 
-/**
- * Ищет упоминание дефектов с учётом отрицаний. Работает по токенам за линейное время:
- * «не битый», «без сколов и трещин», «сколов и трещин нет» — не дефект;
- * «сколько стоит» и «несколько царапин» — тоже не дефект.
- */
-export function hasDamageText(text: string): boolean {
-  const tokens = norm(text).match(/[a-zа-я0-9]+/g);
+const DAMAGE_TEXT_CACHE = new Map<string, boolean>();
+const DAMAGE_TEXT_CACHE_LIMIT = 1024;
+const DAMAGE_TEXT_CACHE_MAX_LENGTH = 4096;
+
+function computeDamageText(normalized: string): boolean {
+  const tokens = normalized.match(/[a-zа-я0-9]+/g);
   if (!tokens || tokens.length === 0) return false;
   const dead = new Array<boolean>(tokens.length).fill(false);
 
@@ -163,6 +181,24 @@ export function hasDamageText(text: string): boolean {
   if (/(?:^| )не включается(?: |$)/.test(keptText)) return true;
   if (/(?:^| )не читает(?: |$)/.test(keptText)) return true;
   return kept.some((tok) => DAMAGE_TOKEN_RES.some((re) => re.test(tok)));
+}
+
+/**
+ * Ищет упоминание дефектов с учётом отрицаний. Работает по токенам за линейное время:
+ * «не битый», «без сколов и трещин», «сколов и трещин нет» — не дефект;
+ * «сколько стоит» и «несколько царапин» — тоже не дефект.
+ */
+export function hasDamageText(text: string): boolean {
+  const normalized = norm(text);
+  // Очень длинные строки не кэшируем, чтобы не раздувать память на слабом устройстве.
+  const cacheable = normalized.length <= DAMAGE_TEXT_CACHE_MAX_LENGTH;
+  if (cacheable) {
+    const cached = lruGet(DAMAGE_TEXT_CACHE, normalized);
+    if (cached !== undefined) return cached;
+  }
+  const result = computeDamageText(normalized);
+  if (cacheable) lruSet(DAMAGE_TEXT_CACHE, normalized, result, DAMAGE_TEXT_CACHE_LIMIT);
+  return result;
 }
 
 const NUM_GROUPED_RE = "\\d{1,3}(?:[ \\u00a0]\\d{3})+";
@@ -506,9 +542,17 @@ export function extractStorage(input: string): { storage: number | null; rest: s
   return { storage: null, rest };
 }
 
+const STORAGE_FROM_TEXT_CACHE = new Map<string, number | null>();
+const STORAGE_FROM_TEXT_CACHE_LIMIT = 1024;
+
 /** Ищет память накопителя в произвольном тексте (общая логика для запросов и адаптера OLX). */
 export function extractStorageFromText(text: string): number | null {
-  return extractStorage(String(text ?? "")).storage;
+  const key = String(text ?? "");
+  const cached = lruGet(STORAGE_FROM_TEXT_CACHE, key);
+  if (cached !== undefined) return cached;
+  const storage = extractStorage(key).storage;
+  lruSet(STORAGE_FROM_TEXT_CACHE, key, storage, STORAGE_FROM_TEXT_CACHE_LIMIT);
+  return storage;
 }
 
 /** Ищет объём ОЗУ в паре «ОЗУ/память», если память накопителя совпадает (или ещё не известна). */
@@ -523,13 +567,26 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function extractCity(input: string): { city: string | null; rest: string } {
+type WordPattern = { city: string; re: RegExp };
+
+/** Городские алиасы и фразы-исключения компилируются один раз, а не на каждый parseQuery. */
+const CITY_PATTERNS: WordPattern[] = (() => {
   const pairs: { city: string; alias: string }[] = [];
   for (const c of CITIES) for (const a of c.aliases) pairs.push({ city: c.name, alias: norm(a) });
   pairs.sort((a, b) => b.alias.length - a.alias.length);
+  return pairs.map(({ city, alias }) => ({
+    city,
+    re: new RegExp(`(^|[\\s,;(])${escapeRegExp(alias)}(?=$|[\\s,;).!?])`, "i")
+  }));
+})();
+
+const DAMAGE_EXCLUDE_RES: RegExp[] = [...DAMAGE_EXCLUDE_PATTERNS]
+  .sort((a, b) => b.length - a.length)
+  .map((phrase) => new RegExp(`(^|[\\s,;(])${escapeRegExp(phrase)}(?=$|[\\s,;).!?])`, "i"));
+
+function extractCity(input: string): { city: string | null; rest: string } {
   let rest = input;
-  for (const { city, alias } of pairs) {
-    const re = new RegExp(`(^|[\\s,;(])${escapeRegExp(alias)}(?=$|[\\s,;).!?])`, "i");
+  for (const { city, re } of CITY_PATTERNS) {
     if (re.test(rest)) {
       rest = rest.replace(re, " ");
       return { city, rest };
@@ -541,8 +598,7 @@ function extractCity(input: string): { city: string | null; rest: string } {
 function extractExclude(input: string): { exclude: boolean; rest: string } {
   let rest = input;
   let exclude = false;
-  for (const phrase of [...DAMAGE_EXCLUDE_PATTERNS].sort((a, b) => b.length - a.length)) {
-    const re = new RegExp(`(^|[\\s,;(])${escapeRegExp(phrase)}(?=$|[\\s,;).!?])`, "i");
+  for (const re of DAMAGE_EXCLUDE_RES) {
     if (re.test(rest)) {
       exclude = true;
       rest = rest.replace(re, " ");
@@ -711,8 +767,23 @@ export function formatTenge(n: number): string {
   return `${Math.round(n).toLocaleString("ru-RU").replace(/\u00a0/g, " ")} ₸`;
 }
 
+const PARSED_QUERY_CACHE = new Map<string, ParsedQuery>();
+const PARSED_QUERY_CACHE_LIMIT = 256;
+
+function cloneParsedQuery(parsed: ParsedQuery): ParsedQuery {
+  return {
+    ...parsed,
+    models: [...parsed.models],
+    modelNames: [...parsed.modelNames],
+    keywords: [...parsed.keywords],
+    tokens: parsed.tokens.map((t) => ({ ...t }))
+  };
+}
+
 export function parseQuery(raw: string): ParsedQuery {
   const original = String(raw ?? "").trim();
+  const cached = lruGet(PARSED_QUERY_CACHE, original);
+  if (cached) return cloneParsedQuery(cached);
   let s = norm(original);
   // Сленговые сокращения «пм» / «pm» = Pro Max
   s = s.replace(/(^|\s)(пм|pm)(?=\s|$)/g, " pro max ").replace(/\s+/g, " ").trim();
@@ -758,7 +829,7 @@ export function parseQuery(raw: string): ParsedQuery {
   if (exclude.exclude) parts.push("без дефектов");
   if (keywords.length) parts.push(keywords.join(", "));
 
-  return {
+  const result: ParsedQuery = {
     raw: original,
     models: foundModels.map((m) => m.key),
     modelNames: foundModels.map((m) => m.name),
@@ -772,6 +843,8 @@ export function parseQuery(raw: string): ParsedQuery {
     summary: parts.join(" · ") || "Не распознано",
     meaningful
   };
+  lruSet(PARSED_QUERY_CACHE, original, cloneParsedQuery(result), PARSED_QUERY_CACHE_LIMIT);
+  return result;
 }
 
 /** Извлечение атрибутов из сырого объявления (для боевого адаптера OLX) */
@@ -783,8 +856,13 @@ export interface ExtractedAttributes {
   isDamaged: boolean;
 }
 
+const EXTRACTED_ATTRIBUTES_CACHE = new Map<string, ExtractedAttributes>();
+const EXTRACTED_ATTRIBUTES_CACHE_LIMIT = 1024;
+
 export function extractAttributes(title: string, description = ""): ExtractedAttributes {
   const text = norm(`${title} ${description}`);
+  const cached = lruGet(EXTRACTED_ATTRIBUTES_CACHE, text);
+  if (cached) return { ...cached };
   const models = detectModels(text);
   const model = models[0] ?? null;
   const stor = extractStorage(text).storage;
@@ -795,13 +873,15 @@ export function extractAttributes(title: string, description = ""): ExtractedAtt
   else if (/(б\/у|(^|\s)бу(?=\s|,|\.|$)|пользовал|потертост|царапин|акб \d{2}%|износ)/.test(text)) condition = "used";
   // Память не выдумываем: если её нет в тексте, оставляем null (оценка возьмёт ближайший приор)
   const storage = stor ?? null;
-  return {
+  const result: ExtractedAttributes = {
     modelKey: model?.key ?? null,
     modelName: model?.name ?? null,
     storageGb: storage,
     condition,
     isDamaged: damaged
   };
+  lruSet(EXTRACTED_ATTRIBUTES_CACHE, text, result, EXTRACTED_ATTRIBUTES_CACHE_LIMIT);
+  return { ...result };
 }
 
 export { modelByKey };

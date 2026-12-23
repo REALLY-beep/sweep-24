@@ -14,6 +14,17 @@ import { ThemeToggle } from "../../components/ThemeToggle";
 import { Onboarding } from "../../components/Onboarding";
 import { StatusModal } from "../../components/StatusModal";
 import { useDesktopUpdater } from "../../lib/useDesktopUpdater";
+import type { CoverageDTO, StatsDTO, WatchlistDTO } from "../../../shared/types";
+import type { TelegramConnectionDTO } from "../../../shared/telegram";
+
+export interface ConsoleOutletContext {
+  telegram: ReturnType<typeof usePolling<TelegramConnectionDTO>>;
+  stats: ReturnType<typeof usePolling<StatsDTO>>;
+  watchlists: ReturnType<typeof usePolling<{ items: WatchlistDTO[] }>>;
+  coverage: ReturnType<typeof usePolling<CoverageDTO>>;
+  openOnboarding?: () => void;
+  openStatus?: () => void;
+}
 
 const NAV = [
   { to: "/console", end: true, index: "01", label: "Сигнал", icon: Activity, key: "feed" },
@@ -58,6 +69,8 @@ export function ConsoleLayout() {
   const [tourOpen, setTourOpen] = useState(() => !mini && !hasSeenOnboarding());
   const [statusOpen, setStatusOpen] = useState(false);
   const desktop = useDesktopUpdater();
+  const key =
+    NAV.find((n) => (n.end ? location.pathname === n.to : location.pathname.startsWith(n.to)))?.key ?? "feed";
   const statsPoll = usePolling(api.stats, 6000, []);
   const [pairing, setPairing] = useState(false);
   const telegram = usePolling(api.telegramStatus, pairing ? 3500 : 12000);
@@ -69,13 +82,12 @@ export function ConsoleLayout() {
     return () => window.removeEventListener("focus", telegram.refresh);
   }, [telegram.refresh]);
   const watchlistsPoll = usePolling(api.watchlists, 9000, []);
-  const coveragePoll = usePolling(api.coverage, 12000, []);
+  // На странице покрытия журнал нужен чаще; в остальных разделах достаточно 12 секунд.
+  const coveragePoll = usePolling(api.coverage, key === "coverage" ? 5000 : 12000, []);
   const { data: stats, error: statsError, lastSuccessAt: statsAt } = statsPoll;
   const { data: watchlists, error: watchlistsError } = watchlistsPoll;
   const { data: coverage, error: coverageError } = coveragePoll;
 
-  const key =
-    NAV.find((n) => (n.end ? location.pathname === n.to : location.pathname.startsWith(n.to)))?.key ?? "feed";
   const meta = TITLES[key];
   const wlCount = watchlists?.items.filter((w) => w.active).length ?? 0;
   const pendingCount = stats?.notificationsPending ?? 0;
@@ -309,9 +321,12 @@ export function ConsoleLayout() {
         <main className="console-content">
           <Outlet context={{
             telegram,
+            stats: statsPoll,
+            watchlists: watchlistsPoll,
+            coverage: coveragePoll,
             openOnboarding: mini ? undefined : () => setTourOpen(true),
             openStatus: mini ? undefined : () => setStatusOpen(true)
-          }} />
+          } satisfies ConsoleOutletContext} />
         </main>
 
         <footer className="console-foot mono-label">
