@@ -5,7 +5,7 @@
 [![CI](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Node](https://img.shields.io/badge/node-%3E%3D24-black)
-![Version](https://img.shields.io/badge/version-0.8.3-black)
+![Version](https://img.shields.io/badge/version-0.8.5-black)
 
 **Русская версия:** [README.ru.md](README.ru.md)
 
@@ -44,18 +44,18 @@ Catalog: **40 models × 10 brands** (Apple, Samsung, Xiaomi/Redmi/Poco, Google P
 
 Download the latest archive from [GitHub Releases](https://github.com/REALLY-beep/sweep-24/releases):
 
-- `SWEEP-24-0.8.3-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
-- `SWEEP-24-0.8.3-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
+- `SWEEP-24-0.8.5-win32-x64.zip` — portable folder with `SWEEP-24.exe`; no browser, Node.js or server installation required.
+- `SWEEP-24-0.8.5-win32-x64.zip.sha256` — SHA-256 checksum computed by the Release workflow and attached next to the ZIP asset.
 
-The ZIP is built and checked by the Release workflow on Windows (tag push `v0.8.3`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
+The ZIP is built and checked by the Release workflow on Windows (tag push `v0.8.5`); the same archive contains `LICENSE` and `THIRD-PARTY-NOTICES.txt` inside `resources\app`.
 
 Verify and run on Windows (PowerShell):
 
 ```powershell
-((Get-Content .\SWEEP-24-0.8.3-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
-  if ((Get-FileHash .\SWEEP-24-0.8.3-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
+((Get-Content .\SWEEP-24-0.8.5-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
+  if ((Get-FileHash .\SWEEP-24-0.8.5-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
 }
-Expand-Archive .\SWEEP-24-0.8.3-win32-x64.zip -DestinationPath .\SWEEP-24
+Expand-Archive .\SWEEP-24-0.8.5-win32-x64.zip -DestinationPath .\SWEEP-24
 .\SWEEP-24\SWEEP-24.exe
 ```
 

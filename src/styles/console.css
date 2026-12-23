@@ -294,6 +294,7 @@
 
 /* Кнопка «Статус работы»: показывает состояние эфира и открывает диагностику и обновления */
 .topbar__statusbtn {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -344,14 +345,39 @@
   letter-spacing: 0.06em;
   color: var(--muted);
 }
-.topbar__statusbtn-dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
+/* Плашка нового обновления: выезжает вверх из кнопки статуса и не влияет на раскладку топбара */
+.topbar__update-badge {
+  position: absolute;
+  left: 10px;
+  bottom: calc(100% + 4px);
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
   border-radius: 1px;
-  background: var(--red);
-  box-shadow: 0 0 0 2px var(--red-tint-10);
-  animation: ledpulse 1.9s var(--ease) infinite;
+  background: var(--red-fill);
+  color: #fff;
+  font-family: var(--font-mono);
+  font-size: 8px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: none;
+  transform-origin: left bottom;
+  animation: updateBadgeOut 0.32s var(--ease) both;
+}
+@keyframes updateBadgeOut {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scaleY(0.5);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scaleY(1);
+  }
 }
 
 .console-content {
@@ -520,6 +546,9 @@
   min-width: 0;
 }
 .feed__inspector {
+  position: sticky;
+  top: 14px;
+  align-self: start;
   min-width: 0;
 }
 .feed__strip {
@@ -850,10 +879,10 @@
 /* ─────────── Карточка сигнала (инспектор) ─────────── */
 
 .inspector {
-  position: sticky;
-  top: 14px;
   max-height: calc(100vh - 28px);
+  max-height: calc(100dvh - 28px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   background: var(--panel);
 }
 .inspector--empty {
@@ -4262,7 +4291,7 @@
     display: none;
   }
   .topbar {
-    padding: 16px 16px 12px;
+    padding: 24px 16px 12px;
     align-items: flex-start;
   }
   .topbar__sub {
@@ -4346,6 +4375,9 @@
   .topbar {
     flex-wrap: wrap;
     gap: 10px;
+  }
+  .topbar:has(.topbar__update-badge) {
+    row-gap: 24px;
   }
   .topbar__status {
     flex-wrap: wrap;

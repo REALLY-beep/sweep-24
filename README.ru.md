@@ -5,7 +5,7 @@
 [![CI](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/REALLY-beep/sweep-24/actions/workflows/ci.yml)
 ![License](https://img.shields.io/badge/license-MIT-black)
 ![Node](https://img.shields.io/badge/node-%3E%3D24-black)
-![Version](https://img.shields.io/badge/version-0.8.3-black)
+![Version](https://img.shields.io/badge/version-0.8.5-black)
 
 **English version:** [README.md](README.md)
 
@@ -44,18 +44,18 @@
 
 Скачайте свежий архив из [GitHub Releases](https://github.com/REALLY-beep/sweep-24/releases):
 
-- `SWEEP-24-0.8.3-win32-x64.zip` — portable-папка с `SWEEP-24.exe`; браузер, отдельная установка Node.js и сервера не нужны.
-- `SWEEP-24-0.8.3-win32-x64.zip.sha256` — контрольная сумма SHA-256, которую считает Release workflow и прикладывает рядом с ZIP.
+- `SWEEP-24-0.8.5-win32-x64.zip` — portable-папка с `SWEEP-24.exe`; браузер, отдельная установка Node.js и сервера не нужны.
+- `SWEEP-24-0.8.5-win32-x64.zip.sha256` — контрольная сумма SHA-256, которую считает Release workflow и прикладывает рядом с ZIP.
 
-ZIP собирается и проверяется Release workflow на Windows (при пуше тега `v0.8.3`); внутри архива в `resources\app` лежат `LICENSE` и `THIRD-PARTY-NOTICES.txt`.
+ZIP собирается и проверяется Release workflow на Windows (при пуше тега `v0.8.5`); внутри архива в `resources\app` лежат `LICENSE` и `THIRD-PARTY-NOTICES.txt`.
 
 Проверка и запуск в Windows (PowerShell):
 
 ```powershell
-((Get-Content .\SWEEP-24-0.8.3-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
-  if ((Get-FileHash .\SWEEP-24-0.8.3-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
+((Get-Content .\SWEEP-24-0.8.5-win32-x64.zip.sha256) -split '\s+')[0] | ForEach-Object {
+  if ((Get-FileHash .\SWEEP-24-0.8.5-win32-x64.zip -Algorithm SHA256).Hash -ne $_) { throw "SHA-256 mismatch" }
 }
-Expand-Archive .\SWEEP-24-0.8.3-win32-x64.zip -DestinationPath .\SWEEP-24
+Expand-Archive .\SWEEP-24-0.8.5-win32-x64.zip -DestinationPath .\SWEEP-24
 .\SWEEP-24\SWEEP-24.exe
 ```
 

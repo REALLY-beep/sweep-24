@@ -127,8 +127,7 @@ export function ConsoleLayout() {
   else if (ingestState === "idle") headerChip = { text: "ОЖИДАНИЕ ОБХОДА", tone: "dim", pulse: false };
   else headerChip = { text: "В ЭФИРЕ", tone: "red", pulse: true };
 
-  const updateBadge =
-    desktop.state?.phase === "ready" || desktop.state?.phase === "applying";
+  const updateBadge = desktop.state?.updateAvailable === true;
   const apiStateLabel =
     apiState === "online"
       ? "ОНЛАЙН"
@@ -290,7 +289,7 @@ export function ConsoleLayout() {
               type="button"
               className="topbar__statusbtn"
               onClick={() => setStatusOpen(true)}
-              aria-label={`Статус работы: ${headerChip.text}${updateBadge ? ", обновление готово к установке" : ""}`}
+              aria-label={`Статус работы: ${headerChip.text}${updateBadge ? ", есть новое обновление" : ""}`}
               title="Статус работы: диагностика, обновления и состояние эфира"
             >
               <Led tone={headerChip.tone} pulse={headerChip.pulse} />
@@ -298,7 +297,11 @@ export function ConsoleLayout() {
                 <span className="topbar__statusbtn-label">СТАТУС РАБОТЫ</span>
                 <span className="topbar__statusbtn-live">{headerChip.text}</span>
               </span>
-              {updateBadge && <span className="topbar__statusbtn-dot" aria-hidden="true" />}
+              {updateBadge && (
+                <span className="topbar__update-badge" aria-hidden="true">
+                  новое обновление
+                </span>
+              )}
             </button>}
             <ThemeToggle className="topbar__theme" />
             {!mini && <button

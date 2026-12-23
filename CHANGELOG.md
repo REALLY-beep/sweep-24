@@ -5,6 +5,23 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.5] — 2026-12-23
+
+### Added
+
+- **Profile transfer UI:** the local PC console always offers export/import of `sweep-transfer-v1.json`, the Mini App imports into the current Telegram profile, and remote web consoles show an explanation instead of buttons. Imports validate size/JSON, preview changes and refresh the console data afterwards.
+- **Multi-user Telegram profiles and generic-model valuation:** searches, notifications, favorites, listing states and bot dialogs are scoped per Telegram user while sharing the common listings database; model-less searches are valued as «Без оценки».
+- **Topbar update badge:** a red «новое обновление» label slides out from the «СТАТУС РАБОТЫ» button whenever the updater reports an available update.
+
+### Fixed
+
+- **Inspector follows the viewport:** the desktop side panel is now sticky and independently scrollable, so it stays visible next to the feed while the list is scrolled instead of leaving an empty right column.
+
+### Changed
+
+- Version bumped to 0.8.5 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.8.5-win32-x64.zip`.
+- Test suite: **396 tests in 32 files**.
+
 ## [0.8.3] — 2026-12-23
 
 ### Added
