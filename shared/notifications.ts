@@ -6,6 +6,8 @@
  */
 
 export type NotificationMode = "instant" | "digest";
+/** all — все совпадения с поисками; deals — только выгодные (и предупреждения «проверь»). */
+export type NotificationFilter = "all" | "deals";
 
 export interface QuietHoursSettings {
   enabled: boolean;
@@ -23,6 +25,12 @@ export interface NotificationSettings {
   /** Интервал дайджеста в минутах. */
   digestMinutes: number;
   quietHours: QuietHoursSettings;
+  /** Какие объявления присылать: все совпадения или только выгодные. */
+  filter: NotificationFilter;
+  /** Минимальная цена объявления в тенге; null — без нижней границы. */
+  minPrice: number | null;
+  /** Максимальная цена объявления в тенге; null — без верхней границы. */
+  maxPrice: number | null;
   /**
    * Глобальный порог скидки: уведомлять, если discountPct >= порога.
    * null — без порога. Подозрительные объявления порог обходят.
@@ -35,6 +43,9 @@ export interface NotificationSettingsPatch {
   mode?: NotificationMode;
   digestMinutes?: number;
   quietHours?: Partial<QuietHoursSettings>;
+  filter?: NotificationFilter;
+  minPrice?: number | null;
+  maxPrice?: number | null;
   minDiscountPct?: number | null;
 }
 
@@ -67,6 +78,8 @@ export const NOTIFICATION_LIMITS = {
   digestMinutesMax: 1440,
   minDiscountMin: -100,
   minDiscountMax: 100,
+  priceMin: 0,
+  priceMax: 1_000_000_000_000,
   maxDigestItems: 10,
   maxAttempts: 5,
   pendingTtlMs: 24 * 3600 * 1000,
@@ -98,6 +111,9 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
     start: "23:00",
     end: "08:00"
   },
+  filter: "all",
+  minPrice: null,
+  maxPrice: null,
   minDiscountPct: null
 };
 
@@ -133,7 +149,9 @@ export function mergeNotificationSettings(
 ): { ok: true; settings: NotificationSettings } | { ok: false; error: string } {
   if (!isRecord(patch)) return { ok: false, error: "Настройки должны быть JSON-объектом" };
 
-  const allowed = new Set(["enabled", "mode", "digestMinutes", "quietHours", "minDiscountPct"]);
+  const allowed = new Set([
+    "enabled", "mode", "digestMinutes", "quietHours", "filter", "minPrice", "maxPrice", "minDiscountPct"
+  ]);
   for (const key of Object.keys(patch)) {
     if (!allowed.has(key)) return { ok: false, error: `Неподдерживаемое поле: ${key}` };
   }
@@ -150,6 +168,37 @@ export function mergeNotificationSettings(
       return { ok: false, error: "Поле mode должно быть instant или digest" };
     }
     next.mode = patch.mode;
+  }
+
+  if ("filter" in patch) {
+    if (patch.filter !== "all" && patch.filter !== "deals") {
+      return { ok: false, error: "Поле filter должно быть all или deals" };
+    }
+    next.filter = patch.filter;
+  }
+
+  for (const [key, field] of [["minPrice", "minPrice"], ["maxPrice", "maxPrice"]] as const) {
+    if (!(key in patch)) continue;
+    const value = patch[key];
+    if (value !== null) {
+      if (
+        typeof value !== "number" ||
+        !Number.isFinite(value) ||
+        !Number.isInteger(value) ||
+        value < NOTIFICATION_LIMITS.priceMin ||
+        value > NOTIFICATION_LIMITS.priceMax
+      ) {
+        return {
+          ok: false,
+          error: `Поле ${field} должно быть null или целым числом от ${NOTIFICATION_LIMITS.priceMin} до ${NOTIFICATION_LIMITS.priceMax}`
+        };
+      }
+    }
+    next[field] = value;
+  }
+
+  if (next.minPrice != null && next.maxPrice != null && next.minPrice > next.maxPrice) {
+    return { ok: false, error: "Минимальная цена не может быть больше максимальной" };
   }
 
   if ("digestMinutes" in patch) {
@@ -259,6 +308,26 @@ export function nextQuietEnd(quiet: QuietHoursSettings, at: number | Date): numb
     endDate.setDate(endDate.getDate() + 1);
   }
   return endDate.getTime();
+}
+
+/** Проходит ли лот выбранный фильтр уведомлений. */
+export function passesNotificationFilter(
+  verdict: string | null | undefined,
+  filter: NotificationFilter | null | undefined
+): boolean {
+  if (filter !== "deals") return true;
+  return verdict === "deal" || verdict === "suspicious";
+}
+
+/** Попадает ли цена объявления в заданный диапазон (границы включительно). */
+export function passesPriceRange(
+  price: number,
+  minPrice: number | null | undefined,
+  maxPrice: number | null | undefined
+): boolean {
+  if (minPrice != null && price < minPrice) return false;
+  if (maxPrice != null && price > maxPrice) return false;
+  return true;
 }
 
 /**

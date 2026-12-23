@@ -30,6 +30,34 @@ let data = launchData();
 export const getTelegramInitData = () => data;
 export const isTelegramMiniApp = () => Boolean(data);
 
+// Сервер выдаёт продлеваемую сессию после проверки initData: сам initData
+// Telegram «стареет» через 5 минут, а пульт может оставаться открытым дольше.
+const MINI_SESSION_KEY = "sweep-24-mini-session";
+let miniSession = readMiniSession();
+
+function readMiniSession(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(MINI_SESSION_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function getTelegramMiniSession(): string {
+  return miniSession;
+}
+
+export function setTelegramMiniSession(token: string | null): void {
+  if (!token) return;
+  miniSession = token;
+  try {
+    window.sessionStorage.setItem(MINI_SESSION_KEY, token);
+  } catch {
+    // sessionStorage может быть недоступен — сессия останется в памяти вкладки.
+  }
+}
+
 export function syncTelegramChrome() {
   if (!isTelegramMiniApp()) return;
   const color = document.documentElement.dataset.theme === "dark" ? "#141311" : "#e9e7e1";

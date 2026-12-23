@@ -72,12 +72,6 @@ function formatTenge(n: number): string {
   return `${Math.round(n).toLocaleString("ru-RU").replace(/\u00a0/g, " ")} ₸`;
 }
 
-function median(sorted: number[]): number {
-  if (sorted.length === 0) return 0;
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
-}
-
 function quantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   const pos = (sorted.length - 1) * q;
@@ -224,34 +218,49 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
     (a, b) => a - b
   );
   const n = adjusted.length;
-  let estimateRaw = priorTarget;
   let method: Valuation["method"] = "prior";
-  let compMedian = 0;
+  let compAverage = 0;
   let dispersion = 0;
 
   if (n >= 1) {
-    compMedian = median(adjusted);
+    compAverage = adjusted.reduce((sum, value) => sum + value, 0) / n;
     if (n >= 3) {
       const q1 = quantile(adjusted, 0.25);
       const q3 = quantile(adjusted, 0.75);
-      dispersion = compMedian > 0 ? (q3 - q1) / compMedian : 0;
-      estimateRaw = 0.5 * priorTarget + 0.5 * compMedian;
-      method = "comparables";
+      dispersion = compAverage > 0 ? (q3 - q1) / compAverage : 0;
+    }
+    // При наличии хотя бы одного OLX-компара оценка строится только по OLX, без приора.
+    method = "comparables";
+  }
+
+  let marketEstimate: number | null = null;
+  let rangeLow: number | null = null;
+  let rangeHigh: number | null = null;
+  if (hasModel) {
+    if (method === "comparables") {
+      // Средняя OLX (после нормализации к лоту и поправок на АКБ/комплект) = 100%.
+      // Рыночный диапазон — от 60% до 100% средней OLX, «рынок» — её середина, 80%.
+      const olxAverage = compAverage * adjustment;
+      marketEstimate = round1000(olxAverage * 0.8);
+      rangeLow = round1000(olxAverage * 0.6);
+      rangeHigh = round1000(olxAverage * 1.0);
+    } else {
+      marketEstimate = round1000(priorTarget * adjustment);
     }
   }
-  const marketEstimate = hasModel ? round1000(estimateRaw * adjustment) : null;
-  const spreadBase = n >= 4 ? clamp(dispersion, 0.05, 0.16) : 0.09;
 
   let confidence: Confidence = "low";
   if (hasModel) {
     if (method === "comparables" && n >= 8 && dispersion <= 0.12) confidence = "high";
     else if (method === "comparables" && n >= 4) confidence = "medium";
-    else if (n >= 3) confidence = "low";
   }
 
-  const spread = spreadBase + (confidence === "low" ? 0.03 : 0);
-  const rangeLow = marketEstimate != null ? round1000(marketEstimate * (1 - spread)) : null;
-  const rangeHigh = marketEstimate != null ? round1000(marketEstimate * (1 + spread)) : null;
+  // Без OLX-компаров остаётся запасной приор с прежним симметричным диапазоном.
+  if (hasModel && method === "prior" && marketEstimate != null) {
+    const spread = 0.09 + (confidence === "low" ? 0.03 : 0);
+    rangeLow = round1000(marketEstimate * (1 - spread));
+    rangeHigh = round1000(marketEstimate * (1 + spread));
+  }
 
   const discountAbs = marketEstimate != null ? marketEstimate - input.price : null;
   const discountPct =
@@ -320,10 +329,17 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
   const reasons: ValuationReason[] = [];
   if (method === "comparables") {
     reasons.push({
-      label: `Медиана по ${n} похожим объявлениям`,
-      value: formatTenge(compMedian),
+      label: `Средняя OLX по ${n} похожим объявлениям`,
+      value: formatTenge(compAverage),
       tone: "neutral"
     });
+    if (marketEstimate != null) {
+      reasons.push({
+        label: "Рынок — 80% от средней OLX",
+        value: formatTenge(marketEstimate),
+        tone: "neutral"
+      });
+    }
   } else if (hasModel) {
     reasons.push({
       label: "Приор по модели, памяти и состоянию",

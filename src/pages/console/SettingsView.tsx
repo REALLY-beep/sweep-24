@@ -7,6 +7,7 @@ import { isTelegramMiniApp } from "../../lib/telegram";
 import {
   NOTIFICATION_LIMITS,
   mergeNotificationSettings,
+  type NotificationFilter,
   type NotificationMode,
   type NotificationSettings,
   type NotificationSettingsPatch,
@@ -23,6 +24,9 @@ interface FormState {
   enabled: boolean;
   mode: NotificationMode;
   digestMinutes: string;
+  filter: NotificationFilter;
+  minPrice: string;
+  maxPrice: string;
   minDiscountPct: string;
   quietEnabled: boolean;
   quietStart: string;
@@ -34,6 +38,9 @@ function toForm(settings: NotificationSettings): FormState {
     enabled: settings.enabled,
     mode: settings.mode,
     digestMinutes: String(settings.digestMinutes),
+    filter: settings.filter,
+    minPrice: settings.minPrice == null ? "" : String(settings.minPrice),
+    maxPrice: settings.maxPrice == null ? "" : String(settings.maxPrice),
     minDiscountPct: settings.minDiscountPct == null ? "" : String(settings.minDiscountPct),
     quietEnabled: settings.quietHours.enabled,
     quietStart: settings.quietHours.start,
@@ -139,6 +146,9 @@ export function SettingsView() {
       enabled: form.enabled,
       mode: form.mode,
       digestMinutes: parseNumericField(form.digestMinutes),
+      filter: form.filter,
+      minPrice: parseNumericField(form.minPrice),
+      maxPrice: parseNumericField(form.maxPrice),
       minDiscountPct: parseNumericField(form.minDiscountPct),
       quietHours: {
         enabled: form.quietEnabled,
@@ -404,6 +414,31 @@ export function SettingsView() {
                   </p>
                 </div>
 
+                <div className="setfield">
+                  <span className="mono-label">КАКИЕ УВЕДОМЛЕНИЯ ПРИСЫЛАТЬ</span>
+                  <div className="setseg" role="group" aria-label="Какие уведомления присылать">
+                    <button
+                      type="button"
+                      className={cx("setseg__btn", form.filter === "all" && "is-active")}
+                      aria-pressed={form.filter === "all"}
+                      onClick={() => patchForm({ filter: "all" })}
+                    >
+                      ВСЕ
+                    </button>
+                    <button
+                      type="button"
+                      className={cx("setseg__btn", form.filter === "deals" && "is-active")}
+                      aria-pressed={form.filter === "deals"}
+                      onClick={() => patchForm({ filter: "deals" })}
+                    >
+                      ТОЛЬКО ВЫГОДНЫЕ
+                    </button>
+                  </div>
+                  <p className="setfield__hint">
+                    «Все» — любые новые совпадения с поисками. «Только выгодные» — лоты с вердиктом «выгодный» и предупреждения «проверь».
+                  </p>
+                </div>
+
                 <div className="setrow">
                   <label className="setfield setfield--grow" htmlFor="set-digest">
                     <span className="mono-label">ИНТЕРВАЛ ДАЙДЖЕСТА, МИН</span>
@@ -440,6 +475,40 @@ export function SettingsView() {
                     </span>
                   </label>
                 </div>
+
+                <div className="setrow">
+                  <label className="setfield setfield--grow" htmlFor="set-min-price">
+                    <span className="mono-label">ЦЕНА ОТ, ₸</span>
+                    <input
+                      id="set-min-price"
+                      className="input input--sm mono"
+                      type="number"
+                      inputMode="numeric"
+                      min={NOTIFICATION_LIMITS.priceMin}
+                      max={NOTIFICATION_LIMITS.priceMax}
+                      step={1}
+                      placeholder="без ограничения"
+                      value={form.minPrice}
+                      onChange={(e) => patchForm({ minPrice: e.target.value })}
+                    />
+                  </label>
+                  <label className="setfield setfield--grow" htmlFor="set-max-price">
+                    <span className="mono-label">ЦЕНА ДО, ₸</span>
+                    <input
+                      id="set-max-price"
+                      className="input input--sm mono"
+                      type="number"
+                      inputMode="numeric"
+                      min={NOTIFICATION_LIMITS.priceMin}
+                      max={NOTIFICATION_LIMITS.priceMax}
+                      step={1}
+                      placeholder="без ограничения"
+                      value={form.maxPrice}
+                      onChange={(e) => patchForm({ maxPrice: e.target.value })}
+                    />
+                  </label>
+                </div>
+                <p className="setfield__hint">Пусто — без ограничения. Учитывается цена объявления в тенге, границы включительно.</p>
 
                 <div className="setquiet">
                   <div className="setquiet__head">

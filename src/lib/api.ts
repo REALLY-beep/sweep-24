@@ -15,7 +15,7 @@ import type {
 } from "../../shared/types";
 import type { NotificationSettingsPatch, NotificationStateDTO } from "../../shared/notifications";
 import type { TelegramConnectionDTO, TelegramLinkDTO, TelegramTransferFile } from "../../shared/telegram";
-import { getTelegramInitData } from "./telegram";
+import { getTelegramInitData, getTelegramMiniSession, setTelegramMiniSession } from "./telegram";
 import { telegramErrorMessage } from "./telegramFeedback";
 
 export interface TransferReport {
@@ -40,7 +40,9 @@ const NETWORK_ERROR_TEXT = "Нет связи с API. Запустите npm run
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = { accept: "application/json" };
   const initData = getTelegramInitData();
+  const miniSession = getTelegramMiniSession();
   const networkError = initData ? telegramErrorMessage("mini") : NETWORK_ERROR_TEXT;
+  if (miniSession) headers["X-Sweep-Session"] = miniSession;
   if (initData) headers["X-Telegram-Init-Data"] = initData;
   if (init?.body) headers["content-type"] = "application/json";
 
@@ -68,6 +70,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       if (external?.aborted) throw e;
       throw new Error(networkError);
     }
+    const refreshedSession = res.headers.get("x-sweep-session");
+    if (refreshedSession) setTelegramMiniSession(refreshedSession);
     if (!res.ok) {
       let message = `HTTP ${res.status}`;
       try {

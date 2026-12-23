@@ -51,6 +51,9 @@ describe("TelegramConnect", () => {
   it("объясняет подключение личного бота и показывает кнопку «Зайти»", () => {
     const html = render(unconfigured);
     expect(html).toMatch(/<button\b[^>]*>Зайти<\/button>/);
+    expect(html).toMatch(/<button\b[^>]*>Открыть @sweep24_kz_bot<\/button>/);
+    expect(html).toContain("автономный бот SWEEP");
+    expect(html).toContain("без токена и @BotFather");
     expect(html).toContain("личный бот");
     expect(html).toContain("Дополнительный логин и пароль не нужны");
     expect(html).not.toMatch(/\.env\b|chat_id|npm\s+(?:run|start)/i);

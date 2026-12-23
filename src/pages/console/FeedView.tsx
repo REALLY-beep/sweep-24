@@ -16,6 +16,7 @@ import { STATUS_LABEL } from "../../lib/labels";
 import { usePolling } from "../../lib/usePolling";
 import { useMediaQuery, useNow } from "../../lib/useNow";
 import { categoryLabel } from "../../lib/labels";
+import { loadFeedPreferences, saveFeedPreferences } from "../../lib/feedPreferences";
 import { openOlxListing } from "../../lib/olx";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import { Led, RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
@@ -41,7 +42,7 @@ const DEFAULT_FILTERS: Filters = {
   minPrice: "",
   maxPrice: "",
   sort: "caught",
-  alerted: false,
+  alerted: true,
   favorite: false
 };
 
@@ -83,8 +84,16 @@ export function FeedView() {
   const isDesktop = useMediaQuery("(min-width: 1120px)");
   const now = useNow(1000);
 
-  const [filters, setFilters] = useState<Filters>(DEFAULT_FILTERS);
+  const [filters, setFilters] = useState<Filters>(() => ({
+    ...DEFAULT_FILTERS,
+    ...loadFeedPreferences()
+  }));
   const [debouncedQ, setDebouncedQ] = useState("");
+
+  // Город, сортировка и «По моим поискам» запоминаются между открытиями пульта.
+  useEffect(() => {
+    saveFeedPreferences({ city: filters.city, sort: filters.sort, alerted: filters.alerted });
+  }, [filters.city, filters.sort, filters.alerted]);
   const [pagesLoaded, setPagesLoaded] = useState(1);
   const [watchlistLabel, setWatchlistLabel] = useState<string | null>(null);
 
@@ -352,7 +361,7 @@ export function FeedView() {
     filters.minPrice !== "" ||
     filters.maxPrice !== "" ||
     filters.sort !== "caught" ||
-    filters.alerted ||
+    filters.alerted !== DEFAULT_FILTERS.alerted ||
     filters.favorite ||
     Boolean(filters.q.trim());
   const otherFiltersActive =
@@ -361,7 +370,7 @@ export function FeedView() {
     filters.minPrice !== "" ||
     filters.maxPrice !== "" ||
     filters.sort !== "caught" ||
-    filters.alerted ||
+    filters.alerted !== DEFAULT_FILTERS.alerted ||
     filters.favorite ||
     Boolean(filters.q.trim());
 

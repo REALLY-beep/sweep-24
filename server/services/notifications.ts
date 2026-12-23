@@ -10,6 +10,8 @@ import {
   notificationPriority,
   parseNotificationSettings,
   passesDiscountThreshold,
+  passesNotificationFilter,
+  passesPriceRange,
   type NotificationPriority,
   type NotificationSettings,
   type NotificationStateDTO,
@@ -167,6 +169,8 @@ export function enqueueListingNotification(
   const demo = listing.source === "demo";
   if (!resolveTelegramTarget(db, demo ? "demo" : "olx", secretCipher)) return false;
   if (!passesDiscountThreshold(listing.discountPct, settings.minDiscountPct, listing.verdict)) return false;
+  if (!passesNotificationFilter(listing.verdict, settings.filter)) return false;
+  if (!passesPriceRange(listing.price, settings.minPrice, settings.maxPrice)) return false;
 
   const placeholders = watchlistIds.map(() => "?").join(",");
   const rules = db

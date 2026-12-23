@@ -6,7 +6,9 @@ import {
   nextQuietEnd,
   notificationPriority,
   parseNotificationSettings,
-  passesDiscountThreshold
+  passesDiscountThreshold,
+  passesNotificationFilter,
+  passesPriceRange
 } from "./notifications";
 
 describe("настройки уведомлений: валидация и правила", () => {
@@ -17,6 +19,9 @@ describe("настройки уведомлений: валидация и пр�
     expect(s.mode).toBe("instant");
     expect(s.digestMinutes).toBe(60);
     expect(s.quietHours).toEqual({ enabled: false, start: "23:00", end: "08:00" });
+    expect(s.filter).toBe("all");
+    expect(s.minPrice).toBeNull();
+    expect(s.maxPrice).toBeNull();
     expect(s.minDiscountPct).toBeNull();
     // Возвращённый объект не разделяет вложенный quietHours с константой
     s.quietHours.start = "01:00";
@@ -29,6 +34,9 @@ describe("настройки уведомлений: валидация и пр�
       mode: "digest",
       digestMinutes: 15,
       quietHours: { enabled: true, start: "22:30", end: "07:00" },
+      filter: "deals",
+      minPrice: 50_000,
+      maxPrice: 200_000,
       minDiscountPct: -5
     });
     expect(ok.ok).toBe(true);
@@ -36,6 +44,9 @@ describe("настройки уведомлений: валидация и пр�
       expect(ok.settings.mode).toBe("digest");
       expect(ok.settings.digestMinutes).toBe(15);
       expect(ok.settings.quietHours).toEqual({ enabled: true, start: "22:30", end: "07:00" });
+      expect(ok.settings.filter).toBe("deals");
+      expect(ok.settings.minPrice).toBe(50_000);
+      expect(ok.settings.maxPrice).toBe(200_000);
       expect(ok.settings.minDiscountPct).toBe(-5);
       expect(ok.settings.enabled).toBe(true);
     }
@@ -51,6 +62,15 @@ describe("настройки уведомлений: валидация и пр�
       { digestMinutes: 1441 },
       { digestMinutes: 60.5 },
       { digestMinutes: "60" },
+      { filter: "cheap" },
+      { filter: 1 },
+      { minPrice: -1 },
+      { minPrice: "100" },
+      { minPrice: 1.5 },
+      { minPrice: 1_000_000_000_001 },
+      { maxPrice: Number.NaN },
+      { maxPrice: Infinity },
+      { minPrice: 200_000, maxPrice: 100_000 },
       { minDiscountPct: -101 },
       { minDiscountPct: 101 },
       { minDiscountPct: Number.NaN },
@@ -123,6 +143,45 @@ describe("настройки уведомлений: валидация и пр�
     expect(passesDiscountThreshold(-5, 10, "suspicious")).toBe(true);
     expect(passesDiscountThreshold(null, 10, "suspicious")).toBe(true);
     expect(passesDiscountThreshold(0, 0, "fair")).toBe(true);
+  });
+
+  it("фильтр уведомлений: все или только выгодные (и предупреждения «проверь»)", () => {
+    expect(passesNotificationFilter("fair", "all")).toBe(true);
+    expect(passesNotificationFilter("unknown", null)).toBe(true);
+    expect(passesNotificationFilter("deal", "deals")).toBe(true);
+    expect(passesNotificationFilter("suspicious", "deals")).toBe(true);
+    expect(passesNotificationFilter("fair", "deals")).toBe(false);
+    expect(passesNotificationFilter("overpriced", "deals")).toBe(false);
+    expect(passesNotificationFilter("unknown", "deals")).toBe(false);
+    expect(passesNotificationFilter(null, "deals")).toBe(false);
+  });
+
+  it("диапазон цены включительно, null — без границы", () => {
+    expect(passesPriceRange(100, null, null)).toBe(true);
+    expect(passesPriceRange(100, 100, 100)).toBe(true);
+    expect(passesPriceRange(99, 100, null)).toBe(false);
+    expect(passesPriceRange(101, null, 100)).toBe(false);
+    expect(passesPriceRange(0, 0, 0)).toBe(true);
+    expect(passesPriceRange(150_000, 50_000, 200_000)).toBe(true);
+    expect(passesPriceRange(200_001, 50_000, 200_000)).toBe(false);
+  });
+
+  it("цены можно сбросить в null и задать только одну границу", () => {
+    const withRange = mergeNotificationSettings(parseNotificationSettings(null), { minPrice: 5000, maxPrice: 10000 });
+    expect(withRange.ok).toBe(true);
+    if (!withRange.ok) return;
+    const resetMin = mergeNotificationSettings(withRange.settings, { minPrice: null });
+    expect(resetMin.ok).toBe(true);
+    if (resetMin.ok) {
+      expect(resetMin.settings.minPrice).toBeNull();
+      expect(resetMin.settings.maxPrice).toBe(10000);
+    }
+    const resetMax = mergeNotificationSettings(withRange.settings, { maxPrice: null, minPrice: 50_000 });
+    expect(resetMax.ok).toBe(true);
+    if (resetMax.ok) {
+      expect(resetMax.settings.minPrice).toBe(50_000);
+      expect(resetMax.settings.maxPrice).toBeNull();
+    }
   });
 
   it("приоритеты: риск и сильная скидка — 1, заметная — 2, остальное — 3", () => {

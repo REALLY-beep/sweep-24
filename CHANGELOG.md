@@ -5,6 +5,28 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.3] — 2026-12-23
+
+### Added
+
+- **Autonomous SWEEP bot link:** `@sweep24_kz_bot` (`https://t.me/sweep24_kz_bot`) is linked from Telegram connection settings, the landing FAQ and both READMEs. It opens by link without a token or @BotFather; local notification delivery from the console still uses the personal bot flow.
+- **Updated market valuation:** with at least one valid OLX comparable the market is the average of normalized comparable prices adjusted for the lot's battery and bundle (`market = 0.8 × OLX average`), the range is 60–100% of that average, and the prior is used only when no valid comparables exist. Inspector, manual and landing copy explain the new formula.
+- **Notification filters:** global settings gained `filter` (`all` | `deals`), `minPrice` and `maxPrice` (inclusive, `null` = no bound) with validation, SQLite persistence, Settings controls and bot keyboards. The deals-only filter keeps `deal` and `suspicious` verdicts; suspicious lots still bypass discount thresholds.
+- **Inline Telegram bot UX:** `/start` opens a main menu with three buttons; callbacks answer immediately, section navigation covers status, searches, alerts, favorites, settings, pause/resume, export and import, the notification filter and price from/to input (supports «к» suffix, validation and reset).
+- **Sliding Mini App session:** after verifying Telegram `initData`, the server issues a signed `X-Sweep-Session` that is renewed on every request (12-hour idle TTL), so the console keeps working after the 5-minute `initData` window.
+- **Feed preferences:** the feed remembers city, sort order and «По моим поискам» (on by default) in `localStorage`.
+- **Standalone server token storage:** `server/index.ts` installs an AES-256-GCM file cipher for the personal bot token using `SWEEP_SECRET_KEY` or a generated `data/.secret.key` (override path with `SWEEP_SECRET_KEY_FILE`).
+
+### Changed
+
+- Notification transfer validation accepts older `sweep-transfer` exports without the new filter and price fields and fills them with defaults via `mergeNotificationSettings`.
+- Normalization and text matching use bounded caches, compiled synonym groups, token profiles and flat-row Damerau–Levenshtein storage to cut allocations on hot paths.
+- Version bumped to 0.8.3 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.8.3-win32-x64.zip`.
+
+### Tests
+
+- Added `server/domain/telegramAuth.test.ts` (3), `server/services/telegramBot.test.ts` (10) and `src/lib/feedPreferences.test.ts` (3); expanded valuation, notifications, Telegram API and Telegram settings tests. The suite is now **365 tests in 30 files**.
+
 ## [0.8.2] — 2026-12-22
 
 ### Added

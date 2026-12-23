@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { TELEGRAM_TRANSFER_MAX_BYTES, type TelegramConnectionDTO, type TelegramTransferFile } from "../../shared/telegram";
+import {
+  TELEGRAM_OFFICIAL_BOT_URL,
+  TELEGRAM_OFFICIAL_BOT_USERNAME,
+  TELEGRAM_TRANSFER_MAX_BYTES,
+  type TelegramConnectionDTO,
+  type TelegramTransferFile
+} from "../../shared/telegram";
 import { api, type TransferReport } from "../lib/api";
 import { isTelegramMiniApp, openExternalUrl } from "../lib/telegram";
 import { useNow } from "../lib/useNow";
@@ -82,7 +88,15 @@ export function TelegramConnect({ status, refresh, onImport, dirty }: Props) {
       {!linked && (!wizard || configured) && (
         <div className="setfield">
           {phase === "unconfigured" && <>
-            <p className="setfield__hint">Получайте новые объявления в Telegram на телефоне и ПК. Для подключения понадобится личный бот. Настройка выполняется один раз.</p>
+            <p className="setfield__hint">
+              <strong>@{TELEGRAM_OFFICIAL_BOT_USERNAME}</strong> — автономный бот SWEEP. Открывается по ссылке, без токена и @BotFather.
+            </p>
+            <div className="setactions">
+              <button type="button" className="btn btn--primary btn--sm" onClick={() => openExternalUrl(TELEGRAM_OFFICIAL_BOT_URL)}>
+                Открыть @{TELEGRAM_OFFICIAL_BOT_USERNAME}
+              </button>
+            </div>
+            <p className="setfield__hint">Чтобы уведомления о ваших поисках приходили из этого пульта, понадобится личный бот. Настройка выполняется один раз.</p>
             <span className="mono-note">Дополнительный логин и пароль не нужны.</span>
           </>}
           {phase === "waiting" && <>

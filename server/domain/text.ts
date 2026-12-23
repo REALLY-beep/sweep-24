@@ -37,19 +37,31 @@ export function osaDistance(a: string, b: string): number {
   const n = b.length;
   if (m === 0) return n;
   if (n === 0) return m;
-  const d: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
-  for (let i = 0; i <= m; i++) d[i][0] = i;
-  for (let j = 0; j <= n; j++) d[0][j] = j;
+  // Три плоских ряда вместо двумерного массива: меньше аллокаций на горячем пути.
+  let prev2 = new Int32Array(n + 1);
+  let prev = new Int32Array(n + 1);
+  let cur = new Int32Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
   for (let i = 1; i <= m; i++) {
+    cur[0] = i;
+    const ca = a.charCodeAt(i - 1);
+    const caPrev = i > 1 ? a.charCodeAt(i - 2) : -1;
     for (let j = 1; j <= n; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost);
-      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
-        d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1);
+      const cb = b.charCodeAt(j - 1);
+      const cost = ca === cb ? 0 : 1;
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+      if (i > 1 && j > 1 && ca === b.charCodeAt(j - 2) && caPrev === cb) {
+        const trans = prev2[j - 2] + 1;
+        if (trans < v) v = trans;
       }
+      cur[j] = v;
     }
+    const tmp = prev2;
+    prev2 = prev;
+    prev = cur;
+    cur = tmp;
   }
-  return d[m][n];
+  return prev[n];
 }
 
 /** Допустимая опечатка: до 1 для коротких слов, до 2 для длинных */
@@ -67,13 +79,30 @@ const TRANSLIT: Record<string, string> = {
   э: "e", ю: "yu", я: "ya"
 };
 
+const CYRILLIC_RE = /[а-яё]/;
+const TRANSLIT_CACHE = new Map<string, string>();
+const TRANSLIT_CACHE_LIMIT = 20000;
+
 export function translit(input: string): string {
+  // Латиница и цифры не меняются — не тратим время на посимвольный проход.
+  if (!CYRILLIC_RE.test(input)) return input;
+  const cached = TRANSLIT_CACHE.get(input);
+  if (cached !== undefined) return cached;
   let out = "";
-  for (const ch of input) out += TRANSLIT[ch] ?? ch;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    out += TRANSLIT[ch] ?? ch;
+  }
+  if (TRANSLIT_CACHE.size >= TRANSLIT_CACHE_LIMIT) TRANSLIT_CACHE.clear();
+  TRANSLIT_CACHE.set(input, out);
   return out;
 }
 
-export function fuzzyTokenEquals(queryToken: string, synonym: string): boolean {
+/** Кэш результатов нечёткого сравнения пар «токен объявления — синоним». */
+const FUZZY_CACHE = new Map<string, boolean>();
+const FUZZY_CACHE_LIMIT = 60000;
+
+function fuzzyTokenEqualsUncached(queryToken: string, synonym: string): boolean {
   if (queryToken === synonym) return true;
   const tq = translit(queryToken);
   const ts = translit(synonym);
@@ -81,30 +110,161 @@ export function fuzzyTokenEquals(queryToken: string, synonym: string): boolean {
   if (tq === ts) return true;
   // Цифры и короткие числовые обозначения (s23, a55, 8a) — только точно
   if (/\d/.test(synonym)) return false;
-  const variants: [string, string][] = [
-    [queryToken, synonym],
-    [tq, synonym],
-    [tq, ts]
-  ];
-  for (const [a, b] of variants) {
-    const limit = maxTypos(b.length);
-    if (limit === 0) continue;
-    if (Math.abs(a.length - b.length) > limit) continue;
-    if (osaDistance(a, b) <= limit) return true;
+  const limitSyn = maxTypos(synonym.length);
+  if (limitSyn > 0) {
+    if (Math.abs(queryToken.length - synonym.length) <= limitSyn && osaDistance(queryToken, synonym) <= limitSyn) {
+      return true;
+    }
+    if (tq !== queryToken && Math.abs(tq.length - synonym.length) <= limitSyn && osaDistance(tq, synonym) <= limitSyn) {
+      return true;
+    }
+  }
+  // Вариант [tq, ts] совпадает с [tq, synonym], когда транслит синонима не изменился.
+  if (ts !== synonym) {
+    const limitTs = maxTypos(ts.length);
+    if (limitTs > 0 && Math.abs(tq.length - ts.length) <= limitTs && osaDistance(tq, ts) <= limitTs) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function fuzzyTokenEquals(queryToken: string, synonym: string): boolean {
+  if (queryToken === synonym) return true;
+  const key = `${queryToken}\u0000${synonym}`;
+  const cached = FUZZY_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const result = fuzzyTokenEqualsUncached(queryToken, synonym);
+  if (FUZZY_CACHE.size >= FUZZY_CACHE_LIMIT) FUZZY_CACHE.clear();
+  FUZZY_CACHE.set(key, result);
+  return result;
+}
+
+interface CompiledPart {
+  raw: string;
+  translit: string;
+  hasDigit: boolean;
+  rawLen: number;
+  translitLen: number;
+  rawLimit: number;
+  translitLimit: number;
+}
+
+interface CompiledPhrase {
+  parts: CompiledPart[];
+}
+
+/** Предкомпилированные группы синонимов: words()/translit() выполняются один раз на группу. */
+const GROUP_CACHE = new WeakMap<readonly string[], CompiledPhrase[]>();
+
+function compileGroup(group: readonly string[]): CompiledPhrase[] {
+  const cached = GROUP_CACHE.get(group);
+  if (cached) return cached;
+  const compiled: CompiledPhrase[] = [];
+  for (const synonym of group) {
+    const parts = words(synonym);
+    if (parts.length === 0) continue;
+    compiled.push({
+      parts: parts.map((raw) => {
+        const tr = translit(raw);
+        return {
+          raw,
+          translit: tr,
+          hasDigit: /\d/.test(raw),
+          rawLen: raw.length,
+          translitLen: tr.length,
+          rawLimit: maxTypos(raw.length),
+          translitLimit: maxTypos(tr.length)
+        };
+      })
+    });
+  }
+  GROUP_CACHE.set(group, compiled);
+  return compiled;
+}
+
+interface TokenEntry {
+  raw: string;
+  translit: string;
+  rawLen: number;
+  translitLen: number;
+}
+
+interface TokenProfile {
+  entries: TokenEntry[];
+  exact: Set<string>;
+  translits: Set<string>;
+}
+
+const TOKEN_PROFILE_CACHE = new WeakMap<readonly string[], TokenProfile>();
+
+function tokenProfile(tokens: readonly string[]): TokenProfile {
+  const cached = TOKEN_PROFILE_CACHE.get(tokens);
+  if (cached) return cached;
+  const entries: TokenEntry[] = [];
+  const exact = new Set<string>();
+  const translits = new Set<string>();
+  for (const raw of tokens) {
+    exact.add(raw);
+    const tr = translit(raw);
+    translits.add(tr);
+    entries.push({ raw, translit: tr, rawLen: raw.length, translitLen: tr.length });
+  }
+  const profile = { entries, exact, translits };
+  TOKEN_PROFILE_CACHE.set(tokens, profile);
+  return profile;
+}
+
+function partMatches(part: CompiledPart, profile: TokenProfile): boolean {
+  // Точное совпадение или совпадение после транслитерации: проверяется по множествам.
+  if (profile.exact.has(part.raw) || profile.translits.has(part.translit)) return true;
+  // Синонимы с цифрами (s23, a55, 11) сравниваются только точно — опечатки не допускаются.
+  if (part.hasDigit) return false;
+  const rawLimit = part.rawLimit;
+  const translitChanged = part.translit !== part.raw;
+  const translitLimit = part.translitLimit;
+  if (rawLimit <= 0 && translitLimit <= 0) return false;
+  for (let i = 0; i < profile.entries.length; i++) {
+    const e = profile.entries[i];
+    if (rawLimit > 0) {
+      if (Math.abs(e.rawLen - part.rawLen) <= rawLimit && osaDistance(e.raw, part.raw) <= rawLimit) {
+        return true;
+      }
+      if (
+        e.translit !== e.raw &&
+        Math.abs(e.translitLen - part.rawLen) <= rawLimit &&
+        osaDistance(e.translit, part.raw) <= rawLimit
+      ) {
+        return true;
+      }
+    }
+    if (
+      translitChanged &&
+      translitLimit > 0 &&
+      Math.abs(e.translitLen - part.translitLen) <= translitLimit &&
+      osaDistance(e.translit, part.translit) <= translitLimit
+    ) {
+      return true;
+    }
   }
   return false;
 }
 
 /** Есть ли в наборе токенов хотя бы один синоним из группы (с учётом опечаток) */
 export function hasAnySynonym(tokens: string[], group: readonly string[]): boolean {
-  for (const synonym of group) {
-    const parts = words(synonym);
-    if (parts.length === 0) continue;
-    if (parts.length === 1) {
-      if (tokens.some((t) => fuzzyTokenEquals(t, parts[0]))) return true;
-    } else if (parts.every((p) => tokens.some((t) => fuzzyTokenEquals(t, p)))) {
-      return true;
+  if (tokens.length === 0 || group.length === 0) return false;
+  const phrases = compileGroup(group);
+  const profile = tokenProfile(tokens);
+  for (const phrase of phrases) {
+    const parts = phrase.parts;
+    let all = true;
+    for (let i = 0; i < parts.length; i++) {
+      if (!partMatches(parts[i], profile)) {
+        all = false;
+        break;
+      }
     }
+    if (all) return true;
   }
   return false;
 }

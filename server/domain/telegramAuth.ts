@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { TELEGRAM_META as K, TELEGRAM_MINI_AUTH_MAX_AGE_SEC } from "../../shared/telegram";
+import { TELEGRAM_META as K, TELEGRAM_MINI_AUTH_MAX_AGE_SEC, TELEGRAM_MINI_SESSION_TTL_SEC } from "../../shared/telegram";
 import { getMeta, type Db } from "../db";
 import { getTelegramToken, type SecretCipher } from "../services/telegramConnection";
 
@@ -36,4 +36,51 @@ export function authorizeTelegramMiniApp(db: Db, initData: string, secretCipher?
   const token = getTelegramToken(db, secretCipher);
   const id = token && verifyTelegramInitData(initData, token, now);
   return !!id && String(id) === getMeta(db, K.owner) && String(id) === getMeta(db, K.chat);
+}
+
+function sessionSignature(token: string, owner: string, chat: string, exp: string): Buffer {
+  return createHmac("sha256", token)
+    .update(`sweep24-mini-session:${owner}:${chat}:${exp}`)
+    .digest();
+}
+
+/**
+ * Сессия Mini App: Telegram подписывает initData один раз при открытии, и его
+ * auth_date перестаёт проходить проверку через 5 минут, хотя пульт ещё открыт.
+ * Поэтому после проверки initData сервер выдаёт короткую подписанную сессию,
+ * которая продлевается на каждом запросе (скользящий срок действия).
+ */
+export function issueTelegramMiniSession(
+  db: Db,
+  secretCipher?: SecretCipher,
+  now = Date.now()
+): string | null {
+  const token = getTelegramToken(db, secretCipher);
+  const owner = getMeta(db, K.owner);
+  const chat = getMeta(db, K.chat);
+  if (!token || !owner || !chat || owner !== chat) return null;
+  const exp = String(Math.floor(now / 1000) + TELEGRAM_MINI_SESSION_TTL_SEC);
+  const sig = sessionSignature(token, owner, chat, exp).toString("hex");
+  return `${exp}.${sig}`;
+}
+
+export function verifyTelegramMiniSession(
+  db: Db,
+  session: string,
+  secretCipher?: SecretCipher,
+  now = Date.now()
+): boolean {
+  if (!session || session.length > 100) return false;
+  const token = getTelegramToken(db, secretCipher);
+  const owner = getMeta(db, K.owner);
+  const chat = getMeta(db, K.chat);
+  if (!token || !owner || !chat || owner !== chat) return false;
+  const match = /^(\d{1,12})\.([a-f0-9]{64})$/.exec(session);
+  if (!match) return false;
+  const [, exp, sig] = match;
+  const nowSec = Math.floor(now / 1000);
+  const expires = Number(exp);
+  if (expires < nowSec || expires > nowSec + TELEGRAM_MINI_SESSION_TTL_SEC) return false;
+  const expected = sessionSignature(token, owner, chat, exp);
+  return timingSafeEqual(expected, Buffer.from(sig, "hex"));
 }

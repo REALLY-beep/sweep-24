@@ -318,6 +318,9 @@ describe("настройки и статус уведомлений", () => {
       mode: "digest",
       digestMinutes: 30,
       quietHours: { enabled: true, start: "23:00", end: "07:00" },
+      filter: "deals",
+      minPrice: 100_000,
+      maxPrice: 250_000,
       minDiscountPct: 12.5
     });
     expect(ok.ok).toBe(true);
@@ -326,8 +329,14 @@ describe("настройки и статус уведомлений", () => {
       mode: "digest",
       digestMinutes: 30,
       quietHours: { enabled: true, start: "23:00", end: "07:00" },
+      filter: "deals",
+      minPrice: 100_000,
+      maxPrice: 250_000,
       minDiscountPct: 12.5
     });
+    const badRange = patchNotificationSettings(db, { minPrice: 300_000 });
+    expect(badRange.ok).toBe(false);
+    if (!badRange.ok) expect(badRange.error).toMatch(/Минимальная цена/);
     const bad = patchNotificationSettings(db, { digestMinutes: 5 });
     expect(bad.ok).toBe(false);
     if (!bad.ok) expect(bad.error).toMatch(/digestMinutes/);
@@ -439,6 +448,28 @@ describe("постановка в очередь", () => {
     expect(enqueueListingNotification(db, snapshot("l7", { discountPct: null, verdict: "suspicious" }), [w2], NOW)).toBe(
       true
     );
+  });
+
+  it("учитывает фильтр «только выгодные» и диапазон цены объявления", () => {
+    setTelegramEnv();
+    const w = insertWatchlist(db);
+    patchNotificationSettings(db, { filter: "deals", minPrice: 100_000, maxPrice: 200_000 });
+
+    expect(enqueueListingNotification(db, snapshot("p-fair", { verdict: "fair", price: 150_000 }), [w], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("p-over", { verdict: "overpriced", price: 150_000 }), [w], NOW)).toBe(
+      false
+    );
+    expect(enqueueListingNotification(db, snapshot("p-cheap", { verdict: "deal", price: 99_999 }), [w], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("p-exp", { verdict: "deal", price: 200_001 }), [w], NOW)).toBe(false);
+    // Границы диапазона включительно
+    expect(enqueueListingNotification(db, snapshot("p-min", { verdict: "deal", price: 100_000 }), [w], NOW)).toBe(true);
+    expect(enqueueListingNotification(db, snapshot("p-max", { verdict: "deal", price: 200_000 }), [w], NOW)).toBe(true);
+    expect(enqueueListingNotification(db, snapshot("p-risk", { verdict: "suspicious", price: 150_000 }), [w], NOW)).toBe(
+      true
+    );
+
+    patchNotificationSettings(db, { filter: "all", minPrice: null, maxPrice: null });
+    expect(enqueueListingNotification(db, snapshot("p-fair-2", { verdict: "fair", price: 1 }), [w], NOW)).toBe(true);
   });
 
   it("matchAndAlert ставит в очередь только с queue: true; in-app алерты создаются всегда", () => {

@@ -40,7 +40,7 @@ describe("оценщик стоимости", () => {
     expect(v.signals.completeSet).toBe(true);
   });
 
-  it("подмешивает медиану компаров и нормализует их к городу и состоянию", () => {
+  it("считает рынок как 80% средней OLX, диапазон 60–100% и нормализует компары", () => {
     const comps: Comp[] = [
       { price: 180000, city: "Алматы", condition: "good" },
       { price: 175000, city: "Алматы", condition: "good" },
@@ -52,9 +52,27 @@ describe("оценщик стоимости", () => {
     expect(v.method).toBe("comparables");
     expect(v.comps).toBe(4);
     expect(v.confidence).toBe("medium");
-    expect(v.marketEstimate).toBeGreaterThanOrEqual(180000);
-    expect(v.marketEstimate).toBeLessThanOrEqual(195000);
-    expect(v.reasons.some((r) => r.label.includes("Медиана"))).toBe(true);
+    // Шымкент нормализуется к Алматы (÷0,95), «с дефектами» не участвует,
+    // поправки baseInput: АКБ 91% +1,5% и полный комплект +1,5%.
+    const olxAverage = ((180000 + 175000 + 190000 + 200000 / 0.95) / 4) * 1.03;
+    expect(v.marketEstimate).toBe(Math.round((olxAverage * 0.8) / 1000) * 1000);
+    expect(v.rangeLow).toBe(Math.round((olxAverage * 0.6) / 1000) * 1000);
+    expect(v.rangeHigh).toBe(Math.round(olxAverage / 1000) * 1000);
+    expect(v.reasons.some((r) => r.label.includes("Средняя OLX"))).toBe(true);
+    expect(v.reasons.some((r) => r.label.includes("80%"))).toBe(true);
+  });
+
+  it("даже один OLX-компар заменяет приор и задаёт диапазон 60–100% средней OLX", () => {
+    const v = buildValuation(baseInput, [
+      { price: 200000, city: "Алматы", condition: "good", storageGb: 128 }
+    ]);
+    expect(v.method).toBe("comparables");
+    expect(v.comps).toBe(1);
+    expect(v.confidence).toBe("low");
+    const olxAverage = 200000 * 1.03;
+    expect(v.marketEstimate).toBe(Math.round((olxAverage * 0.8) / 1000) * 1000);
+    expect(v.rangeLow).toBe(Math.round((olxAverage * 0.6) / 1000) * 1000);
+    expect(v.rangeHigh).toBe(Math.round(olxAverage / 1000) * 1000);
   });
 
   it("слишком большая скидка от новичка — suspicious, а не deal", () => {

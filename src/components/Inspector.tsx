@@ -229,7 +229,7 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
           <span className="mono-label">ПОЧЕМУ ТАКАЯ ОЦЕНКА</span>
           <span className="mono-label">
             {v?.method === "comparables"
-              ? "КОМПАРЫ + ПРИОР"
+              ? "СРЕДНЯЯ OLX"
               : v?.method === "prior"
                 ? "ПРИОР"
                 : "БЕЗ ОЦЕНКИ"}
@@ -284,8 +284,8 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
             )}
             {v.method === "prior" && (
               <p className="tech__note">
-                Компаров пока мало (нужно от 3), поэтому оценка опирается на приор модели. По мере накопления
-                объявлений метод переключится на медиану похожих лотов.
+                OLX-компаров по этому лоту пока нет, поэтому оценка опирается на приор модели. По мере накопления
+                похожих объявлений метод переключится на среднюю цену OLX (80% от неё).
               </p>
             )}
           </details>

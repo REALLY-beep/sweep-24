@@ -411,12 +411,22 @@ function parseCapacityValue(numStr: string, unit: string | undefined): number | 
   return /^(?:тб|tb|тер[а-я]*)$/i.test(unit ?? "") ? value * 1024 : value;
 }
 
+const RAM_STORAGE_PAIRS_CACHE = new Map<string, RamStoragePair[]>();
+const RAM_STORAGE_PAIRS_CACHE_LIMIT = 1024;
+
 /**
  * Ищет пары «ОЗУ/память»: «8gb/128gb», «8/128», «8+256», «6гб/128».
  * Возвращает все валидные пары с позицией и исходным выражением, чтобы его можно было вырезать целиком.
  */
 export function findRamStoragePairs(text: string): RamStoragePair[] {
-  const s = String(text ?? "").replace(/\u00a0/g, " ");
+  const key = String(text ?? "");
+  const cached = RAM_STORAGE_PAIRS_CACHE.get(key);
+  if (cached) {
+    RAM_STORAGE_PAIRS_CACHE.delete(key);
+    RAM_STORAGE_PAIRS_CACHE.set(key, cached);
+    return cached;
+  }
+  const s = key.replace(/\u00a0/g, " ");
   const spans = modelNumberSpans(s);
   // Перед ОЗУ не должно быть буквы/цифры: «Samsung S24+ 256GB» — это модель и память,
   // а не пара 24/256; номер модели («iPhone 16/256») дополнительно исключается по spans.
@@ -438,6 +448,11 @@ export function findRamStoragePairs(text: string): RamStoragePair[] {
       re.lastIndex = m.index + 1;
     }
   }
+  if (RAM_STORAGE_PAIRS_CACHE.size >= RAM_STORAGE_PAIRS_CACHE_LIMIT) {
+    const first = RAM_STORAGE_PAIRS_CACHE.keys().next().value;
+    if (first !== undefined) RAM_STORAGE_PAIRS_CACHE.delete(first);
+  }
+  RAM_STORAGE_PAIRS_CACHE.set(key, out);
   return out;
 }
 
@@ -536,8 +551,29 @@ function extractExclude(input: string): { exclude: boolean; rest: string } {
   return { exclude, rest };
 }
 
+const MODEL_REQUIRED_FLAT_CACHE = new Map<PhoneModel, string[]>();
+const MODEL_FAMILY_CACHE = new Map<PhoneModel, string>();
+
+function modelRequiredFlat(model: PhoneModel): string[] {
+  let flat = MODEL_REQUIRED_FLAT_CACHE.get(model);
+  if (!flat) {
+    flat = model.required.flat();
+    MODEL_REQUIRED_FLAT_CACHE.set(model, flat);
+  }
+  return flat;
+}
+
+function modelFamily(model: PhoneModel): string {
+  let family = MODEL_FAMILY_CACHE.get(model);
+  if (family === undefined) {
+    family = modelBrandFamilyId(model);
+    MODEL_FAMILY_CACHE.set(model, family);
+  }
+  return family;
+}
+
 function groupBelongsToModel(group: readonly string[], model: PhoneModel): boolean {
-  const modelTokens = model.required.flat();
+  const modelTokens = modelRequiredFlat(model);
   return group.some((syn) => modelTokens.includes(syn));
 }
 
@@ -560,26 +596,58 @@ const NON_PHONE_CONTEXT_TOKENS = new Set([
 /** Явные обозначения iPhone: общие алиасы Apple (apple/эпл) не спасают модель при не-телефонном контексте. */
 const EXPLICIT_IPHONE_BRAND_SYNONYMS = ["iphone", "айфон", "ифон", "аифон"];
 
+const DETECT_MODELS_CACHE = new Map<string, PhoneModel[]>();
+const DETECT_MODELS_CACHE_LIMIT = 512;
+
 function detectModels(text: string): PhoneModel[] {
+  const cached = DETECT_MODELS_CACHE.get(text);
+  if (cached) {
+    DETECT_MODELS_CACHE.delete(text);
+    DETECT_MODELS_CACHE.set(text, cached);
+    return cached;
+  }
+  const result = detectModelsUncached(text);
+  if (DETECT_MODELS_CACHE.size >= DETECT_MODELS_CACHE_LIMIT) {
+    const first = DETECT_MODELS_CACHE.keys().next().value;
+    if (first !== undefined) DETECT_MODELS_CACHE.delete(first);
+  }
+  DETECT_MODELS_CACHE.set(text, result);
+  return result;
+}
+
+function detectModelsUncached(text: string): PhoneModel[] {
   const tokens = expandTokens(text);
   // Активные модификаторы запроса: pro / max / ultra / plus / mini
   const activeModifiers = MODIFIER_GROUPS.filter((group) => hasAnySynonym(tokens, group));
   // Семейства брендов, явно упомянутые в тексте
-  const presentFamilies = new Set(
-    BRAND_FAMILIES.filter((fam) => fam.groups.some((group) => hasAnySynonym(tokens, group))).map((fam) => fam.id)
-  );
+  const presentFamilyIds = BRAND_FAMILIES.filter((fam) =>
+    fam.groups.some((group) => hasAnySynonym(tokens, group))
+  ).map((fam) => fam.id);
   const nonPhoneContext = tokens.some((t) => NON_PHONE_CONTEXT_TOKENS.has(t));
+  // Вычисляем один раз на текст, а не для каждой из ~70 моделей.
+  const explicitIphoneBrand = tokens.some((t) =>
+    EXPLICIT_IPHONE_BRAND_SYNONYMS.some((s) => fuzzyTokenEquals(t, s))
+  );
 
   const matched: { model: PhoneModel; specificity: number }[] = [];
   for (const model of MODELS) {
-    const requiredOk = model.required.every((group) => hasAnySynonym(tokens, group));
+    let requiredOk = true;
+    for (const group of model.required) {
+      if (!hasAnySynonym(tokens, group)) {
+        requiredOk = false;
+        break;
+      }
+    }
     if (!requiredOk) continue;
     const ownBrand = hasAnySynonym(tokens, model.brandGroup);
-    const family = modelBrandFamilyId(model);
-    const otherFamilyPresent = [...presentFamilies].some((id) => id !== family);
-    const explicitIphoneBrand = tokens.some((t) =>
-      EXPLICIT_IPHONE_BRAND_SYNONYMS.some((s) => fuzzyTokenEquals(t, s))
-    );
+    const family = modelFamily(model);
+    let otherFamilyPresent = false;
+    for (const id of presentFamilyIds) {
+      if (id !== family) {
+        otherFamilyPresent = true;
+        break;
+      }
+    }
     // Бренд обязателен для всех, кроме iPhone; iPhone можно не указывать,
     // только если в тексте не упомянут другой бренд или другая товарная категория
     // (иначе «ноутбук ASUS Vivobook 16» ложно становится iPhone 16).

@@ -48,6 +48,9 @@ describe("API уведомлений", () => {
       mode: "instant",
       digestMinutes: 60,
       quietHours: { enabled: false, start: "23:00", end: "08:00" },
+      filter: "all",
+      minPrice: null,
+      maxPrice: null,
       minDiscountPct: null
     });
     expect(body.status).toMatchObject({
@@ -76,6 +79,13 @@ describe("API уведомлений", () => {
       { digestMinutes: 2000 },
       { minDiscountPct: "10" },
       { minDiscountPct: 150 },
+      { filter: "cheap" },
+      { minPrice: -1 },
+      { minPrice: "100" },
+      { minPrice: 1.5 },
+      { minPrice: 1_000_000_000_001 },
+      { minPrice: 300, maxPrice: 100 },
+      { maxPrice: "100" },
       { quietHours: "23:00" },
       { quietHours: { enabled: "yes" } },
       { quietHours: { start: "25:00" } },
@@ -96,6 +106,9 @@ describe("API уведомлений", () => {
         mode: "digest",
         digestMinutes: 45,
         quietHours: { enabled: true, start: "22:00", end: "07:00" },
+        filter: "deals",
+        minPrice: 100_000,
+        maxPrice: 200_000,
         minDiscountPct: 15
       }
     });
@@ -106,6 +119,9 @@ describe("API уведомлений", () => {
       mode: "digest",
       digestMinutes: 45,
       quietHours: { enabled: true, start: "22:00", end: "07:00" },
+      filter: "deals",
+      minPrice: 100_000,
+      maxPrice: 200_000,
       minDiscountPct: 15
     });
     expect(state.status.mode).toBe("digest");
@@ -116,6 +132,17 @@ describe("API уведомлений", () => {
     const reset = await app.inject({ method: "PATCH", url: "/api/notifications/settings", payload: { minDiscountPct: null } });
     expect(reset.statusCode).toBe(200);
     expect((reset.json() as NotificationStateDTO).settings.minDiscountPct).toBeNull();
+
+    const resetPrices = await app.inject({
+      method: "PATCH",
+      url: "/api/notifications/settings",
+      payload: { minPrice: null, maxPrice: null, filter: "all" }
+    });
+    expect(resetPrices.statusCode).toBe(200);
+    const resetSettings = (resetPrices.json() as NotificationStateDTO).settings;
+    expect(resetSettings.minPrice).toBeNull();
+    expect(resetSettings.maxPrice).toBeNull();
+    expect(resetSettings.filter).toBe("all");
     await app.close();
     db.close();
   });

@@ -12,9 +12,17 @@ function check(condition: unknown): asserts condition {
   if (!condition) throw new Error("Некорректный файл переноса SWEEP или превышен лимит");
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
 function exact(value: unknown, keys: string[]) {
-  check(value && typeof value === "object" && !Array.isArray(value) &&
-    Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k)));
+  check(isRecord(value) && Object.keys(value).length === keys.length && keys.every(k => Object.hasOwn(value, k)));
+}
+
+/** Объект настроек может не содержать новые поля из старых экспортов, но не должен содержать чужих. */
+function knownKeys(value: unknown, keys: string[]) {
+  check(isRecord(value) && Object.keys(value).every(k => keys.includes(k)));
 }
 
 export function validateTelegramTransfer(raw: unknown, mode: Mode): TelegramTransferFile {
@@ -28,8 +36,10 @@ export function validateTelegramTransfer(raw: unknown, mode: Mode): TelegramTran
   check(file.format === "sweep-transfer" && file.version === 1 && file.mode === mode &&
     Number.isSafeInteger(file.exportedAt) && file.exportedAt >= 0);
   check(Array.isArray(file.watchlists) && file.watchlists.length <= MAX_WATCHLISTS && Array.isArray(file.listingStates));
-  exact(file.notificationSettings, Object.keys(DEFAULT_NOTIFICATION_SETTINGS));
-  exact(file.notificationSettings.quietHours, Object.keys(DEFAULT_NOTIFICATION_SETTINGS.quietHours));
+  knownKeys(file.notificationSettings, Object.keys(DEFAULT_NOTIFICATION_SETTINGS));
+  if (isRecord(file.notificationSettings) && "quietHours" in file.notificationSettings) {
+    knownKeys(file.notificationSettings.quietHours, Object.keys(DEFAULT_NOTIFICATION_SETTINGS.quietHours));
+  }
   const settings = mergeNotificationSettings(DEFAULT_NOTIFICATION_SETTINGS, file.notificationSettings);
   check(settings.ok);
   const watchlists = file.watchlists.map(w => {

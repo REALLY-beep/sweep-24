@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { TELEGRAM_META, type TelegramConnectionDTO, type TelegramLinkDTO } from "../shared/telegram";
 import { buildApp } from "./app";
@@ -14,6 +15,21 @@ const cipher: SecretCipher = {
   decrypt: (value) => value === CIPHER_FIXTURE ? TOKEN_FIXTURE : ""
 };
 const prefix = "/api/telegram";
+
+function signInitData(authDateSec: number, userId = 101): string {
+  const fields: Record<string, string> = {
+    auth_date: String(authDateSec),
+    query_id: "AAE-test",
+    user: JSON.stringify({ id: userId, first_name: "Test" })
+  };
+  const data = Object.keys(fields).sort().map((key) => `${key}=${fields[key]}`).join("\n");
+  const secret = createHmac("sha256", "WebAppData").update(TOKEN_FIXTURE).digest();
+  const hash = createHmac("sha256", secret).update(data).digest("hex");
+  return Object.entries(fields)
+    .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
+    .concat(`hash=${hash}`)
+    .join("&");
+}
 
 beforeEach(() => {
   vi.stubEnv("TELEGRAM_BOT_TOKEN", undefined);
@@ -259,6 +275,42 @@ describe("API подключения Telegram", () => {
     expect(response.statusCode).toBe(401);
     expect(response.json().error).toMatch(/откройте пульт заново через Telegram/i);
     expect((await status()).statusCode).toBe(200);
+  });
+
+  it("не разрывает Mini App через 5 минут: выдаёт продлеваемую сессию", async () => {
+    const { app, createLink, consume, setNow } = await makeConfiguredApp();
+    const { code } = await createLink();
+    consume(code, 101);
+    const patch = await app.inject({
+      method: "PATCH", url: `${prefix}/mini-app`, payload: { url: "https://console.example.test/panel" }
+    });
+    expect(patch.statusCode).toBe(200);
+    const remote = { remoteAddress: "192.0.2.10", headers: { host: "console.example.test" } };
+
+    // Свежий initData: пульт авторизуется и получает сессию.
+    const initData = signInitData(Math.floor(NOW / 1000), 101);
+    const first = await app.inject({
+      ...remote, url: "/api/stats", headers: { ...remote.headers, "x-telegram-init-data": initData }
+    });
+    expect(first.statusCode).toBe(200);
+    const session = first.headers["x-sweep-session"];
+    expect(typeof session).toBe("string");
+
+    // Через 10 минут initData уже просрочен, но сессия продолжает работать и продлевается.
+    setNow(NOW + 10 * 60_000);
+    const second = await app.inject({
+      ...remote, url: "/api/stats", headers: { ...remote.headers, "x-sweep-session": session as string }
+    });
+    expect(second.statusCode).toBe(200);
+    expect(second.headers["x-sweep-session"]).not.toBe(session);
+
+    // Без запросов дольше 12 часов сессия истекает — нужно заново открыть пульт через /app.
+    setNow(NOW + 10 * 60_000 + 12 * 3600_000 + 1000);
+    const third = await app.inject({
+      ...remote, url: "/api/stats",
+      headers: { ...remote.headers, "x-sweep-session": second.headers["x-sweep-session"] as string }
+    });
+    expect(third.statusCode).toBe(401);
   });
 
   it("не возвращает фрагмент токена при ошибке разбора JSON", async () => {
