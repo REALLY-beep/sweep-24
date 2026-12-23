@@ -3964,6 +3964,12 @@
   gap: 16px;
   align-items: start;
 }
+.settings__col {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
 .setpanel {
   padding: 20px 22px 20px;
 }

@@ -1,7 +1,7 @@
 {
   "name": "sweep-24",
   "private": true,
-  "version": "0.8.6",
+  "version": "0.8.7",
   "channel": "public",
   "type": "module",
   "description": "SWEEP (24) — every sweep, every lot. Open-source listing monitor for OLX.kz: Windows desktop app and self-hosted web console.",

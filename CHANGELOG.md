@@ -5,6 +5,16 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.7] — 2026-12-23
+
+### Fixed
+
+- **Settings layout:** the «Перенос данных» panel now sits in the left column under «Состояние канала» inside the settings grid, so it fills the space left empty by the shorter column instead of appearing as a separate full-width section at the bottom; when settings are not loaded yet, the transfer panel is still shown standalone.
+
+### Changed
+
+- Version bumped to 0.8.7 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.8.7-win32-x64.zip`.
+
 ## [0.8.6] — 2026-12-23
 
 ### Fixed

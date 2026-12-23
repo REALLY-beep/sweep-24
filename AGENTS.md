@@ -4,7 +4,7 @@
 
 ## Что это
 
-- **SWEEP (24) 0.8.6** — монитор объявлений OLX.kz: веб-пульт (Fastify + SQLite) и Windows-приложение (Electron). Оба используют общее ядро `startRadar()` из `server/runtime.ts`.
+- **SWEEP (24) 0.8.7** — монитор объявлений OLX.kz: веб-пульт (Fastify + SQLite) и Windows-приложение (Electron). Оба используют общее ядро `startRadar()` из `server/runtime.ts`.
 - Стек: Node.js **24+** (встроенный `node:sqlite`, без ORM), TypeScript strict, Fastify 5, React 19 + Vite 8, Electron 45, Vitest 4, Zod.
 - UI, пользовательские тексты и большинство комментариев — на русском; идентификаторы — латиницей. Следуй стилю редактируемого файла.
 - `server/`, `shared/`, `src/` — основной код; `desktop/*.cjs` — Electron; `dist/`, `desktop/build/`, `desktop/dist/`, `build/`, `release/` — генерируемые (git-ignored).

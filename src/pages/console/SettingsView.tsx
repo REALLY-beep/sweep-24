@@ -251,6 +251,33 @@ export function SettingsView() {
           : "Канал активен";
   const channelTone: "ink" | "red" | "dim" = activeChannel ? (status && status.failed24h > 0 ? "red" : "ink") : "dim";
 
+  const transferPanel = (
+    <section className="panel setpanel setpanel--transfer" aria-labelledby="set-transfer-title">
+      <Screw className="panel__screw panel__screw--tl" />
+      <Screw className="panel__screw panel__screw--tr" />
+      <Screw className="panel__screw panel__screw--bl" />
+      <Screw className="panel__screw panel__screw--br" />
+      <div className="panel__head">
+        <div>
+          <span className="mono-label">СЕКЦИЯ 04.3 / ПЕРЕНОС ДАННЫХ</span>
+          <h2 id="set-transfer-title" className="panel__title">
+            Перенос данных
+          </h2>
+        </div>
+      </div>
+      <DataTransfer
+        dirty={dirty || saving}
+        onImported={() => {
+          setSaveNote(null);
+          notifications.refresh();
+          watchlists.refresh();
+          stats.refresh();
+          coverage.refresh();
+        }}
+      />
+    </section>
+  );
+
   return (
     <div className="settings">
       {notifications.error && notifications.data && (
@@ -284,10 +311,11 @@ export function SettingsView() {
         </div>
       )}
 
-      {data && status && form && settings && (
+      {data && status && form && settings ? (
           <div className="settings__grid">
-            {/* ── Состояние канала ── */}
-            <section className="panel setpanel" aria-labelledby="set-channel-title">
+            <div className="settings__col">
+              {/* ── Состояние канала ── */}
+              <section className="panel setpanel" aria-labelledby="set-channel-title">
               <Screw className="panel__screw panel__screw--tl" />
               <Screw className="panel__screw panel__screw--tr" />
               <Screw className="panel__screw panel__screw--bl" />
@@ -358,8 +386,12 @@ export function SettingsView() {
                 </div>
               </dl>
 
-            </section>
+              </section>
 
+              {transferPanel}
+            </div>
+
+            <div className="settings__col">
             {/* ── Правила уведомлений ── */}
             <section className="panel setpanel" aria-labelledby="set-rules-title">
               <div className="panel__head">
@@ -562,34 +594,11 @@ export function SettingsView() {
                 {dirty && <span className="mono-note">Есть несохранённые изменения</span>}
               </div>
             </section>
+            </div>
           </div>
+      ) : (
+        transferPanel
       )}
-
-      {/* ── Перенос данных: локальный ПК всегда, Mini App — импорт для текущего профиля ── */}
-      <section className="panel setpanel setpanel--transfer" aria-labelledby="set-transfer-title">
-        <Screw className="panel__screw panel__screw--tl" />
-        <Screw className="panel__screw panel__screw--tr" />
-        <Screw className="panel__screw panel__screw--bl" />
-        <Screw className="panel__screw panel__screw--br" />
-        <div className="panel__head">
-          <div>
-            <span className="mono-label">СЕКЦИЯ 04.3 / ПЕРЕНОС ДАННЫХ</span>
-            <h2 id="set-transfer-title" className="panel__title">
-              Перенос данных
-            </h2>
-          </div>
-        </div>
-        <DataTransfer
-          dirty={dirty || saving}
-          onImported={() => {
-            setSaveNote(null);
-            notifications.refresh();
-            watchlists.refresh();
-            stats.refresh();
-            coverage.refresh();
-          }}
-        />
-      </section>
 
       {/* ── Настольное приложение: фон и автозапуск ── */}
       {data && status && form && settings && !mini && <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">
