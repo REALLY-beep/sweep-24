@@ -566,6 +566,89 @@ describe("раздельные базы demo и olx, предупреждени�
     instances.pop();
   });
 
+  it("немедленная проверка при создании поиска дочитывает несколько страниц OLX и не оставляет курсор", async () => {
+    process.env.OLX_LIMIT = "2";
+    const file = path.join(tmpDir, "data", "sweep.db");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const setup = openDb(file);
+    setup
+      .prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES ('архив', '{}', 0, ?, 0)")
+      .run(FIXED);
+    setup.close();
+
+    const queryCalls: number[] = [];
+    const postedIso = new Date(Date.now() - 3600_000).toISOString();
+    const offer = (id: string, title: string, price: number) => ({
+      id,
+      url: `https://www.olx.kz/d/obyavlenie/${id}.html`,
+      title,
+      description: "Состояние отличное, всё работает, без дефектов",
+      created_time: postedIso,
+      last_refresh_time: postedIso,
+      status: "active",
+      params: [{ key: "price", value: { value: price, currency: "KZT", label: `${price} тг.`, negotiable: false } }],
+      location: { city: { name: "Алматы" }, region: { name: "Алматинская область" } },
+      user: { name: "Продавец", created: postedIso },
+      photos: [{ url: "https://example.invalid/photo.jpg" }],
+      category: { id: 80, type: "electronics" },
+      promotion: { top_ad: false }
+    });
+    const pages: Record<number, unknown[]> = {
+      0: [
+        offer("nb-1", "Ноутбук ASUS Vivobook 16", 220_000),
+        offer("nb-2", "Ноутбук Lenovo IdeaPad 3", 180_000)
+      ],
+      2: [
+        offer("nb-3", "Ноутбук HP Pavilion 15", 190_000),
+        offer("nb-4", "Ноутбук ASUS Vivobook 15", 200_000)
+      ],
+      4: [offer("nb-5", "Ноутбук Lenovo IdeaPad 5", 210_000)]
+    };
+    const json = (data: unknown[]) =>
+      new Response(JSON.stringify({ data, metadata: { source: { organic: data.map((_, i) => i), promoted: [] } } }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+
+    const live = await startRadar({
+      root: tmpDir,
+      distDir: null,
+      envFile: false,
+      port: 0,
+      host: "127.0.0.1",
+      mode: "olx",
+      olxPollMs: 60_000,
+      olxQueryMs: 60_000,
+      fetchImpl: async (input) => {
+        const url = new URL(String(input));
+        if (url.searchParams.get("query") === "ноутбук") {
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          queryCalls.push(offset);
+          return json(pages[offset] ?? []);
+        }
+        return json([]);
+      }
+    });
+    instances.push(live);
+
+    const res = await fetch(`${live.url}/api/watchlists`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: "ноутбук" })
+    });
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { matched: number; watchlist: { currentMatches: number } };
+    expect(body.matched).toBe(5);
+    expect(body.watchlist.currentMatches).toBe(5);
+    expect(queryCalls).toEqual([0, 2, 4]);
+    const saved = Number(
+      (live.db.prepare("SELECT COUNT(*) AS n FROM listings WHERE source = 'olx'").get() as { n: number }).n
+    );
+    expect(saved).toBe(5);
+    const rawOffsets = getMeta(live.db, "query_watch_deep_offsets");
+    expect(rawOffsets === null || rawOffsets === "{}").toBe(true);
+  });
+
   it("неклассифицированная база с одним поиском не засевается и не получает симулятор в демо-режиме", async () => {
     const file = path.join(tmpDir, "unmarked.db");
     const setup = openDb(file);

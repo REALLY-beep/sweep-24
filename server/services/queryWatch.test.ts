@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { openDb, type Db } from "../db";
+import { openDb, setMeta, type Db } from "../db";
 import { parseQuery, type ParsedQuery } from "../domain/normalize";
 import { getListingDetail } from "./queries";
 import {
@@ -7,7 +7,9 @@ import {
   checkQueryWatchlists,
   createQueryWatchLoop,
   getActiveQueryWatchlists,
-  isQueryWatchlist
+  isQueryWatchlist,
+  loadQueryDeepOffsets,
+  saveQueryDeepOffsets
 } from "./queryWatch";
 import { OlxKzAdapter, type FetchLike, type OlxFeedBatch } from "../ingest/olx";
 
@@ -160,6 +162,234 @@ describe("queryWatch: проверка поисков без модели", () =
       expect(count(db, "notifications")).toBe(1);
     } finally {
       db.close();
+    }
+  });
+
+  it("за одну проверку дочитывает несколько страниц, дедуплицирует повторы и возвращает курсор", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "playstation 5");
+      const [target] = getActiveQueryWatchlists(db);
+      const pageOffer = (offset: number) => queryOffer(`ps-${offset}`, `Sony PlayStation 5 Slim ${offset}`, 150_000);
+      const { adapter, calls } = responseAdapter(url => {
+        const offset = Number(url.searchParams.get("offset"));
+        const offers =
+          offset === 0
+            ? [pageOffer(0)]
+            : offset === 50
+              ? [pageOffer(50), pageOffer(0)]
+              : offset <= 250
+                ? [pageOffer(offset)]
+                : [];
+        return Response.json({
+          ...payload(offers),
+          links: offset < 250 ? { next: { href: `${API}?offset=${offset + 50}` } } : {}
+        });
+      });
+
+      const first = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW,
+        deepOffset: 50,
+        maxDeepPages: 2,
+        queue: false
+      });
+      expect(first).toMatchObject({
+        status: "ok",
+        fetched: 4,
+        inserted: 3,
+        matched: 3,
+        complete: false,
+        nextOffset: 150
+      });
+      expect(calls.map(url => url.searchParams.get("offset"))).toEqual(["0", "50", "100"]);
+
+      const second = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW,
+        deepOffset: first.nextOffset,
+        maxDeepPages: 5,
+        queue: false
+      });
+      expect(second).toMatchObject({ status: "ok", fetched: 4, inserted: 3, matched: 3, complete: true });
+      expect(second.nextOffset).toBeUndefined();
+      expect(calls.map(url => url.searchParams.get("offset"))).toEqual(["0", "50", "100", "0", "150", "200", "250"]);
+      expect(count(db, "listings")).toBe(6);
+      expect(count(db, "alerts")).toBe(6);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("не начинает новые страницы после deadline и сохраняет курсор", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "playstation 5");
+      const [target] = getActiveQueryWatchlists(db);
+      const { adapter, calls } = responseAdapter(url => {
+        const offset = Number(url.searchParams.get("offset"));
+        return Response.json({
+          ...payload([queryOffer(`ps-${offset}`, `Sony PlayStation 5 ${offset}`, 150_000)]),
+          links: offset < 200 ? { next: { href: `${API}?offset=${offset + 50}` } } : {}
+        });
+      });
+      const res = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW,
+        deepOffset: 50,
+        maxDeepPages: 5,
+        deadline: Date.now() - 1,
+        queue: false
+      });
+      expect(res).toMatchObject({
+        status: "ok",
+        fetched: 1,
+        inserted: 1,
+        matched: 1,
+        complete: false,
+        nextOffset: 50
+      });
+      expect(calls.map(url => url.searchParams.get("offset"))).toEqual(["0"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("останавливает глубокий обход, если deadline истёк во время паузы между страницами", async () => {
+    vi.useFakeTimers();
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "playstation 5");
+      const [target] = getActiveQueryWatchlists(db);
+      const { adapter, calls } = responseAdapter(url => {
+        const offset = Number(url.searchParams.get("offset"));
+        return Response.json({
+          ...payload([queryOffer(`ps-${offset}`, `Sony PlayStation 5 ${offset}`, 150_000)]),
+          links: offset < 200 ? { next: { href: `${API}?offset=${offset + 50}` } } : {}
+        });
+      });
+      const pending = checkQueryWatchlist(db, adapter, target, {
+        now: NOW,
+        deepOffset: 50,
+        maxDeepPages: 5,
+        deadline: Date.now() + 100,
+        queue: false
+      });
+      await vi.advanceTimersByTimeAsync(300);
+      const res = await pending;
+      expect(res).toMatchObject({
+        status: "ok",
+        fetched: 2,
+        inserted: 2,
+        matched: 2,
+        complete: false,
+        nextOffset: 100
+      });
+      expect(calls.map(url => url.searchParams.get("offset"))).toEqual(["0", "50"]);
+    } finally {
+      db.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("считает заполненную страницу без links.next продолжением выдачи", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "ноутбук");
+      const [target] = getActiveQueryWatchlists(db);
+      const fullPage = Array.from({ length: 50 }, (_, i) =>
+        queryOffer(`nb-${i}`, `Ноутбук ASUS Vivobook 16 ${i}`, 200_000)
+      );
+      const tail = queryOffer("nb-50", "Ноутбук Lenovo IdeaPad 3", 150_000);
+      const { adapter, calls } = responseAdapter(url => {
+        const offset = Number(url.searchParams.get("offset"));
+        const offers = offset === 0 ? fullPage : offset === 50 ? [tail] : [];
+        // Пустой links без next — прежний код мог принять его за конец выдачи
+        return Response.json({ ...payload(offers), links: {} });
+      });
+      const res = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW,
+        deepOffset: 50,
+        maxDeepPages: 1,
+        queue: false
+      });
+      expect(res).toMatchObject({
+        status: "ok",
+        fetched: 51,
+        inserted: 51,
+        matched: 51,
+        complete: true
+      });
+      expect(res.nextOffset).toBeUndefined();
+      expect(calls.map(url => url.searchParams.get("offset"))).toEqual(["0", "50"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("сохраняет и загружает курсоры глубокого обхода, игнорируя битые данные", async () => {
+    const db = openDb(":memory:");
+    try {
+      expect(loadQueryDeepOffsets(db).size).toBe(0);
+      saveQueryDeepOffsets(db, new Map([[7, 150], [9, 50]]));
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[7, 150], [9, 50]]);
+      setMeta(db, "query_watch_deep_offsets", "{broken");
+      expect(loadQueryDeepOffsets(db).size).toBe(0);
+      setMeta(db, "query_watch_deep_offsets", JSON.stringify({ "7": 150, "0": 50, "9": -1, x: 50 }));
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[7, 150]]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("цикл запоминает курсор глубокого обхода в БД и продолжает с него после перезапуска", async () => {
+    vi.useFakeTimers();
+    const db = openDb(":memory:");
+    try {
+      const wl = addWatchlist(db, "ноутбук");
+      const pageOffers = (offset: number) =>
+        offset < 14
+          ? [
+              queryOffer(`nb-${offset}`, `Ноутбук ASUS Vivobook ${offset} A`, 200_000),
+              queryOffer(`nb-${offset}b`, `Ноутбук Lenovo IdeaPad ${offset} B`, 160_000)
+            ]
+          : offset === 14
+            ? [queryOffer("nb-last", "Ноутбук HP Pavilion 14", 140_000)]
+            : [];
+      const makeRun = () => {
+        const calls: number[] = [];
+        const adapter = new OlxKzAdapter({
+          apiUrl: API,
+          limit: 2,
+          fetchImpl: async (input) => {
+            const url = new URL(input);
+            const offset = Number(url.searchParams.get("offset"));
+            calls.push(offset);
+            return Response.json({ ...payload(pageOffers(offset)), links: {} });
+          }
+        });
+        return { adapter, calls };
+      };
+
+      const firstRun = makeRun();
+      const loop1 = createQueryWatchLoop(db, firstRun.adapter, 60_000, () => undefined);
+      loop1.start();
+      await vi.advanceTimersByTimeAsync(2000);
+      loop1.stop();
+      await loop1.whenIdle();
+      // Первая страница и 4 дополнительные: пауза между страницами укладывается в 2 с
+      expect(firstRun.calls).toEqual([0, 2, 4, 6, 8]);
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[wl, 10]]);
+
+      const secondRun = makeRun();
+      const loop2 = createQueryWatchLoop(db, secondRun.adapter, 60_000, () => undefined);
+      loop2.start();
+      await vi.advanceTimersByTimeAsync(2000);
+      loop2.stop();
+      await loop2.whenIdle();
+      // Перезапуск продолжает с сохранённого смещения, а не начинает со второй страницы
+      expect(secondRun.calls).toEqual([0, 10, 12, 14]);
+      expect(loadQueryDeepOffsets(db).size).toBe(0);
+    } finally {
+      db.close();
+      vi.useRealTimers();
     }
   });
 

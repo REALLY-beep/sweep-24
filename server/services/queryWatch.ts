@@ -8,12 +8,13 @@
  *  - дедупликация по (source='olx', external_id); для существующего лота
  *    новому поиску всё равно создаётся in-app алерт (без Telegram);
  *  - добор при старте выполняется по-поисково с queue:false (не спамят уведомлениями),
- *    проверка при создании поиска тоже идёт с queue:false, а плановая проверка — с queue:true
- *    на первой странице и дополнительно дочитывает по одной странице выдачи за проход без уведомлений;
+ *    проверка при создании поиска тоже идёт с queue:false и читает до нескольких страниц
+ *    выдачи (пока хватает времени), а плановая проверка — с queue:true на первой странице
+ *    и дополнительно дочитывает несколько страниц выдачи за проход без уведомлений;
  *    но очередь получают только реально новые лоты; сбой одного поиска не блокирует остальные,
  *    а Retry-After от OLX учитывается как минимальная пауза перед следующей попыткой.
  */
-import { getComps, getListingRow, insertListing, nextListingId, updateListingValuation, withTransaction, type Db, type ListingRow, type NewListingInput } from "../db";
+import { getComps, getListingRow, getMeta, insertListing, nextListingId, setMeta, updateListingValuation, withTransaction, type Db, type ListingRow, type NewListingInput } from "../db";
 import { matchAndAlert } from "../domain/alerts";
 import { detectGenericModel, type GenericModel } from "../domain/genericModel";
 import { matchListing, type MatchableListing } from "../domain/matcher";
@@ -25,6 +26,52 @@ import { COMPS_RETRO_MS } from "./queries";
 export const QUERY_WATCH_DEFAULT_INTERVAL_MS = 5 * 60_000;
 const QUERY_WATCH_MAX_BACKOFF_MS = 15 * 60_000;
 const QUERY_WATCH_MAX_TIMER_MS = 2_147_483_647; // максимум задержки setTimeout в Node.js
+/** Сколько дополнительных страниц выдачи дочитывает плановый проход по каждому поиску. */
+export const QUERY_WATCH_DEEP_PAGES_PER_PASS = 4;
+/** Верхний предел дополнительных страниц при немедленной проверке нового поиска (ограничена таймаутом). */
+export const QUERY_CREATE_SCAN_MAX_PAGES = 20;
+const DEEP_PAGE_PAUSE_MS = 250;
+const DEEP_OFFSETS_META_KEY = "query_watch_deep_offsets";
+
+/** Сохранённые в БД смещения глубокого обхода, чтобы прогресс не терялся при перезапуске. */
+export function loadQueryDeepOffsets(db: Db): Map<number, number> {
+  const out = new Map<number, number>();
+  try {
+    const raw = getMeta(db, DEEP_OFFSETS_META_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const id = Number(key);
+      const offset = Number(value);
+      if (Number.isInteger(id) && id > 0 && Number.isInteger(offset) && offset > 0) out.set(id, offset);
+    }
+  } catch {
+    // битые метаданные не должны ломать обход
+  }
+  return out;
+}
+
+export function saveQueryDeepOffsets(db: Db, offsets: ReadonlyMap<number, number>): void {
+  const serialized: Record<string, number> = {};
+  for (const [id, offset] of offsets) {
+    if (Number.isInteger(id) && id > 0 && Number.isInteger(offset) && offset > 0) {
+      serialized[String(id)] = offset;
+    }
+  }
+  try {
+    setMeta(db, DEEP_OFFSETS_META_KEY, JSON.stringify(serialized));
+  } catch {
+    // сохранение курсора не должно ронять проверку поисков
+  }
+}
+
+function pause(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
 
 export interface QueryWatchTarget {
   id: number;
@@ -179,8 +226,12 @@ export interface QueryWatchCheckOptions {
   signal?: AbortSignal;
   /** Ставить ли новые совпадения в очередь Telegram (только плановая проверка). */
   queue?: boolean;
-  /** Смещение следующей страницы планового обхода; без него проверяется только первая. */
+  /** Смещение первой дополнительной страницы; без него проверяется только первая. */
   deepOffset?: number;
+  /** Сколько дополнительных страниц максимум дочитать за эту проверку (по умолчанию 1). */
+  maxDeepPages?: number;
+  /** Момент (epoch ms), после которого новые страницы уже не запрашиваются. */
+  deadline?: number;
 }
 
 export interface QueryWatchCheckResult {
@@ -222,19 +273,53 @@ export async function checkQueryWatchlist(
     const head = await adapter.fetchQueryListings(query, now, fetchOpts);
     const offers = [...head.offers];
     const headIds = new Set(head.offers.map(offer => offer.externalId));
+    const seenIds = new Set(headIds);
     let fetched = head.organicCount;
     let nextOffset: number | undefined;
     let pageError: { cause: unknown } | undefined;
-    const hasNext = (batch: typeof head) => batch.hasNextPage ?? batch.organicCount >= adapter.pageSize;
-    if (opts.deepOffset !== undefined && hasNext(head) && !opts.signal?.aborted) {
-      nextOffset = Math.max(adapter.pageSize, opts.deepOffset);
+    // Ссылку `links.next` OLX может не прислать даже на неполной странице; заполненная
+    // страница считается признаком продолжения, а лишний запрос пустой страницы безвреден.
+    const hasNext = (batch: typeof head) => batch.hasNextPage === true || batch.organicCount >= adapter.pageSize;
+    let lastHasNext = hasNext(head);
+    let deepOffset = opts.deepOffset;
+    const maxDeepPages = Math.max(0, Math.floor(opts.maxDeepPages ?? 1));
+    let deepFetched = 0;
+    while (deepOffset !== undefined && lastHasNext && deepFetched < maxDeepPages && !opts.signal?.aborted) {
+      const offset = Math.max(adapter.pageSize, Math.floor(deepOffset));
+      if (opts.deadline != null && Date.now() >= opts.deadline) {
+        nextOffset = offset;
+        break;
+      }
+      if (deepFetched > 0) {
+        await pause(DEEP_PAGE_PAUSE_MS);
+        if (opts.signal?.aborted) break;
+        if (opts.deadline != null && Date.now() >= opts.deadline) {
+          nextOffset = offset;
+          break;
+        }
+      }
       try {
-        const page = await adapter.fetchQueryListings(query, now, { ...fetchOpts, offset: nextOffset });
-        offers.push(...page.offers.filter(offer => !headIds.has(offer.externalId)));
+        const page = await adapter.fetchQueryListings(query, now, { ...fetchOpts, offset });
+        for (const offer of page.offers) {
+          if (seenIds.has(offer.externalId)) continue;
+          seenIds.add(offer.externalId);
+          offers.push(offer);
+        }
         fetched += page.organicCount;
-        nextOffset = hasNext(page) ? nextOffset + adapter.pageSize : undefined;
+        deepFetched++;
+        lastHasNext = hasNext(page);
+        if (lastHasNext) {
+          nextOffset = offset + adapter.pageSize;
+          deepOffset = nextOffset;
+        } else {
+          nextOffset = undefined;
+          deepOffset = undefined;
+        }
       } catch (cause) {
         pageError = { cause };
+        // Повторим именно эту страницу в следующий раз; уже полученные страницы сохранятся.
+        nextOffset = offset;
+        break;
       }
     }
     if (opts.signal?.aborted) {
@@ -333,7 +418,7 @@ export async function checkQueryWatchlist(
       relevant: relevant.length,
       inserted,
       matched,
-      complete: !pageError,
+      complete: !pageError && nextOffset === undefined,
       nextOffset,
       retryAfterMs: blocked?.retryAfterMs ?? null,
       note: pageError ? `${summary}; следующая страница: ${String(pageError.cause)}` : summary
@@ -359,6 +444,10 @@ export interface QueryWatchBatchOptions {
   backfillWatchlistIds?: ReadonlySet<number> | readonly number[];
   /** Плановый обход: первая страница и продолжение для каждого поиска отдельно. */
   deepOffsets?: ReadonlyMap<number, number>;
+  /** Сколько дополнительных страниц выдачи максимум читать на поиск за этот вызов (0 — только первая). */
+  scanPages?: number;
+  /** Момент (epoch ms), после которого не начинать новые страницы (для ограниченной проверки при создании). */
+  deadline?: number;
   includeCatalog?: boolean;
 }
 
@@ -387,6 +476,7 @@ export async function checkQueryWatchlists(
   let matched = 0;
   let errorCount = 0;
   let firstErrorNote: string | null = null;
+  const scanPages = Math.max(0, Math.floor(opts.scanPages ?? 0));
 
   for (const target of targets) {
     if (opts.signal?.aborted) {
@@ -401,11 +491,14 @@ export async function checkQueryWatchlists(
         note: "проверка остановлена"
       };
     }
+    const deepOffset = scanPages > 0 ? opts.deepOffsets?.get(target.id) ?? adapter.pageSize : undefined;
     const res = await checkQueryWatchlist(db, adapter, target, {
       now: opts.now,
       signal: opts.signal,
       queue: backfill?.has(target.id) ? false : opts.queue,
-      deepOffset: opts.deepOffsets ? opts.deepOffsets.get(target.id) ?? adapter.pageSize : undefined
+      deepOffset,
+      maxDeepPages: scanPages > 0 ? scanPages : undefined,
+      deadline: opts.deadline
     });
     results.push(res);
     fetched += res.fetched;
@@ -503,7 +596,6 @@ export function createQueryWatchLoop(
   // Поиски, ещё не завершившие стартовый тихий добор. Снимок берётся на первом проходе,
   // чтобы созданные позже поиски сразу работали в плановом режиме (queue:true).
   let pendingBackfill: Set<number> | null = null;
-  const deepOffsets = new Map<number, number>();
 
   const schedule = (delay: number): void => {
     if (stopRequested) return;
@@ -522,6 +614,9 @@ export function createQueryWatchLoop(
     }
     const backfillSnapshot = new Set(pendingBackfill);
     const hadBackfill = backfillSnapshot.size > 0;
+    // Курсоры глубокого обхода читаем из БД на каждом проходе: их может обновить
+    // немедленная проверка при создании поиска, а перезапуск не должен сбрасывать прогресс.
+    const deepOffsets = loadQueryDeepOffsets(db);
     let res: QueryWatchBatchResult | null = null;
     let failure: string | null = null;
     try {
@@ -530,6 +625,7 @@ export function createQueryWatchLoop(
         queue: true,
         backfillWatchlistIds: backfillSnapshot,
         deepOffsets,
+        scanPages: QUERY_WATCH_DEEP_PAGES_PER_PASS,
         includeCatalog: true
       });
     } catch (err) {
@@ -552,6 +648,7 @@ export function createQueryWatchLoop(
       for (const id of [...pendingBackfill]) {
         if (!activeIds.has(id)) pendingBackfill.delete(id);
       }
+      saveQueryDeepOffsets(db, deepOffsets);
     }
 
     if (res && res.status === "ok") {

@@ -20,9 +20,12 @@ import type { AccessStateDTO } from "../shared/capabilities";
 import { getAccessState, type AccessOptions } from "./services/capabilities";
 import { createNotificationDispatcher, type NotificationDispatcher } from "./services/notifications";
 import {
+  QUERY_CREATE_SCAN_MAX_PAGES,
   QUERY_WATCH_DEFAULT_INTERVAL_MS,
   checkQueryWatchlists,
   createQueryWatchLoop,
+  loadQueryDeepOffsets,
+  saveQueryDeepOffsets,
   type QueryWatchLoopHandle
 } from "./services/queryWatch";
 import type { FetchLike as UpdateFetchLike } from "./services/updates";
@@ -428,9 +431,35 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
           });
           try {
             const res = await Promise.race([
-              checkQueryWatchlists(db, olxAdapter, { watchlistId, queue: false, signal: controller.signal, includeCatalog: true }),
+              checkQueryWatchlists(db, olxAdapter, {
+                watchlistId,
+                queue: false,
+                signal: controller.signal,
+                includeCatalog: true,
+                scanPages: QUERY_CREATE_SCAN_MAX_PAGES,
+                deadline: Date.now() + QUERY_CREATE_CHECK_TIMEOUT_MS - 800
+              }),
               timeout
             ]);
+            if (res) {
+              // Продолжение глубокого обхода (если поиск не успел прочитать все страницы)
+              // сохраняем для фонового цикла, чтобы он не начинал со второй страницы заново.
+              const result = watchlistId === undefined
+                ? undefined
+                : res.results.find((r) => r.watchlistId === watchlistId);
+              if (result && watchlistId !== undefined) {
+                const offsets = loadQueryDeepOffsets(db);
+                if (result.nextOffset !== undefined) {
+                  if (offsets.get(watchlistId) !== result.nextOffset) {
+                    offsets.set(watchlistId, result.nextOffset);
+                    saveQueryDeepOffsets(db, offsets);
+                  }
+                } else if (result.complete && offsets.has(watchlistId)) {
+                  offsets.delete(watchlistId);
+                  saveQueryDeepOffsets(db, offsets);
+                }
+              }
+            }
             return { matched: res ? res.matched : 0 };
           } catch {
             return { matched: 0 };

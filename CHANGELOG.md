@@ -5,6 +5,20 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.6] — 2026-12-23
+
+### Fixed
+
+- **Complete paging in text-query searches:** each query check now reads multiple OLX result pages (planned pass — the first page plus up to 4 extra pages with 250 ms pauses; immediate check on search creation — up to 20 extra pages within the 8 s budget), deduplicates lots across all pages, treats a full page without `links.next` as more results, persists the deep-scan cursor in SQLite (`query_watch_deep_offsets`) so restarts and the background loop continue from the saved offset, and keeps partial pages when a later page fails or the deadline expires.
+
+### Tests
+
+- Added coverage for multi-page scanning, deadlines, full pages without `links.next`, cursor persistence across loop restarts and the multi-page create-search check. The suite is now **403 tests in 32 files**.
+
+### Changed
+
+- Version bumped to 0.8.6 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.8.6-win32-x64.zip`.
+
 ## [0.8.5] — 2026-12-23
 
 ### Added
