@@ -20,6 +20,8 @@ import {
 import {
   formatAlertMessage,
   formatDigestLine,
+  formatPriceDropDigestLine,
+  formatPriceDropMessage,
   formatTestMessage,
   sendTelegramMessage,
   resolveTelegramTarget,
@@ -182,6 +184,50 @@ function mergeIds(raw: string, add: number[]): number[] {
   return [...out].sort((a, b) => a - b);
 }
 
+interface QualifiedListingNotification {
+  scope: string;
+  demo: boolean;
+  priority: NotificationPriority;
+  watchlistIds: number[];
+}
+
+/**
+ * Общая проверка права пользователя на внешнее уведомление по лоту:
+ * включённый канал, Telegram-получатель, глобальные порог/фильтр/диапазон цены,
+ * а также активные правила конкретных поисков (notify и личный порог скидки).
+ */
+function qualifyListingNotification(
+  db: Db,
+  listing: ListingNotificationSnapshot,
+  watchlistIds: number[],
+  secretCipher: SecretCipher | undefined,
+  userId: string | number | null | undefined
+): QualifiedListingNotification | null {
+  if (watchlistIds.length === 0) return null;
+  const scope = resolveUserId(db, userId);
+  const settings = getNotificationSettings(db, scope);
+  if (!settings.enabled) return null;
+  const demo = listing.source === "demo";
+  if (!resolveTelegramTarget(db, demo ? "demo" : "olx", secretCipher, scope)) return null;
+  if (!passesDiscountThreshold(listing.discountPct, settings.minDiscountPct, listing.verdict)) return null;
+  if (!passesNotificationFilter(listing.verdict, settings.filter)) return null;
+  if (!passesPriceRange(listing.price, settings.minPrice, settings.maxPrice)) return null;
+
+  const placeholders = watchlistIds.map(() => "?").join(",");
+  const rules = db
+    .prepare(`SELECT id, notify, min_discount_pct FROM watchlists WHERE id IN (${placeholders}) AND user_id = ?`)
+    .all(...watchlistIds, scope) as unknown as { id: number; notify: number; min_discount_pct: number | null }[];
+  const qualified = rules
+    .filter(
+      (rule) =>
+        Number(rule.notify) !== 0 &&
+        passesDiscountThreshold(listing.discountPct, rule.min_discount_pct, listing.verdict)
+    )
+    .map((rule) => rule.id);
+  if (qualified.length === 0) return null;
+  return { scope, demo, priority: notificationPriority(listing), watchlistIds: qualified };
+}
+
 /**
  * Ставит сигнал в очередь. Одно объявление — одна запись (dedupe_key = listing.id).
  * Если второй поиск сработал по тому же лоту, пока уведомление ещё не отправлено,
@@ -195,30 +241,9 @@ export function enqueueListingNotification(
   secretCipher?: SecretCipher,
   userId?: string | number | null
 ): boolean {
-  if (watchlistIds.length === 0) return false;
-  const scope = resolveUserId(db, userId);
-  const settings = getNotificationSettings(db, scope);
-  if (!settings.enabled) return false;
-  const demo = listing.source === "demo";
-  if (!resolveTelegramTarget(db, demo ? "demo" : "olx", secretCipher, scope)) return false;
-  if (!passesDiscountThreshold(listing.discountPct, settings.minDiscountPct, listing.verdict)) return false;
-  if (!passesNotificationFilter(listing.verdict, settings.filter)) return false;
-  if (!passesPriceRange(listing.price, settings.minPrice, settings.maxPrice)) return false;
-
-  const placeholders = watchlistIds.map(() => "?").join(",");
-  const rules = db
-    .prepare(`SELECT id, notify, min_discount_pct FROM watchlists WHERE id IN (${placeholders}) AND user_id = ?`)
-    .all(...watchlistIds, scope) as unknown as { id: number; notify: number; min_discount_pct: number | null }[];
-  const qualified = rules
-    .filter(
-      (rule) =>
-        Number(rule.notify) !== 0 &&
-        passesDiscountThreshold(listing.discountPct, rule.min_discount_pct, listing.verdict)
-    )
-    .map((rule) => rule.id);
-  if (qualified.length === 0) return false;
-
-  const priority: NotificationPriority = notificationPriority(listing);
+  const qualified = qualifyListingNotification(db, listing, watchlistIds, secretCipher, userId);
+  if (!qualified) return false;
+  const { scope, demo, priority } = qualified;
   const text = formatAlertMessage(
     {
       title: listing.title,
@@ -250,7 +275,7 @@ export function enqueueListingNotification(
       .get(dedupeKey) as { id: number; status: string; watchlist_ids: string } | undefined;
     if (existing) {
       if (existing.status !== "pending") return false;
-      const merged = mergeIds(existing.watchlist_ids, qualified);
+      const merged = mergeIds(existing.watchlist_ids, qualified.watchlistIds);
       db.prepare("UPDATE notifications SET watchlist_ids = ?, priority = MIN(priority, ?) WHERE id = ?").run(
         JSON.stringify(merged),
         priority,
@@ -272,11 +297,81 @@ export function enqueueListingNotification(
       now,
       text,
       digestLine,
-      JSON.stringify(qualified),
+      JSON.stringify(qualified.watchlistIds),
       listing.discountPct,
       listing.source
     );
     return true;
+  });
+}
+
+/**
+ * Ставит в очередь уведомление о снижении цены лота. Ключ дедупликации включает
+ * момент и обе цены, поэтому разные снижения приходят отдельно, а повторы одного
+ * и того же изменения не дублируются.
+ */
+export function enqueuePriceDropNotification(
+  db: Db,
+  listing: ListingNotificationSnapshot,
+  oldPrice: number,
+  watchlistIds: number[],
+  now: number = Date.now(),
+  secretCipher?: SecretCipher,
+  userId?: string | number | null
+): boolean {
+  if (!(oldPrice > listing.price)) return false;
+  const qualified = qualifyListingNotification(db, listing, watchlistIds, secretCipher, userId);
+  if (!qualified) return false;
+  const { scope, demo, priority } = qualified;
+  const text = formatPriceDropMessage(
+    {
+      title: listing.title,
+      oldPrice,
+      price: listing.price,
+      city: listing.city,
+      discountPct: listing.discountPct,
+      verdict: listing.verdict,
+      url: listing.url,
+      score: listing.score
+    },
+    { demo }
+  );
+  const digestLine = formatPriceDropDigestLine(
+    {
+      title: listing.title,
+      oldPrice,
+      price: listing.price,
+      city: listing.city,
+      discountPct: listing.discountPct,
+      verdict: listing.verdict,
+      url: listing.url
+    },
+    { demo }
+  );
+  const prefix = isDefaultUser(db, scope) ? "" : `${scope}:`;
+  const dedupeKey = `${prefix}price_drop:${listing.id}:${now}:${oldPrice}:${listing.price}`;
+  return withTransaction(db, () => {
+    const res = db
+      .prepare(
+        `INSERT OR IGNORE INTO notifications (
+          user_id, dedupe_key, listing_id, kind, priority, status, attempts, next_attempt_at,
+          created_at, sent_at, text, digest_line, error, watchlist_ids, discount_pct, source
+        ) VALUES (?, ?, ?, 'price_drop', ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, ?, ?, ?)`
+      )
+      .run(
+        scope,
+        dedupeKey,
+        listing.id,
+        priority,
+        now,
+        now,
+        text,
+        digestLine,
+        JSON.stringify(qualified.watchlistIds),
+        listing.discountPct,
+        listing.source
+      );
+    return Number(res.changes) > 0;
   });
 }
 
@@ -295,6 +390,10 @@ export interface NotificationDispatcherOptions {
   fetchImpl?: typeof fetch;
   mode: TelegramMode;
   intervalMs?: number;
+  /** Текущее состояние fast-режима: сокращает интервал тика до fastIntervalMs. */
+  isFastMode?: () => boolean;
+  /** Интервал тика в fast-режиме, мс (по умолчанию 2 000). */
+  fastIntervalMs?: number;
   now?: () => number;
   log?: (message: string) => void;
   /** Подмена отправки для тестов; по умолчанию Telegram. */
@@ -304,6 +403,8 @@ export interface NotificationDispatcherOptions {
 export interface NotificationDispatcher {
   start: () => void;
   stop: () => void;
+  /** Пересчитать интервал тика (например, после переключения fast-режима). */
+  wake: () => void;
   /** Дождаться текущей отправки, не дольше timeoutMs. */
   whenIdle: (timeoutMs?: number) => Promise<void>;
   /** Ручной тик (тесты и API проверки). */
@@ -375,6 +476,8 @@ export function createNotificationDispatcher(
 ): NotificationDispatcher {
   const mode = opts.mode;
   const intervalMs = Math.max(1000, opts.intervalMs ?? 30_000);
+  const fastIntervalMs = Math.max(1000, opts.fastIntervalMs ?? 2_000);
+  const isFastMode = opts.isFastMode ?? (() => false);
   const clock = opts.now ?? (() => Date.now());
   const log = opts.log ?? (() => undefined);
   const send =
@@ -384,7 +487,8 @@ export function createNotificationDispatcher(
         ...sendOpts, maxAttempts: 1 }));
 
   let stopped = false;
-  let timer: ReturnType<typeof setInterval> | null = null;
+  let started = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   let kick: ReturnType<typeof setTimeout> | null = null;
   let controller: AbortController | null = null;
   let inFlight: Promise<void> | null = null;
@@ -461,18 +565,33 @@ export function createNotificationDispatcher(
     inFlight = task;
   };
 
+  const schedule = (): void => {
+    if (stopped || !started) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      pump();
+      schedule();
+    }, isFastMode() ? fastIntervalMs : intervalMs);
+    timer.unref?.();
+  };
+
   return {
     start: () => {
-      if (stopped || timer) return;
-      timer = setInterval(pump, intervalMs);
-      timer.unref?.();
-      kick = setTimeout(pump, 0);
+      if (stopped || started) return;
+      started = true;
+      schedule();
+      kick = setTimeout(() => {
+        kick = null;
+        pump();
+      }, 0);
       kick.unref?.();
     },
     stop: () => {
       stopped = true;
+      started = false;
       if (timer) {
-        clearInterval(timer);
+        clearTimeout(timer);
         timer = null;
       }
       if (kick) {
@@ -480,6 +599,11 @@ export function createNotificationDispatcher(
         kick = null;
       }
       controller?.abort();
+    },
+    wake: () => {
+      if (stopped || !started) return;
+      pump();
+      schedule();
     },
     whenIdle: async (timeoutMs = 3000) => {
       const task = inFlight;

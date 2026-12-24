@@ -786,6 +786,33 @@
   font-size: 9px;
   color: var(--muted);
 }
+.signal__meta-item--drop {
+  color: var(--red);
+  font-weight: 600;
+}
+.signal__price-old {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--muted);
+}
+.signal__price-old s {
+  text-decoration-thickness: 1px;
+}
+.signal__price-drop {
+  padding: 0 4px;
+  border: 1px solid var(--red);
+  border-radius: var(--radius);
+  background: var(--red-tint-6);
+  color: var(--red);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+}
 .signal__verdict {
   display: flex;
   flex-direction: column;
@@ -1191,6 +1218,57 @@
 .insp__block-head .mono-label:first-child {
   color: var(--ink);
   font-weight: 600;
+}
+
+.price-history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.price-history__row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 10px;
+  padding: 7px 0;
+  border-top: 1px dashed var(--line-faint);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.35;
+}
+.price-history__row:first-child {
+  padding-top: 0;
+  border-top: none;
+}
+.price-history__row:last-child {
+  padding-bottom: 0;
+}
+.price-history__price {
+  font-weight: 700;
+  color: var(--ink);
+}
+.price-history__delta {
+  color: var(--muted);
+  text-align: right;
+  white-space: nowrap;
+}
+.price-history__row--drop .price-history__delta {
+  color: var(--red);
+}
+.price-history__row--rise .price-history__delta {
+  color: var(--ink-soft);
+}
+.price-history__time {
+  grid-column: 1 / -1;
+  font-size: 9px;
+  color: var(--muted);
+}
+.price-history__empty {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
 }
 
 .risklist {
@@ -1923,6 +2001,30 @@
 .watchlists__tasks {
   min-width: 0;
 }
+.watchlists__head-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: 0;
+  text-align: right;
+}
+.watchlists__bulk {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.field-error {
+  display: block;
+  margin-top: 4px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--error-text);
+}
+.input[aria-invalid="true"] {
+  border-color: var(--error-text);
+}
 .tasks {
   display: flex;
   flex-direction: column;
@@ -2214,9 +2316,36 @@
   text-overflow: ellipsis;
 }
 .alertrow__price {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 700;
+  white-space: nowrap;
+}
+.alertrow__price-old {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 1.2;
+  color: var(--muted);
+}
+.alertrow__price-old s {
+  text-decoration-thickness: 1px;
+}
+.alertrow__price-drop {
+  padding: 0 4px;
+  border: 1px solid var(--red);
+  border-radius: var(--radius);
+  background: var(--red-tint-6);
+  color: var(--red);
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.35;
   white-space: nowrap;
 }
 .alertrow > svg {
@@ -3950,6 +4079,10 @@
 .task__threshold .input {
   width: 106px;
 }
+.task__threshold-error {
+  flex-basis: 100%;
+  margin: 0;
+}
 
 /* ─────────── Настройки ─────────── */
 
@@ -4370,6 +4503,13 @@
     order: 3;
     text-align: left;
     white-space: normal;
+  }
+  .watchlists__head-actions {
+    align-items: flex-start;
+    text-align: left;
+  }
+  .watchlists__bulk {
+    justify-content: flex-start;
   }
   .created__go {
     width: 100%;

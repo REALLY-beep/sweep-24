@@ -1,12 +1,15 @@
-import { describe, expect, it } from "vitest";
-import { getMeta, openDb, setMeta, type Db } from "../db";
+import { describe, expect, it, vi } from "vitest";
+import { getMeta, openDb, recordListingPriceChange, setMeta, type Db } from "../db";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../../shared/notifications";
 import { TELEGRAM_META as K } from "../../shared/telegram";
+import { getFastModeState } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
 import { getUserProfile } from "./profiles";
 import { createWatchlist, getWatchlists } from "./queries";
 import type { SecretCipher } from "./telegramConnection";
 import { createTelegramBot, parsePriceInput } from "./telegramBot";
+
+const NOW = 1_800_000_000_000;
 
 const cipher: SecretCipher = {
   encrypt: (plain) => `enc:${plain}`,
@@ -40,7 +43,12 @@ function cb(id: number, data: string, userId = 42): Update {
 
 async function runUpdates(
   updates: Update[],
-  opts: { setup?: (db: Db) => void; holdEdit?: boolean; fileJson?: string } = {}
+  opts: {
+    setup?: (db: Db) => void;
+    holdEdit?: boolean;
+    fileJson?: string;
+    onFastModeChanged?: () => void | Promise<void>;
+  } = {}
 ) {
   const db = openDb(":memory:");
   setMeta(db, K.provider, "personal");
@@ -91,7 +99,12 @@ async function runUpdates(
     return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
   }) as typeof fetch;
 
-  const bot = createTelegramBot(db, { mode: "olx", secretCipher: cipher, fetchImpl: fakeFetch });
+  const bot = createTelegramBot(db, {
+    mode: "olx",
+    secretCipher: cipher,
+    fetchImpl: fakeFetch,
+    onFastModeChanged: opts.onFastModeChanged
+  });
   bot.start();
   await Promise.race([
     idle,
@@ -108,6 +121,11 @@ const flatButtons = (markup: unknown): Button[] =>
 describe("Telegram-бот: меню и настройки", () => {
   it("/start присылает главное меню ровно из трёх кнопок, а «Статус» открывает поиски и пульт", async () => {
     const { calls } = await runUpdates([msg(1, "/start"), cb(2, "status")]);
+
+    // Опрос через long polling: Telegram держит запрос, пока не придёт сообщение.
+    const polls = calls.filter((c) => c.method === "getUpdates");
+    expect(polls.length).toBeGreaterThan(0);
+    expect(polls.every((c) => c.body.timeout === 25)).toBe(true);
 
     const menuCall = calls.find((c) => c.method === "setChatMenuButton" && c.body.chat_id === undefined);
     expect(menuCall?.body).toEqual({
@@ -322,6 +340,103 @@ describe("Telegram-бот: меню и настройки", () => {
     const replies = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
     expect(replies.some((t) => t.includes("Минимальная цена:"))).toBe(false);
     expect(replies.some((t) => t.includes("активных поисков"))).toBe(true);
+  });
+});
+
+describe("Telegram-бот: fast-режим и старая цена", () => {
+  it("показывает статус fast-режима в /status и /settings, переключает кнопкой и /fast, уведомляя runtime", async () => {
+    const changed = vi.fn();
+    const { db, calls } = await runUpdates([
+      msg(1, "/status"),
+      msg(2, "/settings"),
+      cb(3, "fast_mode"),
+      cb(4, "fast_mode"),
+      msg(5, "/fast")
+    ], { onFastModeChanged: changed });
+
+    const sent = calls.filter((c) => c.method === "sendMessage");
+    expect(sent).toHaveLength(3);
+    expect(String(sent[0].body.text)).toContain("Fast-режим: выкл");
+    expect(String(sent[1].body.text)).toContain("Fast-режим: выкл");
+    expect(flatButtons(sent[1].body.reply_markup).map((b) => b.callback_data)).toContain("fast_mode");
+    expect(String(sent[2].body.text)).toContain("Fast-режим включён");
+    expect(String(sent[2].body.text)).toContain("Fast-режим: вкл");
+
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(2);
+    expect(String(edits[0].body.text)).toContain("Fast-режим включён");
+    expect(String(edits[0].body.text)).toContain("Fast-режим: вкл");
+    expect(flatButtons(edits[0].body.reply_markup).some((b) => b.text.includes("Fast-режим: вкл"))).toBe(true);
+    expect(String(edits[1].body.text)).toContain("Fast-режим выключен");
+    expect(String(edits[1].body.text)).toContain("Fast-режим: выкл");
+
+    expect(changed).toHaveBeenCalledTimes(3);
+    expect(getFastModeState(db).enabled).toBe(true);
+
+    const explicit = await runUpdates([msg(1, "/fast выкл"), msg(2, "/fast вкл"), msg(3, "/fast"), msg(4, "/fast maybe")]);
+    expect(getFastModeState(explicit.db).enabled).toBe(false);
+    const replies = explicit.calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(replies[0]).toContain("Fast-режим выключен");
+    expect(replies[1]).toContain("Fast-режим включён");
+    expect(replies[2]).toContain("Fast-режим выключен");
+    expect(replies[3]).toContain("/fast вкл");
+  });
+
+  it("fast-режим общий для двух аккаунтов, а /alerts и /favorites показывают старую цену только свои лоты", async () => {
+    const changed = vi.fn();
+    const { db, calls } = await runUpdates([
+      cb(1, "fast_mode", 43),
+      msg(2, "/status"),
+      msg(3, "/alerts"),
+      msg(4, "/favorites"),
+      msg(5, "/alerts", 43),
+      msg(6, "/favorites", 43)
+    ], {
+      onFastModeChanged: changed,
+      setup: (db) => {
+        createWatchlist(db, "iphone 13", 1);
+        createWatchlist(db, "ноутбук", 1, {}, "43");
+        const insertLot = (id: string, title: string, price: number, favorite: boolean) => {
+          db.prepare(`INSERT INTO listings(id, source, external_id, url, title, description, price, city, condition,
+            seller_name, posted_at, caught_at, latency_ms, valuation_json, created_at, favorite)
+            VALUES (?, 'olx', ?, ?, ?, '', ?, 'Алматы', 'good', 'Продавец', ?, ?, 0, '{}', ?, ?)`)
+            .run(id, id, `https://www.olx.kz/d/${id}`, title, price, NOW - 5000, NOW - 1000, NOW, favorite ? 1 : 0);
+        };
+        insertLot("lot-owner", "iPhone 13 128GB", 200_000, true);
+        db.prepare("INSERT INTO listing_price_history(listing_id, price, old_price, observed_at, kind) VALUES (?, ?, NULL, ?, 'initial')")
+          .run("lot-owner", 200_000, NOW - 5000);
+        db.prepare("UPDATE listings SET price = 150000 WHERE id = 'lot-owner'").run();
+        recordListingPriceChange(db, "lot-owner", 200_000, 150_000, NOW);
+        const ownerWatchlist = getWatchlists(db)[0].id;
+        db.prepare("INSERT INTO alerts(listing_id, watchlist_id, created_at) VALUES ('lot-owner', ?, ?)")
+          .run(ownerWatchlist, NOW);
+        insertLot("lot-friend", "Ноутбук ASUS", 180_000, false);
+        db.prepare("INSERT INTO user_listing_states(user_id, listing_id, favorite, status, updated_at) VALUES ('43', 'lot-friend', 1, 'new', ?)")
+          .run(NOW);
+        const friendWatchlist = getWatchlists(db, "43")[0].id;
+        db.prepare("INSERT INTO alerts(listing_id, watchlist_id, created_at) VALUES ('lot-friend', ?, ?)")
+          .run(friendWatchlist, NOW);
+      }
+    });
+
+    expect(getMeta(db, "fast_mode")).toBe("1");
+    expect(changed).toHaveBeenCalledTimes(1);
+    const sent = calls.filter((c) => c.method === "sendMessage");
+    const ownerStatus = String(sent.find((c) => c.body.chat_id === 42 && String(c.body.text).includes("активных поисков"))?.body.text);
+    expect(ownerStatus).toContain("Fast-режим: вкл");
+    const ownerAlerts = String(sent.filter((c) => c.body.chat_id === 42)[1].body.text);
+    expect(ownerAlerts).toContain("iPhone 13 128GB");
+    expect(ownerAlerts).toContain("▼ было 200 000 ₸ → 150 000 ₸ (−25.0%)");
+    expect(ownerAlerts).not.toContain("Ноутбук ASUS");
+    const ownerFavorites = String(sent.filter((c) => c.body.chat_id === 42)[2].body.text);
+    expect(ownerFavorites).toContain("▼ было 200 000 ₸ → 150 000 ₸ (−25.0%)");
+    const friendMessages = sent.filter((c) => c.body.chat_id === 43).map((c) => String(c.body.text));
+    expect(friendMessages).toHaveLength(2);
+    for (const text of friendMessages) {
+      expect(text).toContain("Ноутбук ASUS");
+      expect(text).not.toContain("iPhone 13 128GB");
+      expect(text).not.toContain("▼ было");
+    }
   });
 });
 

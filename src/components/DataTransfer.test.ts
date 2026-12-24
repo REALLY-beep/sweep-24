@@ -147,11 +147,13 @@ describe("DataTransfer: отображение", () => {
     expect(html).not.toContain("Подтвердить импорт");
   });
 
-  it("SettingsView показывает «Перенос данных» даже без настроенного Telegram", () => {
+  it("SettingsView показывает «Перенос данных» и переключатель Fast-режима даже без настроенного Telegram", () => {
     const html = renderToStaticMarkup(createElement(SettingsView));
     expect(html).toContain("Перенос данных");
     expect(html).toContain("Скачать файл");
     expect(html).toContain("Выбрать файл");
+    expect(html).toContain("Fast-режим");
+    expect(html).toContain('aria-label="Включить или выключить fast-режим"');
   });
 
   it("в Mini App сохраняет импорт для текущего профиля и скрывает экспорт", () => {

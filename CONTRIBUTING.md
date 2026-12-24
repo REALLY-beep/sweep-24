@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # offline Vitest suite (365 tests in 30 files on Windows); report the totals from your run
+npm test           # offline Vitest suite (446 tests in 37 files on Windows); report the totals from your run
 npm run typecheck
 npm run build
 ```
@@ -36,7 +36,9 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - arbitrary query-search checks, backfill/queue isolation and loop → `server/services/queryWatch.test.ts` and `server/app.query.test.ts`;
    - server lifecycle/static/CSP and ingest start/stop → `server/runtime.test.ts`;
    - capability contract and access state → `shared/capabilities.ts`, `server/services/capabilities.test.ts`;
-   - notification settings, queue, dispatcher and notification API → `shared/notifications.test.ts`, `server/services/notifications.test.ts`, `server/app.notifications.test.ts`, `server/runtime.notifications.test.ts`;
+   - notification settings, queue, dispatcher, price history and price-drop rules → `shared/notifications.test.ts`, `server/services/notifications.test.ts`, `server/services/priceHistory.test.ts`, `server/app.notifications.test.ts`, `server/runtime.notifications.test.ts`;
+   - fast mode settings, API, bot switch and wake behavior → `server/services/fastMode.test.ts`, `server/app.fastMode.test.ts`, `server/services/telegramBot.test.ts`, plus query-watch/runtime/notification and SettingsView tests;
+   - bot/Mini App display of old price and drops → `server/services/telegramBot.test.ts`, `src/lib/format.test.ts`, `src/pages/console/WatchlistsView.test.ts`;
    - diagnostics, access/build endpoint and GitHub release check → `server/services/diagnostics.test.ts`, `server/services/updates.test.ts`, `server/app.status.test.ts`;
    - desktop updater and Windows-only PowerShell helper → `desktop/updater.test.ts`, `desktop/apply-update.test.ts`;
    - CLI scripts → `server/scripts/seed.test.ts`.

@@ -8,7 +8,7 @@ import { TELEGRAM_META } from "../../shared/telegram";
 import { ensureUserProfile } from "./profiles";
 import { createWatchlist, getWatchlists } from "./queries";
 import { registerTelegramCipher } from "./telegramConnection";
-import { matchAndAlert } from "../domain/alerts";
+import { matchAndAlert, notifyPriceDrop } from "../domain/alerts";
 import { parseQuery } from "../domain/normalize";
 import { buildValuation } from "../domain/valuation";
 import { seededRnd } from "../domain/demo";
@@ -333,6 +333,32 @@ describe("миграция схемы уведомлений", () => {
       discovery_latency_ms: null,
       discovery_kind: null
     });
+    const historyCols = (db.prepare("PRAGMA table_info(listing_price_history)").all() as unknown as { name: string }[]).map(
+      (c) => c.name
+    );
+    expect(historyCols).toEqual(
+      expect.arrayContaining(["id", "listing_id", "price", "old_price", "observed_at", "kind"])
+    );
+    const schemaObjs = db
+      .prepare(
+        "SELECT type, name FROM sqlite_master WHERE name IN ('listing_price_history', 'idx_listing_price_history_listing', 'clear_deleted_listing_price_history')"
+      )
+      .all() as unknown as { type: string; name: string }[];
+    expect(schemaObjs).toEqual(
+      expect.arrayContaining([
+        { type: "table", name: "listing_price_history" },
+        { type: "index", name: "idx_listing_price_history_listing" },
+        { type: "trigger", name: "clear_deleted_listing_price_history" }
+      ])
+    );
+    // Старому лоту без истории создаётся начальный замер по текущей цене и caught_at.
+    const historyRows = db
+      .prepare("SELECT listing_id, price, old_price, observed_at, kind FROM listing_price_history")
+      .all();
+    expect(historyRows).toEqual([
+      { listing_id: "legacy-1", price: 150000, old_price: null, observed_at: 2000, kind: "initial" }
+    ]);
+
     // История увиденных лотов подхватывает legacy-запись, чтобы она не воскресла как новая
     const seen = db.prepare("SELECT external_id FROM olx_seen_offers").all() as unknown as { external_id: string }[];
     expect(seen.map((s) => s.external_id)).toContain("ext-1");
@@ -360,6 +386,10 @@ describe("миграция схемы уведомлений", () => {
     const again = openDb(file);
     expect(Number((again.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n)).toBe(1);
     expect(Number((again.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n)).toBe(1);
+    // Повторная миграция не добавляет дублирующий начальный замер.
+    expect(
+      Number((again.prepare("SELECT COUNT(*) AS n FROM listing_price_history").get() as { n: number }).n)
+    ).toBe(1);
     again.close();
     fs.rmSync(dir, { recursive: true, force: true });
   });
@@ -579,6 +609,209 @@ describe("постановка в очередь", () => {
     // Повторный ingest того же лота не плодит уведомления и алерты
     expect(matchAndAlert(db, { ...listing, id: lot2, price: 160_000 }, NOW + 1000, { queue: true })).toEqual([]);
     expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(1);
+  });
+});
+
+describe("снижение цены (price-drop)", () => {
+  let db: Db;
+
+  beforeEach(() => {
+    db = openDb(":memory:");
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function addAlert(watchlistId: number, listingId: string, createdAt: number = NOW): void {
+    db.prepare("INSERT INTO alerts(watchlist_id, listing_id, created_at) VALUES (?, ?, ?)").run(
+      watchlistId,
+      listingId,
+      createdAt
+    );
+  }
+
+  it("ставит price_drop только при активном алерте, не дублирует одно изменение и шлёт разные снижения", () => {
+    setTelegramEnv();
+    const w = insertWatchlist(db);
+    const lotId = insertLot(db, { id: "drop-1", price: 150_000 });
+    const snapshotDrop = (price: number, extra: Partial<Parameters<typeof enqueueListingNotification>[1]> = {}) =>
+      snapshot(lotId, { price, discountPct: 25, verdict: "deal", score: 85, ...extra });
+
+    // Без алерта и без фактического снижения очередь не растёт.
+    expect(notifyPriceDrop(db, snapshotDrop(150_000), 200_000, NOW + 1000)).toBe(0);
+    addAlert(w, lotId);
+    expect(notifyPriceDrop(db, snapshotDrop(150_000), 150_000, NOW + 1000)).toBe(0);
+    expect(notifyPriceDrop(db, snapshotDrop(150_000), 140_000, NOW + 1000)).toBe(0);
+
+    expect(notifyPriceDrop(db, snapshotDrop(150_000), 200_000, NOW + 1000)).toBe(1);
+    const row = db
+      .prepare("SELECT dedupe_key, listing_id, kind, status, watchlist_ids, discount_pct, source FROM notifications")
+      .get() as unknown as {
+      dedupe_key: string;
+      listing_id: string;
+      kind: string;
+      status: string;
+      watchlist_ids: string;
+      discount_pct: number | null;
+      source: string;
+    };
+    expect(row).toMatchObject({
+      dedupe_key: `price_drop:${lotId}:${NOW + 1000}:200000:150000`,
+      listing_id: lotId,
+      kind: "price_drop",
+      status: "pending",
+      discount_pct: 25,
+      source: "olx"
+    });
+    expect(JSON.parse(row.watchlist_ids)).toEqual([w]);
+
+    // Повтор того же изменения не создаёт дубль, а следующее снижение — отдельное уведомление.
+    expect(notifyPriceDrop(db, snapshotDrop(150_000), 200_000, NOW + 1000)).toBe(0);
+    expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(1);
+    expect(notifyPriceDrop(db, snapshotDrop(140_000), 150_000, NOW + 2000)).toBe(1);
+    expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(2);
+
+    // Неактивный поиск и несуществующий лот не получают уведомлений.
+    db.prepare("UPDATE watchlists SET active = 0 WHERE id = ?").run(w);
+    expect(notifyPriceDrop(db, snapshotDrop(130_000), 140_000, NOW + 3000)).toBe(0);
+    // Алерт на другом лоте не даёт уведомления по этому лоту.
+    const otherLot = insertLot(db, { id: "drop-other", price: 100_000 });
+    db.prepare("UPDATE watchlists SET active = 1 WHERE id = ?").run(w);
+    db.prepare("DELETE FROM alerts WHERE watchlist_id = ? AND listing_id = ?").run(w, lotId);
+    addAlert(w, otherLot);
+    expect(notifyPriceDrop(db, snapshotDrop(120_000), 130_000, NOW + 3000)).toBe(0);
+  });
+
+  it("учитывает настройки канала, фильтр, диапазон цены и пороги скидки", () => {
+    setTelegramEnv();
+    const w = insertWatchlist(db);
+    const lotId = insertLot(db, { id: "drop-2", price: 150_000 });
+    addAlert(w, lotId);
+    let tick = NOW + 1;
+    const tryDrop = (extra: Partial<Parameters<typeof enqueueListingNotification>[1]> = {}) =>
+      notifyPriceDrop(
+        db,
+        snapshot(lotId, { price: 150_000, discountPct: 25, verdict: "deal", score: 85, ...extra }),
+        300_000,
+        tick++
+      );
+
+    patchNotificationSettings(db, { enabled: false });
+    expect(tryDrop()).toBe(0);
+    patchNotificationSettings(db, { enabled: true, filter: "deals", minPrice: 100_000, maxPrice: 200_000 });
+    expect(tryDrop({ verdict: "fair" })).toBe(0);
+    expect(tryDrop({ verdict: "overpriced" })).toBe(0);
+    expect(tryDrop({ price: 99_999 })).toBe(0);
+    expect(tryDrop({ price: 200_001 })).toBe(0);
+    expect(tryDrop({ price: 100_000 })).toBe(1);
+    expect(tryDrop({ price: 200_001 - 1 })).toBe(1);
+    expect(tryDrop({ verdict: "suspicious", price: 150_000 })).toBe(1);
+
+    patchNotificationSettings(db, { filter: "all", minPrice: null, maxPrice: null, minDiscountPct: 30 });
+    expect(tryDrop({ discountPct: 20 })).toBe(0);
+    expect(tryDrop({ discountPct: 30 })).toBe(1);
+    // suspicious обходит порог скидки
+    expect(tryDrop({ discountPct: -20, verdict: "suspicious" })).toBe(1);
+
+    patchNotificationSettings(db, { minDiscountPct: null });
+    db.prepare("UPDATE watchlists SET min_discount_pct = 40 WHERE id = ?").run(w);
+    expect(tryDrop({ discountPct: 35 })).toBe(0);
+    expect(tryDrop({ discountPct: 40 })).toBe(1);
+    db.prepare("UPDATE watchlists SET notify = 0 WHERE id = ?").run(w);
+    expect(tryDrop({ discountPct: 50 })).toBe(0);
+
+    // Без настроенного Telegram очередь не растёт.
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    delete process.env.TELEGRAM_CHAT_ID;
+    db.prepare("UPDATE watchlists SET notify = 1, min_discount_pct = NULL WHERE id = ?").run(w);
+    expect(tryDrop({ discountPct: 50 })).toBe(0);
+  });
+
+  it("в персональном режиме уведомляет только пользователей с алертом на лот и своими настройками", () => {
+    setMeta(db, TELEGRAM_META.provider, "personal");
+    setMeta(db, TELEGRAM_META.token, "fixture");
+    setMeta(db, TELEGRAM_META.owner, "101");
+    setMeta(db, TELEGRAM_META.chat, "101");
+    registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
+    ensureUserProfile(db, "202", { chatId: 202 }, NOW);
+    ensureUserProfile(db, "303", { chatId: 303 }, NOW);
+    const owner = createWatchlist(db, "iphone 13 pro до 250к Алматы", NOW);
+    const friend = createWatchlist(db, "iphone 13 pro до 250к Алматы", NOW, {}, "202");
+    const bystander = createWatchlist(db, "iphone 13 pro до 250к Алматы", NOW, {}, "303");
+    if (!owner.ok || !friend.ok || !bystander.ok) throw new Error("Не создались тестовые поиски");
+    const ownerW = owner.data.watchlist.id;
+    const friendW = friend.data.watchlist.id;
+    const lotId = insertLot(db, { id: "drop-3", price: 150_000 });
+    addAlert(ownerW, lotId);
+    addAlert(friendW, lotId);
+    // У bystander есть поиск и Telegram, но нет алерта на этот лот.
+
+    expect(notifyPriceDrop(db, snapshot(lotId, { price: 150_000, verdict: "deal", discountPct: 25 }), 200_000, NOW + 1000)).toBe(2);
+    const rows = db
+      .prepare("SELECT user_id, dedupe_key FROM notifications ORDER BY user_id")
+      .all() as unknown as { user_id: string; dedupe_key: string }[];
+    expect(rows).toEqual([
+      { user_id: "202", dedupe_key: `202:price_drop:${lotId}:${NOW + 1000}:200000:150000` },
+      { user_id: "default", dedupe_key: `price_drop:${lotId}:${NOW + 1000}:200000:150000` }
+    ]);
+
+    // У друга отключены уведомления — следующее снижение приходит только владельцу.
+    patchNotificationSettings(db, { enabled: false }, "202");
+    expect(notifyPriceDrop(db, snapshot(lotId, { price: 140_000, verdict: "deal", discountPct: 30 }), 150_000, NOW + 2000)).toBe(1);
+    const after = db
+      .prepare("SELECT user_id FROM notifications WHERE created_at = ?")
+      .all(NOW + 2000) as unknown as { user_id: string }[];
+    expect(after.map((r) => r.user_id)).toEqual(["default"]);
+    db.prepare("DELETE FROM alerts WHERE watchlist_id = ?").run(ownerW);
+    // У владельца больше нет алерта — и уведомлений тоже.
+    expect(notifyPriceDrop(db, snapshot(lotId, { price: 130_000, verdict: "deal", discountPct: 35 }), 140_000, NOW + 3000)).toBe(0);
+  });
+
+  it("диспетчер доставляет price_drop каждому получателю с текстом снижения цены", async () => {
+    setMeta(db, TELEGRAM_META.provider, "personal");
+    setMeta(db, TELEGRAM_META.token, "fixture");
+    setMeta(db, TELEGRAM_META.owner, "101");
+    setMeta(db, TELEGRAM_META.chat, "101");
+    registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
+    ensureUserProfile(db, "202", { chatId: 202 }, NOW);
+    const owner = createWatchlist(db, "iphone 13 pro", NOW);
+    const friend = createWatchlist(db, "iphone 13 pro", NOW, {}, "202");
+    if (!owner.ok || !friend.ok) throw new Error("Не создались тестовые поиски");
+    const lotId = insertLot(db, { id: "drop-deliver", price: 150_000 });
+    addAlert(owner.data.watchlist.id, lotId);
+    addAlert(friend.data.watchlist.id, lotId);
+
+    expect(notifyPriceDrop(
+      db,
+      snapshot(lotId, { title: "iPhone 13 Pro 128GB", price: 150_000, discountPct: 25, verdict: "deal" }),
+      200_000,
+      NOW + 1000
+    )).toBe(2);
+
+    const delivered: { chatId: string; text: string }[] = [];
+    const fetchImpl: typeof fetch = async (_request, init) => {
+      const body = JSON.parse(String(init?.body)) as { chat_id: string; text: string };
+      delivered.push({ chatId: String(body.chat_id), text: body.text });
+      return Response.json({ ok: true });
+    };
+    const dispatcher = createNotificationDispatcher(db, { mode: "olx", now: () => NOW + 1000, fetchImpl });
+    await dispatcher.pumpNow();
+    dispatcher.stop();
+
+    expect(delivered.map((d) => d.chatId).sort()).toEqual(["101", "202"]);
+    for (const message of delivered) {
+      expect(message.text).toContain("ЦЕНА СНИЖЕНА");
+      expect(message.text).toContain("iPhone 13 Pro 128GB");
+      expect(message.text).toContain("<s>200 000 ₸</s> → <b>150 000 ₸</b>");
+      expect(message.text).toContain("−50 000 ₸");
+      expect(message.text).toContain("(−25.0%)");
+    }
+    const kinds = db.prepare("SELECT kind, status FROM notifications ORDER BY id").all() as unknown as {
+      kind: string;
+      status: string;
+    }[];
+    expect(kinds).toEqual([{ kind: "price_drop", status: "sent" }, { kind: "price_drop", status: "sent" }]);
   });
 });
 
@@ -827,6 +1060,51 @@ describe("диспетчер очереди", () => {
     expect(sent[0]).toContain("• dg");
     expect(getNotificationStatus(db, "olx", clock)).toMatchObject({ pending: 0, sent24h: 1 });
     dispatcher.stop();
+  });
+
+  it("fast-режим сокращает интервал тика, а wake пересчитывает его на лету", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    try {
+      let fast = true;
+      const sent: string[] = [];
+      const dispatcher = createNotificationDispatcher(db, {
+        mode: "olx",
+        intervalMs: 30_000,
+        fastIntervalMs: 1000,
+        isFastMode: () => fast,
+        now: () => Date.now(),
+        send: async (html) => {
+          sent.push(html);
+          return { ok: true, retryable: false, status: 200, error: null, retryAfterMs: null };
+        }
+      });
+      addPending("n1", 1, { createdAt: NOW, dueAt: NOW });
+      dispatcher.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sent).toEqual(["<b>n1</b>"]);
+
+      // В fast-режиме следующий тик через 1 с, а не через 30 с.
+      addPending("n2", 1, { createdAt: NOW, dueAt: NOW });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(sent).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent).toEqual(["<b>n1</b>", "<b>n2</b>"]);
+
+      // Выключили fast: wake сразу проверяет очередь и планирует медленный тик 30 с.
+      fast = false;
+      dispatcher.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      addPending("n3", 1, { createdAt: NOW, dueAt: NOW });
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(sent).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent).toEqual(["<b>n1</b>", "<b>n2</b>", "<b>n3</b>"]);
+
+      dispatcher.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

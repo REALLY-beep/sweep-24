@@ -840,6 +840,102 @@ describe("pollOlxOnce: частичные обходы и журнал", () => {
     }
   });
 
+  it("изменение цены существующего лота пишет историю, пересчитывает оценку и шлёт price_drop только при снижении", async () => {
+    const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+    const prevChat = process.env.TELEGRAM_CHAT_ID;
+    process.env.TELEGRAM_BOT_TOKEN = "test-token";
+    process.env.TELEGRAM_CHAT_ID = "test-chat";
+    const db = memoryDb();
+    try {
+      db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)").run(
+        "iphone 13 128",
+        JSON.stringify(parseQuery("iphone 13 128")),
+        NOW
+      );
+      const offerAt = (price: number) =>
+        makeOffer({
+          id: 501,
+          title: "iPhone 13 128GB",
+          params: [
+            { key: "price", value: { value: price, currency: "KZT", label: `${price} тг.` } },
+            { key: "capacity", value: { label: "128 ГБ" } }
+          ]
+        });
+      const adapterFor = (price: number) => {
+        const { fetchImpl } = plannedFetch(() => jsonResponse(singleOrganic(offerAt(price))));
+        return makeAdapter(fetchImpl);
+      };
+
+      // Первый тихий опрос: лот, начальный замер истории и in-app алерт, но без Telegram.
+      const first = await pollOlxOnce(db, adapterFor(250_000), { now: NOW, pages: 1, silent: true });
+      expect(first).toMatchObject({ status: "ok", inserted: 1, alerts: 1 });
+      const kinds = () =>
+        (
+          db
+            .prepare("SELECT kind, price, old_price, observed_at FROM listing_price_history ORDER BY observed_at DESC, id DESC")
+            .all() as unknown as { kind: string; price: number; old_price: number | null; observed_at: number }[]
+        ).map((r) => ({ ...r }));
+      expect(kinds()).toEqual([{ kind: "initial", price: 250_000, old_price: null, observed_at: NOW }]);
+      const before = db
+        .prepare("SELECT id, price, discount_pct, valuation_json FROM listings")
+        .get() as unknown as { id: string; price: number; discount_pct: number | null; valuation_json: string };
+      expect(before.price).toBe(250_000);
+      expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(0);
+
+      // Снижение цены: история, пересчёт оценки и одно уведомление price_drop.
+      const drop = await pollOlxOnce(db, adapterFor(200_000), { now: NOW + 1000, pages: 1 });
+      expect(drop).toMatchObject({ status: "ok", inserted: 0, alerts: 0 });
+      const afterDrop = db
+        .prepare("SELECT id, price, discount_pct, valuation_json FROM listings")
+        .get() as unknown as { id: string; price: number; discount_pct: number | null; valuation_json: string };
+      expect(afterDrop.id).toBe(before.id);
+      expect(afterDrop.price).toBe(200_000);
+      expect(JSON.parse(afterDrop.valuation_json)).not.toEqual(JSON.parse(before.valuation_json));
+      expect(afterDrop.discount_pct).not.toBe(before.discount_pct);
+      expect(kinds()[0]).toEqual({ kind: "drop", price: 200_000, old_price: 250_000, observed_at: NOW + 1000 });
+      const notifs = db
+        .prepare("SELECT dedupe_key, listing_id, kind, text, digest_line, watchlist_ids FROM notifications")
+        .all() as unknown as {
+        dedupe_key: string;
+        listing_id: string;
+        kind: string;
+        text: string;
+        digest_line: string;
+        watchlist_ids: string;
+      }[];
+      expect(notifs).toHaveLength(1);
+      expect(notifs[0]).toMatchObject({
+        dedupe_key: `price_drop:${before.id}:${NOW + 1000}:250000:200000`,
+        listing_id: before.id,
+        kind: "price_drop"
+      });
+      expect(JSON.parse(notifs[0].watchlist_ids)).toEqual([1]);
+      expect(notifs[0].text).toContain("ЦЕНА СНИЖЕНА");
+      expect(notifs[0].digest_line).toContain("▼");
+
+      // Рост цены пишется в историю, но уведомления не создаёт.
+      const rise = await pollOlxOnce(db, adapterFor(230_000), { now: NOW + 2000, pages: 1 });
+      expect(rise).toMatchObject({ status: "ok", inserted: 0, alerts: 0 });
+      expect(kinds()[0]).toEqual({ kind: "rise", price: 230_000, old_price: 200_000, observed_at: NOW + 2000 });
+      expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(1);
+
+      // Тихий опрос (silent) пишет снижение в историю, но не ставит уведомление.
+      const silentDrop = await pollOlxOnce(db, adapterFor(210_000), { now: NOW + 3000, pages: 1, silent: true });
+      expect(silentDrop).toMatchObject({ status: "ok", inserted: 0, alerts: 0 });
+      expect(kinds()[0]).toEqual({ kind: "drop", price: 210_000, old_price: 230_000, observed_at: NOW + 3000 });
+      expect(Number((db.prepare("SELECT COUNT(*) AS n FROM notifications").get() as { n: number }).n)).toBe(1);
+      expect(
+        (db.prepare("SELECT price FROM listings").get() as unknown as { price: number }).price
+      ).toBe(210_000);
+    } finally {
+      if (prevToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      if (prevChat === undefined) delete process.env.TELEGRAM_CHAT_ID;
+      else process.env.TELEGRAM_CHAT_ID = prevChat;
+      db.close();
+    }
+  });
+
   it("повторный опрос не дублирует уже сохранённые объявления", async () => {
     const db = memoryDb();
     const offer = makeOffer({ id: 305 });

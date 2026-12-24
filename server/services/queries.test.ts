@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach } from "vitest";
-import { insertListing, openDb, type Db } from "../db";
+import { getListingRow, insertListing, openDb, type Db } from "../db";
 import { seedDemo } from "../domain/seed";
 import { buildValuation, type Valuation } from "../domain/valuation";
 import { recordSweep } from "../ingest/simulator";
@@ -19,6 +19,7 @@ import {
   validateWatchlistName,
   watchlistDisplayName
 } from "./queries";
+import { applyListingPrice } from "./priceHistory";
 
 const NOW = 1_800_000_000_000;
 
@@ -641,6 +642,59 @@ describe("поиск по ленте", () => {
     expect(alerts[0].listing.alertCount).toBe(0);
     fresh.close();
   });
+
+  it("пауза поиска скрывает его лоты из ленты, журнала и деталей до возобновления", () => {
+    const fresh = openDb(":memory:");
+    insertCustomListing(fresh, { id: "p-1", caughtAt: NOW - 3000, price: 150000, modelKey: "iphone-13", storageGb: 128 });
+    insertCustomListing(fresh, { id: "p-2", caughtAt: NOW - 2000, price: 160000, modelKey: "iphone-13", storageGb: 128 });
+    fresh
+      .prepare(
+        "INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES ('iphone 13', '{}', 1, ?, 2), ('iphone 13 pro', '{}', 1, ?, 1)"
+      )
+      .run(NOW - 6000, NOW - 5000);
+    fresh
+      .prepare(
+        "INSERT INTO alerts(listing_id, watchlist_id, created_at, channel) VALUES ('p-1', 1, ?, 'in_app'), ('p-2', 2, ?, 'in_app')"
+      )
+      .run(NOW - 2000, NOW - 1000);
+
+    expect(searchListings(fresh, { alerted: true, limit: 10, now: NOW }).items.map((l) => l.id).sort()).toEqual([
+      "p-1",
+      "p-2"
+    ]);
+    expect(searchListings(fresh, { watchlistId: 1, limit: 10, now: NOW }).items.map((l) => l.id)).toEqual(["p-1"]);
+    expect(getAlerts(fresh, 10).map((a) => a.listingId).sort()).toEqual(["p-1", "p-2"]);
+    expect(getListingDetail(fresh, "p-1")).toMatchObject({
+      alertCount: 1,
+      matchedWatchlists: [{ id: 1, query: "iphone 13", name: "iphone 13" }]
+    });
+    expect(getStats(fresh, "olx", NOW).alerts24h).toBe(2);
+
+    setWatchlistActive(fresh, 1, false);
+    expect(searchListings(fresh, { alerted: true, limit: 10, now: NOW }).items.map((l) => l.id)).toEqual(["p-2"]);
+    expect(searchListings(fresh, { watchlistId: 1, limit: 10, now: NOW }).total).toBe(0);
+    expect(getAlerts(fresh, 10).map((a) => a.listingId)).toEqual(["p-2"]);
+    expect(getListingDetail(fresh, "p-1")).toMatchObject({ alertCount: 0, matchedWatchlists: [] });
+    const paused = getWatchlists(fresh).find((w) => w.id === 1)!;
+    expect(paused).toMatchObject({ active: false, currentMatches: 0, matchesTotal: 2 });
+    expect(getWatchlists(fresh).find((w) => w.id === 2)).toMatchObject({ currentMatches: 1 });
+    expect(getStats(fresh, "olx", NOW).alerts24h).toBe(1);
+
+    setWatchlistActive(fresh, 1, true);
+    expect(searchListings(fresh, { alerted: true, limit: 10, now: NOW }).items.map((l) => l.id).sort()).toEqual([
+      "p-1",
+      "p-2"
+    ]);
+    expect(searchListings(fresh, { watchlistId: 1, limit: 10, now: NOW }).items.map((l) => l.id)).toEqual(["p-1"]);
+    expect(getAlerts(fresh, 10).map((a) => a.listingId).sort()).toEqual(["p-1", "p-2"]);
+    expect(getListingDetail(fresh, "p-1")).toMatchObject({
+      alertCount: 1,
+      matchedWatchlists: [{ id: 1, query: "iphone 13", name: "iphone 13" }]
+    });
+    expect(getWatchlists(fresh).find((w) => w.id === 1)).toMatchObject({ active: true, currentMatches: 1, matchesTotal: 2 });
+    expect(getStats(fresh, "olx", NOW).alerts24h).toBe(2);
+    fresh.close();
+  });
 });
 
 describe("перехват после обновления OLX: статистика и диагностика", () => {
@@ -740,6 +794,51 @@ describe("перехват после обновления OLX: статисти
     stats = getStats(db, "olx", NOW);
     expect(stats).toMatchObject({ avgLatencySec: 0, p95LatencySec: 0, latencySampleCount: 1 });
     expect(getCoverage(db, "olx", NOW).avgLatencySec).toBe(0);
+    db.close();
+  });
+});
+
+describe("история цены в DTO", () => {
+  it("searchListings, getAlerts и getListingDetail отдают предыдущую цену, момент изменения и историю", () => {
+    const db = openDb(":memory:");
+    insertCustomListing(db, { id: "h-1", caughtAt: NOW - 10_000, price: 200_000, modelKey: "iphone-13", storageGb: 128 });
+    insertCustomListing(db, { id: "h-2", caughtAt: NOW - 9000, price: 120_000, modelKey: "iphone-13", storageGb: 128 });
+
+    // Без изменений: previousPrice/priceChangedAt = null, история — один начальный замер.
+    let feedItem = searchListings(db, { limit: 10, now: NOW }).items.find((l) => l.id === "h-1")!;
+    expect(feedItem).toMatchObject({ price: 200_000, previousPrice: null, priceChangedAt: null });
+    let detail = getListingDetail(db, "h-1")!;
+    expect(detail).toMatchObject({ previousPrice: null, priceChangedAt: null });
+    expect(detail.priceHistory).toEqual([
+      { id: expect.any(Number), price: 200_000, oldPrice: null, observedAt: NOW - 10_000, kind: "initial" }
+    ]);
+
+    expect(applyListingPrice(db, getListingRow(db, "h-1")!, 160_000, NOW - 5000, { queue: false })).toBe("drop");
+    feedItem = searchListings(db, { limit: 10, now: NOW }).items.find((l) => l.id === "h-1")!;
+    expect(feedItem).toMatchObject({ price: 160_000, previousPrice: 200_000, priceChangedAt: NOW - 5000 });
+    detail = getListingDetail(db, "h-1")!;
+    expect(detail).toMatchObject({ price: 160_000, previousPrice: 200_000, priceChangedAt: NOW - 5000 });
+    expect(detail.priceHistory.map((p) => ({ kind: p.kind, price: p.price, oldPrice: p.oldPrice }))).toEqual([
+      { kind: "drop", price: 160_000, oldPrice: 200_000 },
+      { kind: "initial", price: 200_000, oldPrice: null }
+    ]);
+
+    expect(applyListingPrice(db, getListingRow(db, "h-1")!, 170_000, NOW - 1000, { queue: false })).toBe("rise");
+    // previousPrice/priceChangedAt отражают последнее изменение (даже рост), история — новые первыми.
+    feedItem = searchListings(db, { limit: 10, now: NOW }).items.find((l) => l.id === "h-1")!;
+    expect(feedItem).toMatchObject({ price: 170_000, previousPrice: 160_000, priceChangedAt: NOW - 1000 });
+    detail = getListingDetail(db, "h-1")!;
+    expect(detail).toMatchObject({ price: 170_000, previousPrice: 160_000, priceChangedAt: NOW - 1000 });
+    expect(detail.priceHistory.map((p) => p.kind)).toEqual(["rise", "drop", "initial"]);
+
+    // В лентах поиска и алертов соседний лот без изменений остаётся без previousPrice.
+    const wl = createWatchlist(db, "iphone 13 128", NOW - 20_000);
+    expect(wl.ok).toBe(true);
+    const alerts = getAlerts(db, 10);
+    const alertDrop = alerts.find((a) => a.listingId === "h-1")!;
+    const alertFlat = alerts.find((a) => a.listingId === "h-2")!;
+    expect(alertDrop.listing).toMatchObject({ price: 170_000, previousPrice: 160_000, priceChangedAt: NOW - 1000 });
+    expect(alertFlat.listing).toMatchObject({ price: 120_000, previousPrice: null, priceChangedAt: null });
     db.close();
   });
 });

@@ -1,5 +1,9 @@
 import type { Db } from "../db";
-import { enqueueListingNotification } from "../services/notifications";
+import {
+  enqueueListingNotification,
+  enqueuePriceDropNotification,
+  type ListingNotificationSnapshot
+} from "../services/notifications";
 import { matchListing, type MatchableListing } from "./matcher";
 import type { ParsedQuery } from "./normalize";
 
@@ -99,4 +103,41 @@ export function matchAndAlert(
   }
 
   return hit;
+}
+
+/**
+ * Ставит снижение цены в очередь Telegram пользователям, у которых есть
+ * активный поиск с алертом на этот лот. Ошибки очереди не отменяют обновление лота.
+ */
+export function notifyPriceDrop(
+  db: Db,
+  listing: ListingNotificationSnapshot,
+  oldPrice: number,
+  now: number = Date.now()
+): number {
+  if (!(oldPrice > listing.price)) return 0;
+  const rows = db
+    .prepare(
+      `SELECT w.id AS id, w.user_id AS user_id
+       FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
+       WHERE a.listing_id = ? AND w.active = 1`
+    )
+    .all(listing.id) as unknown as { id: number; user_id: string }[];
+  if (rows.length === 0) return 0;
+  const byUser = new Map<string, number[]>();
+  for (const row of rows) {
+    const ids = byUser.get(row.user_id) ?? [];
+    ids.push(row.id);
+    byUser.set(row.user_id, ids);
+  }
+  let queued = 0;
+  for (const [userId, ids] of byUser) {
+    try {
+      if (enqueuePriceDropNotification(db, listing, oldPrice, ids, now, undefined, userId)) queued++;
+    } catch (err) {
+      // Сбой очереди не должен отменять запись новой цены и истории.
+      console.warn(`[notifications] не удалось поставить снижение цены лота ${listing.id} в очередь:`, err);
+    }
+  }
+  return queued;
 }

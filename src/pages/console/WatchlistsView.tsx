@@ -11,9 +11,10 @@ import {
   TriangleAlert,
   X
 } from "lucide-react";
-import type { ParsedQuery, WatchlistDTO } from "../../../shared/types";
+import type { AlertDTO, ParsedQuery, WatchlistDTO } from "../../../shared/types";
 import { api } from "../../lib/api";
-import { cx, formatTenge, timeAgo } from "../../lib/format";
+import { discountPctError, parseDiscountPct } from "../../lib/discount";
+import { cx, formatPriceDropPct, formatTenge, timeAgo } from "../../lib/format";
 import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
@@ -66,6 +67,41 @@ function TokenChips({ tokens, small = false }: { tokens: ParsedQuery["tokens"]; 
   );
 }
 
+export function AlertRow({
+  alert,
+  now,
+  onOpen
+}: {
+  alert: AlertDTO;
+  now: number;
+  onOpen: (listingId: string) => void;
+}) {
+  const listing = alert.listing;
+  const dropPct = formatPriceDropPct(listing.price, listing.previousPrice);
+  return (
+    <button type="button" className="alertrow" onClick={() => onOpen(alert.listingId)}>
+      <span className="alertrow__time mono">{timeAgo(alert.createdAt, now)}</span>
+      <span className="alertrow__body">
+        <span className="alertrow__title">{listing.title}</span>
+        <span className="alertrow__query">
+          <Bell size={11} aria-hidden="true" /> «{alert.watchlistName}»
+        </span>
+      </span>
+      <span className="alertrow__price">
+        {dropPct != null && (
+          <span className="alertrow__price-old">
+            <s>{formatTenge(listing.previousPrice)}</s>
+            <span className="alertrow__price-drop">{dropPct}</span>
+          </span>
+        )}
+        <span className="alertrow__price-val">{formatTenge(listing.price)}</span>
+      </span>
+      <VerdictBadge verdict={listing.verdict} discountPct={listing.discountPct} size="sm" />
+      <ArrowUpRight size={14} aria-hidden="true" />
+    </button>
+  );
+}
+
 export function WatchlistsView() {
   const now = useNow(1000);
   const navigate = useNavigate();
@@ -86,6 +122,8 @@ export function WatchlistsView() {
   // Черновики порогов для существующих поисков (id → строка поля)
   const [discountDrafts, setDiscountDrafts] = useState<Record<number, string>>({});
   const [ruleNotice, setRuleNotice] = useState<string | null>(null);
+  const [bulkBusy, setBulkBusy] = useState<"pause" | "resume" | null>(null);
+  const [bulkNotice, setBulkNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   const { watchlists } = useOutletContext<ConsoleOutletContext>();
   const alerts = usePolling((signal) => api.alerts(6, signal), 5000, []);
@@ -146,17 +184,20 @@ export function WatchlistsView() {
     };
   }, [query]);
 
+  const newDiscountError = discountPctError(minDiscountNew);
   const canSubmit =
     previewFresh &&
     parsed?.meaningful === true &&
     !parsing &&
     !parseError &&
     !submitting &&
+    !newDiscountError &&
     cleanQuery.length >= 3;
 
   let disabledReason: string | null = null;
   if (!canSubmit) {
     if (submitting) disabledReason = "Создаём поиск…";
+    else if (newDiscountError) disabledReason = newDiscountError;
     else if (cleanQuery.length < 3) disabledReason = "Введите хотя бы 3 символа — например, «ноутбук» или «айфон 13»";
     else if (parseError) disabledReason = "Разбор недоступен — проверьте связь с API и попробуйте ещё раз";
     else if (parsing || !previewFresh) disabledReason = "Проверяем запрос…";
@@ -168,15 +209,12 @@ export function WatchlistsView() {
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSubmit) return;
-    let minDiscountPct: number | null = null;
-    const rawDiscount = minDiscountNew.trim().replace(",", ".");
-    if (rawDiscount !== "") {
-      minDiscountPct = Number(rawDiscount);
-      if (!Number.isFinite(minDiscountPct) || minDiscountPct < -100 || minDiscountPct > 100) {
-        setNotice({ type: "err", text: "Порог скидки должен быть числом от −100 до 100 или пустым." });
-        return;
-      }
+    const parsedDiscount = parseDiscountPct(minDiscountNew);
+    if (!parsedDiscount.ok) {
+      setNotice({ type: "err", text: parsedDiscount.error });
+      return;
     }
+    const minDiscountPct = parsedDiscount.value;
     const isQuery = Boolean(parsed && parsed.models.length === 0);
     setSubmitting(true);
     setNotice(null);
@@ -219,8 +257,11 @@ export function WatchlistsView() {
     );
     try {
       await api.toggleWatchlist(w.id, next);
+      watchlists.refresh();
+      alerts.refresh();
     } catch {
       watchlists.refresh();
+      alerts.refresh();
     }
   };
 
@@ -240,16 +281,10 @@ export function WatchlistsView() {
 
   const commitDiscount = async (w: WatchlistDTO) => {
     if (!(w.id in discountDrafts)) return;
-    const draft = discountDrafts[w.id].trim().replace(",", ".");
+    const parsedDiscount = parseDiscountPct(discountDrafts[w.id]);
     setRuleNotice(null);
-    let next: number | null = null;
-    if (draft !== "") {
-      next = Number(draft);
-      if (!Number.isFinite(next) || next < -100 || next > 100) {
-        setRuleNotice("Порог скидки должен быть числом от −100 до 100 или пустым.");
-        return;
-      }
-    }
+    if (!parsedDiscount.ok) return;
+    const next = parsedDiscount.value;
     if (next === w.minDiscountPct) {
       setDiscountDrafts((prev) => {
         const copy = { ...prev };
@@ -301,6 +336,34 @@ export function WatchlistsView() {
   };
 
   const tasks = watchlists.data?.items ?? [];
+  const activeTasks = tasks.filter((t) => t.active);
+  const pausedTasks = tasks.filter((t) => !t.active);
+
+  const bulkSetActive = async (target: boolean) => {
+    const list = target ? pausedTasks : activeTasks;
+    if (bulkBusy || list.length === 0) return;
+    setBulkBusy(target ? "resume" : "pause");
+    setBulkNotice(null);
+    try {
+      const results = await Promise.allSettled(list.map((w) => api.toggleWatchlist(w.id, target)));
+      const failed = results.filter((r) => r.status === "rejected").length;
+      watchlists.refresh();
+      alerts.refresh();
+      if (failed > 0) {
+        setBulkNotice({
+          type: "err",
+          text: `Не удалось переключить ${failed} из ${list.length} поисков — список обновлён.`
+        });
+      } else {
+        setBulkNotice({
+          type: "ok",
+          text: target ? `Возобновлено поисков: ${list.length}.` : `Поставлено на паузу: ${list.length}.`
+        });
+      }
+    } finally {
+      setBulkBusy(null);
+    }
+  };
 
   return (
     <div className="watchlists">
@@ -492,15 +555,22 @@ export function WatchlistsView() {
                         max={100}
                         placeholder={globalThreshold == null ? "без порога" : `из настроек: ${globalThreshold}%`}
                         value={minDiscountNew}
+                        aria-invalid={newDiscountError ? true : undefined}
+                        aria-describedby={newDiscountError ? "wl-new-discount-error" : undefined}
                         onChange={(e) => setMinDiscountNew(e.target.value)}
                       />
+                      {newDiscountError && (
+                        <span id="wl-new-discount-error" className="field-error" role="alert">
+                          {newDiscountError}
+                        </span>
+                      )}
                     </label>
                   </div>
                   <p className="mono-note">
                     Колокольчик в ленте появляется всегда. Переключатель и порог управляют только Telegram-уведомлениями
                     этого поиска. Пусто — действует общий порог из «Настроек»
                     {globalThreshold != null ? ` (${globalThreshold}%)` : " (без порога)"}. Подозрительные лоты порог
-                    обходят.
+                    обходят. Отрицательный порог, например −10%, пропускает и лоты дороже рынка до 10%.
                   </p>
                 </div>
               </div>
@@ -569,7 +639,27 @@ export function WatchlistsView() {
                 Сейчас следят <span className="panel__count">{tasks.filter((t) => t.active).length}</span>
               </h2>
             </div>
-            <span className="mono-label">ВСЕГО {tasks.length} · ПАУЗА СОХРАНЯЕТСЯ</span>
+            <div className="watchlists__head-actions">
+              <span className="mono-label">ВСЕГО {tasks.length} · ПАУЗА СОХРАНЯЕТСЯ</span>
+              <div className="watchlists__bulk">
+                <button
+                  type="button"
+                  className="btn btn--sm btn--ink"
+                  onClick={() => void bulkSetActive(false)}
+                  disabled={bulkBusy !== null || activeTasks.length === 0}
+                >
+                  {bulkBusy === "pause" ? "СТАВИМ НА ПАУЗУ…" : "ПОСТАВИТЬ ВСЕ НА ПАУЗУ"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--sm btn--ink"
+                  onClick={() => void bulkSetActive(true)}
+                  disabled={bulkBusy !== null || pausedTasks.length === 0}
+                >
+                  {bulkBusy === "resume" ? "ВОЗОБНОВЛЯЕМ…" : "ВОЗОБНОВИТЬ ВСЕ"}
+                </button>
+              </div>
+            </div>
           </div>
 
           {watchlists.error && watchlists.data && (
@@ -613,9 +703,23 @@ export function WatchlistsView() {
               <span>{ruleNotice}</span>
             </div>
           )}
+          {bulkNotice && (
+            <div
+              className={cx("notice", bulkNotice.type === "ok" ? "notice--ok" : "notice--err")}
+              role="status"
+            >
+              {bulkNotice.type === "ok" ? (
+                <Check size={15} aria-hidden="true" />
+              ) : (
+                <TriangleAlert size={15} aria-hidden="true" />
+              )}
+              <span>{bulkNotice.text}</span>
+            </div>
+          )}
           <div className="tasks">
             {tasks.map((w) => {
               const isCreated = created?.watchlistId === w.id;
+              const discountError = w.id in discountDrafts ? discountPctError(discountDrafts[w.id]) : null;
               return (
                 <article
                   key={w.id}
@@ -706,6 +810,8 @@ export function WatchlistsView() {
                           max={100}
                           placeholder={globalThreshold == null ? "без порога" : `из настроек: ${globalThreshold}%`}
                           value={discountDrafts[w.id] ?? (w.minDiscountPct == null ? "" : String(w.minDiscountPct))}
+                          aria-invalid={discountError ? true : undefined}
+                          aria-describedby={discountError ? `wl-discount-${w.id}-error` : undefined}
                           onChange={(e) =>
                             setDiscountDrafts((prev) => ({ ...prev, [w.id]: e.target.value }))
                           }
@@ -724,12 +830,17 @@ export function WatchlistsView() {
                           }}
                         />
                       </label>
+                      {discountError && (
+                        <span id={`wl-discount-${w.id}-error`} className="field-error task__threshold-error" role="alert">
+                          {discountError}
+                        </span>
+                      )}
                     </div>
                     <p className="task__rules-note mono-note">
                       Колокольчик в ленте появляется всегда. Переключатель и порог управляют только Telegram; пусто —
                       общий порог из «Настроек»
                       {globalThreshold != null ? ` (${globalThreshold}%)` : " (без порога)"}. Подозрительные лоты порог
-                      обходят.
+                      обходят. Отрицательный порог, например −10%, пропускает и лоты дороже рынка до 10%.
                     </p>
                   </details>
                 </article>
@@ -779,23 +890,12 @@ export function WatchlistsView() {
         {alerts.data && alerts.data.items.length > 0 ? (
           <div className="alerts-feed">
             {alerts.data.items.map((a) => (
-              <button
+              <AlertRow
                 key={a.id}
-                type="button"
-                className="alertrow"
-                onClick={() => navigate(`/console?id=${encodeURIComponent(a.listingId)}`)}
-              >
-                <span className="alertrow__time mono">{timeAgo(a.createdAt, now)}</span>
-                <span className="alertrow__body">
-                  <span className="alertrow__title">{a.listing.title}</span>
-                  <span className="alertrow__query">
-                    <Bell size={11} aria-hidden="true" /> «{a.watchlistName}»
-                  </span>
-                </span>
-                <span className="alertrow__price">{formatTenge(a.listing.price)}</span>
-                <VerdictBadge verdict={a.listing.verdict} discountPct={a.listing.discountPct} size="sm" />
-                <ArrowUpRight size={14} aria-hidden="true" />
-              </button>
+                alert={a}
+                now={now}
+                onOpen={(listingId) => navigate(`/console?id=${encodeURIComponent(listingId)}`)}
+              />
             ))}
           </div>
         ) : alerts.data ? (

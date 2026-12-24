@@ -7,11 +7,14 @@ import {
   cx,
   formatDiscountToMarket,
   formatDurationMs,
+  formatNumber,
   formatTenge,
   formatTimeSec,
-  shortAgo
+  plural,
+  shortAgo,
+  timeAgo
 } from "../../lib/format";
-import { normalizePriceInput, priceParam } from "../../lib/priceFilter";
+import { normalizePriceInput, priceParam, priceRangeError } from "../../lib/priceFilter";
 import { STATUS_LABEL } from "../../lib/labels";
 import { usePolling } from "../../lib/usePolling";
 import { useMediaQuery, useNow } from "../../lib/useNow";
@@ -145,6 +148,7 @@ export function FeedView() {
 
   const minPrice = priceParam(filters.minPrice);
   const maxPrice = priceParam(filters.maxPrice);
+  const priceError = priceRangeError(filters.minPrice, filters.maxPrice);
   const params: ListingSearch = {
     q: debouncedQ || undefined,
     verdict: filters.verdict,
@@ -157,6 +161,8 @@ export function FeedView() {
     watchlistId: watchlistId ?? undefined
   };
   const listParamsKey = JSON.stringify({ ...params, pagesLoaded });
+  const showHiddenByAlerts = filters.alerted && watchlistId == null;
+  const hiddenParamsKey = JSON.stringify({ ...params, alerted: undefined });
 
   // Подгружаем страницы с реальным offset/limit и склеиваем их без дублей;
   // при каждом опросе уже загруженные страницы обновляются целиком.
@@ -188,6 +194,18 @@ export function FeedView() {
   );
   const { stats } = useOutletContext<ConsoleOutletContext>();
   const metaPoll = usePolling(api.meta, 120000, []);
+
+  // Сколько лотов скрыто фильтром «По моим поискам»: тот же запрос без alerted,
+  // чтобы UI мог честно показать разницу и предложить показать все объявления.
+  const hiddenByAlerts = usePolling(
+    async (signal) => {
+      if (!showHiddenByAlerts || priceError) return null;
+      const res = await api.listings({ ...params, alerted: undefined, limit: 1, offset: 0 }, signal);
+      return res.total;
+    },
+    12000,
+    [hiddenParamsKey, showHiddenByAlerts, priceError]
+  );
 
   // Подсветка только что пришедших объявлений
   const prevIdsRef = useRef<Set<string> | null>(null);
@@ -388,8 +406,19 @@ export function FeedView() {
     clearWatchlistFilter();
   };
 
+  const resetPriceFilter = () => {
+    setFilters((f) => ({ ...f, minPrice: "", maxPrice: "" }));
+  };
+
   const items = listings.data?.items ?? [];
   const total = listings.data?.total ?? 0;
+  const hiddenCount =
+    showHiddenByAlerts &&
+    !priceError &&
+    listings.data != null &&
+    typeof hiddenByAlerts.data === "number"
+      ? Math.max(0, hiddenByAlerts.data - total)
+      : 0;
   const hasOlx = items.some((i) => i.source === "olx");
   const loadingMore = listings.data != null && listings.data.limit < pagesLoaded * PAGE;
   const showToolbar = isDesktop || !selectedId;
@@ -463,6 +492,35 @@ export function FeedView() {
         )}
       </div>
 
+      {priceError && (
+        <div className="notice notice--err feed__stale" role="alert">
+          <TriangleAlert size={15} aria-hidden="true" />
+          <span id="feed-price-error">{priceError}</span>
+          <button type="button" className="btn btn--sm btn--ink" onClick={resetPriceFilter}>
+            СБРОСИТЬ ЦЕНУ
+          </button>
+        </div>
+      )}
+
+      {showHiddenByAlerts && !priceError && hiddenCount > 0 && (
+        <div className="filterbanner" role="status">
+          <span className="filterbanner__icon" aria-hidden="true">
+            <Bell size={13} />
+          </span>
+          <span className="filterbanner__text">
+            Фильтр «По моим поискам» скрывает ещё <b>{formatNumber(hiddenCount)}</b>{" "}
+            {plural(hiddenCount, ["объявление", "объявления", "объявлений"])}.
+          </span>
+          <button
+            type="button"
+            className="btn btn--sm btn--outline filterbanner__clear"
+            onClick={() => setF("alerted", false)}
+          >
+            <X size={13} aria-hidden="true" /> Показать все
+          </button>
+        </div>
+      )}
+
       {listings.loading && <ListSkeleton />}
 
       {listings.error && !listings.data && (
@@ -492,7 +550,15 @@ export function FeedView() {
       {listings.data && items.length === 0 && (
         <div className="statebox">
           <RadarGlyph size={96} />
-          {watchlistId != null && !otherFiltersActive ? (
+          {priceError ? (
+            <>
+              <h3>ПРОВЕРЬТЕ ДИАПАЗОН ЦЕН</h3>
+              <p>{priceError}</p>
+              <button type="button" className="btn btn--sm btn--ink" onClick={resetPriceFilter}>
+                СБРОСИТЬ ФИЛЬТР ЦЕНЫ
+              </button>
+            </>
+          ) : watchlistId != null && !otherFiltersActive ? (
             <>
               <h3>ПО ЭТОМУ ПОИСКУ ПОКА ПУСТО</h3>
               <p>
@@ -506,7 +572,16 @@ export function FeedView() {
           ) : (
             <>
               <h3>ПО ФИЛЬТРАМ ПУСТО</h3>
-              <p>Ни одно объявление не подошло. Ослабьте фильтры или сбросьте их.</p>
+              <p>
+                {hiddenCount > 0
+                  ? `Среди активных поисков совпадений нет. Если отключить фильтр «По моим поискам», появится ещё ${formatNumber(hiddenCount)} ${plural(hiddenCount, ["объявление", "объявления", "объявлений"])}.`
+                  : "Ни одно объявление не подошло. Ослабьте фильтры или сбросьте их."}
+              </p>
+              {hiddenCount > 0 && (
+                <button type="button" className="btn btn--sm btn--ink" onClick={() => setF("alerted", false)}>
+                  ПОКАЗАТЬ ВСЕ
+                </button>
+              )}
               {activeFilters && (
                 <button type="button" className="btn btn--sm btn--ink" onClick={resetFilters}>
                   СБРОСИТЬ ФИЛЬТРЫ
@@ -522,6 +597,8 @@ export function FeedView() {
           const isSelected = selectedId === l.id;
           const isFresh = freshIds.has(l.id);
           const alertN = l.alertCount;
+          const hasDrop = l.previousPrice != null && l.previousPrice > l.price;
+          const dropPct = hasDrop ? ((l.previousPrice! - l.price) / l.previousPrice!) * 100 : null;
           return (
             <article
               key={l.id}
@@ -581,9 +658,25 @@ export function FeedView() {
                         <Bell size={11} aria-hidden="true" /> {alertN}
                       </span>
                     )}
+                    {hasDrop && l.priceChangedAt != null && (
+                      <span
+                        className="signal__meta-item signal__meta-item--drop"
+                        title="Когда продавец последний раз снижал цену"
+                      >
+                        ▼ {timeAgo(l.priceChangedAt, now)}
+                      </span>
+                    )}
                   </span>
                 </span>
                 <span className="signal__price">
+                  {hasDrop && (
+                    <span className="signal__price-old">
+                      <s>{formatTenge(l.previousPrice)}</s>
+                      {dropPct != null && (
+                        <span className="signal__price-drop">−{dropPct.toFixed(1)}%</span>
+                      )}
+                    </span>
+                  )}
                   <span className="signal__price-val">{formatTenge(l.price)}</span>
                   <span className="signal__price-sub">
                     {l.marketEstimate != null ? `рынок ${formatTenge(l.marketEstimate)}` : "без оценки"}
@@ -729,6 +822,8 @@ export function FeedView() {
                 onChange={(e) => setF("minPrice", normalizePriceInput(e.target.value))}
                 placeholder="0"
                 aria-label="Минимальная цена, ₸"
+                aria-invalid={priceError ? true : undefined}
+                aria-describedby={priceError ? "feed-price-error" : undefined}
               />
             </label>
             <label className="field field--price">
@@ -740,6 +835,8 @@ export function FeedView() {
                 onChange={(e) => setF("maxPrice", normalizePriceInput(e.target.value))}
                 placeholder="∞"
                 aria-label="Максимальная цена, ₸"
+                aria-invalid={priceError ? true : undefined}
+                aria-describedby={priceError ? "feed-price-error" : undefined}
               />
             </label>
             <label className="field field--select">

@@ -1,6 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
+import type { PriceHistoryKind } from "../shared/types";
 import type { Valuation } from "./domain/valuation";
 
 export type Db = DatabaseSync;
@@ -134,6 +135,21 @@ BEGIN
   DELETE FROM user_listing_states WHERE listing_id = OLD.id;
 END;
 
+CREATE TABLE IF NOT EXISTS listing_price_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  listing_id TEXT NOT NULL,
+  price INTEGER NOT NULL,
+  old_price INTEGER,
+  observed_at INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('initial', 'drop', 'rise'))
+);
+CREATE INDEX IF NOT EXISTS idx_listing_price_history_listing
+  ON listing_price_history(listing_id, observed_at DESC, id DESC);
+CREATE TRIGGER IF NOT EXISTS clear_deleted_listing_price_history AFTER DELETE ON listings
+BEGIN
+  DELETE FROM listing_price_history WHERE listing_id = OLD.id;
+END;
+
 CREATE TABLE IF NOT EXISTS crawl_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   source TEXT NOT NULL,
@@ -201,6 +217,13 @@ function migrateSchema(db: Db): void {
   if (!listingNames.has("discovery_kind")) {
     db.exec("ALTER TABLE listings ADD COLUMN discovery_kind TEXT");
   }
+  // Старым лотам без истории цен — начальный замер по текущей цене и моменту обнаружения.
+  // Условие NOT EXISTS делает бэкфилл идемпотентным и не создаёт meta-ключей пустой базе.
+  db.exec(
+    `INSERT INTO listing_price_history(listing_id, price, old_price, observed_at, kind)
+     SELECT l.id, l.price, NULL, l.caught_at, 'initial' FROM listings l
+     WHERE NOT EXISTS (SELECT 1 FROM listing_price_history h WHERE h.listing_id = l.id)`
+  );
 }
 
 const PREPARED_CACHE_LIMIT = 256;
@@ -402,32 +425,37 @@ export function hasSeenOlxOffer(db: Db, externalId: string): boolean {
 }
 
 export function insertListing(db: Db, l: NewListingInput): void {
-  db.prepare(`
-    INSERT INTO listings (
-      id, source, external_id, url, title, description, price, currency, city, district, category,
-      model_key, model_name, brand, storage_gb, ram_gb, condition, color,
-      seller_name, seller_rating, seller_listings, seller_new, has_photo,
-      posted_at, caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind,
-      market_estimate, range_low, range_high, discount_pct, score, verdict, confidence, comps,
-      valuation_json, favorite, status, is_repost, created_at, phone_processed_at
-    ) VALUES (
-      ?, ?, ?, ?, ?, ?, ?, 'KZT', ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?,
-      ?, ?, ?, ?, ?, ?, ?, ?,
-      ?, 0, 'new', ?, ?, ?
-    )
-  `).run(
-    l.id, l.source, l.externalId, l.url, l.title, l.description, l.price, l.city, l.district ?? null, l.category ?? "phones",
-    l.modelKey, l.modelName, l.brand, l.storageGb, l.ramGb, l.condition, l.color ?? null,
-    l.sellerName, l.sellerRating, l.sellerListings, l.sellerNew ? 1 : 0, l.hasPhoto ? 1 : 0,
-    l.postedAt, l.caughtAt, l.latencyMs, l.refreshedAt ?? null, l.discoveryLatencyMs ?? null, l.discoveryKind ?? null,
-    l.valuation.marketEstimate, l.valuation.rangeLow, l.valuation.rangeHigh, l.valuation.discountPct,
-    l.valuation.score, l.valuation.verdict, l.valuation.confidence, l.valuation.comps,
-    JSON.stringify(l.valuation), l.isRepost ? 1 : 0, l.caughtAt, l.phoneProcessedAt ?? null
-  );
-  if (l.source === "olx") rememberOlxOffer(db, l.externalId, l.caughtAt);
+  withTransaction(db, () => {
+    db.prepare(`
+      INSERT INTO listings (
+        id, source, external_id, url, title, description, price, currency, city, district, category,
+        model_key, model_name, brand, storage_gb, ram_gb, condition, color,
+        seller_name, seller_rating, seller_listings, seller_new, has_photo,
+        posted_at, caught_at, latency_ms, refreshed_at, discovery_latency_ms, discovery_kind,
+        market_estimate, range_low, range_high, discount_pct, score, verdict, confidence, comps,
+        valuation_json, favorite, status, is_repost, created_at, phone_processed_at
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, 'KZT', ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, 0, 'new', ?, ?, ?
+      )
+    `).run(
+      l.id, l.source, l.externalId, l.url, l.title, l.description, l.price, l.city, l.district ?? null, l.category ?? "phones",
+      l.modelKey, l.modelName, l.brand, l.storageGb, l.ramGb, l.condition, l.color ?? null,
+      l.sellerName, l.sellerRating, l.sellerListings, l.sellerNew ? 1 : 0, l.hasPhoto ? 1 : 0,
+      l.postedAt, l.caughtAt, l.latencyMs, l.refreshedAt ?? null, l.discoveryLatencyMs ?? null, l.discoveryKind ?? null,
+      l.valuation.marketEstimate, l.valuation.rangeLow, l.valuation.rangeHigh, l.valuation.discountPct,
+      l.valuation.score, l.valuation.verdict, l.valuation.confidence, l.valuation.comps,
+      JSON.stringify(l.valuation), l.isRepost ? 1 : 0, l.caughtAt, l.phoneProcessedAt ?? null
+    );
+    db.prepare(
+      "INSERT INTO listing_price_history(listing_id, price, old_price, observed_at, kind) VALUES (?, ?, NULL, ?, 'initial')"
+    ).run(l.id, l.price, l.caughtAt);
+    if (l.source === "olx") rememberOlxOffer(db, l.externalId, l.caughtAt);
+  });
 }
 
 export interface ListingRow {
@@ -476,6 +504,9 @@ export interface ListingRow {
   phone_processed_at: number | null;
   /** Есть только в выборках ленты (подзапрос по alerts). */
   alert_count?: number;
+  /** Есть только в выборках ленты/алертов (подзапрос по последнему изменению цены). */
+  previous_price?: number | null;
+  price_changed_at?: number | null;
 }
 
 export function getListingRow(db: Db, id: string): ListingRow | undefined {
@@ -488,6 +519,47 @@ export function updateListingValuation(db: Db, id: string, price: number, v: Val
       discount_pct = ?, score = ?, verdict = ?, confidence = ?, comps = ?, valuation_json = ?
     WHERE id = ?
   `).run(price, v.marketEstimate, v.rangeLow, v.rangeHigh, v.discountPct, v.score, v.verdict, v.confidence, v.comps, JSON.stringify(v), id);
+}
+
+export interface ListingPriceHistoryRow {
+  id: number;
+  listing_id: string;
+  price: number;
+  old_price: number | null;
+  observed_at: number;
+  kind: PriceHistoryKind;
+}
+
+/** История цены лота: новые замеры первыми. */
+export function getListingPriceHistory(db: Db, listingId: string, limit = 100): ListingPriceHistoryRow[] {
+  const safeLimit = Number.isFinite(limit) ? Math.min(500, Math.max(1, Math.floor(limit))) : 100;
+  return db
+    .prepare(
+      `SELECT id, listing_id, price, old_price, observed_at, kind
+       FROM listing_price_history WHERE listing_id = ?
+       ORDER BY observed_at DESC, id DESC LIMIT ?`
+    )
+    .all(listingId, safeLimit) as unknown as ListingPriceHistoryRow[];
+}
+
+/**
+ * Записывает изменение цены в историю. Возвращает вид записи или null,
+ * если цена не изменилась/невалидна. Цену в listings обновляет вызывающий код
+ * в той же транзакции (вместе с пересчётом оценки).
+ */
+export function recordListingPriceChange(
+  db: Db,
+  listingId: string,
+  oldPrice: number,
+  newPrice: number,
+  observedAt: number
+): PriceHistoryKind | null {
+  if (!Number.isFinite(newPrice) || newPrice <= 0 || newPrice === oldPrice) return null;
+  const kind: PriceHistoryKind = newPrice < oldPrice ? "drop" : "rise";
+  db.prepare(
+    "INSERT INTO listing_price_history(listing_id, price, old_price, observed_at, kind) VALUES (?, ?, ?, ?, ?)"
+  ).run(listingId, newPrice, oldPrice, observedAt, kind);
+  return kind;
 }
 
 export function getComps(

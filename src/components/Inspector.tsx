@@ -10,6 +10,7 @@ import {
   formatNumber,
   formatTenge,
   formatTimeSec,
+  plural,
   timeAgo,
   toSec
 } from "../lib/format";
@@ -46,6 +47,12 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
   };
 
   const hasMarket = l.marketEstimate != null && l.marketEstimate > 0 && l.rangeLow != null && l.rangeHigh != null;
+  const priceHistory = l.priceHistory ?? [];
+  const priceChanged = priceHistory.some((p) => p.kind !== "initial");
+  const historyLabel =
+    priceHistory.length > 1
+      ? `${priceHistory.length} ${plural(priceHistory.length, ["замер", "замера", "замеров"])}`
+      : "без изменений";
   const lo = hasMarket ? Math.min(l.rangeLow as number, l.price) * 0.93 : 0;
   const hi = hasMarket ? Math.max(l.rangeHigh as number, l.price) * 1.07 : 1;
   const pos = (val: number) => Math.max(0, Math.min(100, ((val - lo) / (hi - lo)) * 100));
@@ -195,6 +202,49 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
             ПОСЛЕ ОБНОВЛЕНИЯ
           </span>
         </div>
+      </div>
+
+      <div className="insp__block">
+        <div className="insp__block-head">
+          <span className="mono-label">ИСТОРИЯ ЦЕНЫ</span>
+          <span className="mono-label">{historyLabel}</span>
+        </div>
+        {priceChanged ? (
+          <ul className="price-history">
+            {priceHistory.map((p) => {
+              const delta = p.oldPrice != null ? p.price - p.oldPrice : null;
+              const pct = p.oldPrice != null && p.oldPrice > 0 && delta != null ? (delta / p.oldPrice) * 100 : null;
+              return (
+                <li
+                  key={p.id}
+                  className={cx(
+                    "price-history__row",
+                    p.kind === "drop" && "price-history__row--drop",
+                    p.kind === "rise" && "price-history__row--rise"
+                  )}
+                >
+                  <span className="price-history__price">{formatTenge(p.price)}</span>
+                  <span className="price-history__delta">
+                    {delta != null
+                      ? `${delta < 0 ? "−" : "+"}${formatTenge(Math.abs(delta))}${
+                          pct != null
+                            ? ` (${pct < 0 ? "−" : "+"}${Math.abs(pct).toFixed(1)}%)`
+                            : ""
+                        }`
+                      : "первый замер"}
+                  </span>
+                  <span className="price-history__time" title={formatDateTime(p.observedAt)}>
+                    {timeAgo(p.observedAt, now)}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        ) : (
+          <p className="price-history__empty">
+            Цена не менялась с момента обнаружения: {formatTenge(l.price)}.
+          </p>
+        )}
       </div>
 
       <div className="insp__block">

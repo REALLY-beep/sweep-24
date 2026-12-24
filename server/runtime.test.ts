@@ -335,15 +335,21 @@ describe("встроенный сервер: статика, CSP, API и ост�
     expect(html.headers.get("x-content-type-options")).toBe("nosniff");
     expect(html.headers.get("x-frame-options")).toBe("DENY");
     expect(html.headers.get("referrer-policy")).toBe("no-referrer");
+    // index.html и SPA-fallback ревалидируются, чтобы обновление подхватывалось сразу.
+    expect(html.headers.get("cache-control")).toBe("no-cache");
     expect(await html.text()).toBe(indexHtml);
 
     const spa = await fetch(`${instance!.url}/console/manual`);
     expect(spa.status).toBe(200);
     expect(spa.headers.get("content-security-policy")).toContain("default-src 'self'");
+    expect(spa.headers.get("cache-control")).toBe("no-cache");
     expect(await spa.text()).toBe(indexHtml);
 
     const js = await fetch(`${instance!.url}/assets/app.js`);
     expect(js.status).toBe(200);
+    // Хэшированные ассеты Vite кэшируются браузером надолго.
+    expect(js.headers.get("cache-control")).toBe("public, max-age=31536000, immutable");
+    expect(js.headers.get("vary")).toContain("Accept-Encoding");
     expect(await js.text()).toContain("sweep");
 
     const health = await fetch(`${instance!.url}/api/health`);
@@ -856,6 +862,69 @@ describe("раздельные базы demo и olx, предупреждени�
     expect(notes[0]).toContain("частичный обход");
     expect(logs.some((l) => l.includes("Следующая попытка"))).toBe(true);
     expect(listingCount).toBe(2);
+  });
+
+  it("fast-режим ускоряет опрос ленты, а wake сразу запускает проход и меняет интервал", async () => {
+    vi.useFakeTimers();
+    const db = openDb(":memory:");
+    try {
+      let fast = false;
+      let calls = 0;
+      const adapter = new OlxKzAdapter({
+        apiUrl: "https://www.olx.kz/api/v1/offers/",
+        limit: 1,
+        fetchImpl: async () => {
+          throw new Error("unused");
+        }
+      });
+      adapter.fetchListings = async () => {
+        calls++;
+        return {
+          offers: [],
+          organicCount: 0,
+          promotedCount: 0,
+          skipped: { stale: 0, noPrice: 0, invalid: 0, inactive: 0, currency: 0 }
+        } satisfies OlxFeedBatch;
+      };
+
+      const loop = createOlxLoop(db, adapter, 60_000, () => undefined, 0, {
+        isFastMode: () => fast,
+        fastPollMs: 5_000
+      });
+      loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(1);
+
+      // Обычный интервал — 60 с.
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(calls).toBe(1);
+
+      // Включили fast и разбудили цикл — проход сразу, дальше каждые 5 с.
+      fast = true;
+      loop.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(calls).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(3);
+
+      // Выключили fast и разбудили — следующий проход снова через 60 с.
+      fast = false;
+      loop.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toBe(4);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(calls).toBe(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toBe(5);
+
+      loop.stop();
+      await loop.whenIdle();
+    } finally {
+      db.close();
+      vi.useRealTimers();
+    }
   });
 
   it("демо-ядро: stopIngest останавливает поток, но API и база продолжают работать; startIngest возобновляет поток", async () => {

@@ -2,6 +2,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { NOTIFICATION_LIMITS } from "../../shared/notifications";
 import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../shared/telegram";
 import { getMeta, setMeta, withTransaction, type Db } from "../db";
+import { getFastModeState, setFastModeEnabled } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
 import { DEFAULT_PROFILE_ID, ensureUserProfile, resolveUserId } from "./profiles";
 import { getAlerts, getStats, getWatchlists, searchListings } from "./queries";
@@ -16,6 +17,8 @@ interface BotOptions {
   fetchImpl?: typeof fetch;
   now?: () => number;
   log?: (message: string) => void;
+  /** Вызывается после переключения fast-режима из бота (runtime будит циклы и диспетчер). */
+  onFastModeChanged?: () => void | Promise<void>;
 }
 
 interface TelegramSender {
@@ -58,11 +61,21 @@ const COMMANDS = [
   { command: "status", description: "Статус и поиски" },
   { command: "alerts", description: "Сигналы и избранное" },
   { command: "settings", description: "Настройки" },
+  { command: "fast", description: "Fast-режим" },
   { command: "help", description: "Меню и команды" }
 ];
 
 function formatPrice(value: number): string {
   return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+function formatListingLine(l: { title: string; price: number; city: string; previousPrice?: number | null }): string {
+  if (l.previousPrice != null && l.previousPrice > l.price) {
+    const dropPct = ((l.previousPrice - l.price) / l.previousPrice) * 100;
+    return `${l.title} · ▼ было ${formatPrice(l.previousPrice)} ₸ → ${formatPrice(l.price)} ₸ ` +
+      `(−${dropPct.toFixed(1)}%) · ${l.city}`;
+  }
+  return `${l.title} · ${l.price} ₸ · ${l.city}`;
 }
 
 export type ParsedPriceInput =
@@ -156,7 +169,10 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
   async function api<T = unknown>(method: string, payload: Record<string, unknown> | FormData, retry = true): Promise<T> {
     stop.signal.throwIfAborted();
     const multipart = payload instanceof FormData;
-    const timeout = method === "getUpdates" ? 4_000 : method === "sendDocument" ? 25_000 : 8_000;
+    // Long polling держит соединение до 25 с, поэтому клиентский таймаут должен быть
+    // заметно больше серверного: иначе на медленной мобильной сети опрос рвётся
+    // раньше, чем Telegram успевает вернуть пустой ответ.
+    const timeout = method === "getUpdates" ? 35_000 : method === "sendDocument" ? 25_000 : 8_000;
     const response = await request(`https://api.telegram.org/bot${token}/${method}`, {
       method: "POST", redirect: "error", signal: signal(timeout),
       headers: multipart ? undefined : { "content-type": "application/json" },
@@ -181,6 +197,19 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
 
   function profileKey(key: string, scope: string) {
     return scope === DEFAULT_PROFILE_ID ? key : `${key}:${scope}`;
+  }
+
+  function fastModeLine(): string {
+    return `Fast-режим: ${getFastModeState(db).enabled ? "вкл" : "выкл"} (общий для пульта и бота)`;
+  }
+
+  async function applyFastMode(enabled: boolean): Promise<void> {
+    setFastModeEnabled(db, enabled);
+    try {
+      await opts.onFastModeChanged?.();
+    } catch {
+      opts.log?.("[telegram] не удалось применить fast-режим в циклах");
+    }
   }
 
   function recordContact(id: number, from?: TelegramSender) {
@@ -225,6 +254,10 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       const s = getNotificationSettings(db, scope);
       rows.push([{ text: "🔔 Какие уведомления", callback_data: "notify_filter" }]);
       rows.push([{ text: "💰 Цена", callback_data: "price" }]);
+      rows.push([{
+        text: `⚡ Fast-режим: ${getFastModeState(db).enabled ? "вкл" : "выкл"}`,
+        callback_data: "fast_mode"
+      }]);
       rows.push([
         s.enabled
           ? { text: "⏸ Пауза", callback_data: "pause" }
@@ -259,13 +292,13 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     };
   }
 
-  const listText = (items: { title: string; price: number; city: string }[]) =>
-    items.map(l => `${l.title} · ${l.price} ₸ · ${l.city}`).join("\n") || "Пока пусто";
+  const listText = (items: { title: string; price: number; city: string; previousPrice?: number | null }[]) =>
+    items.map(formatListingLine).join("\n") || "Пока пусто";
 
   function statusText(scope: string) {
     const s = getStats(db, mode, now(), scope);
     return `${mode.toUpperCase()} · Объявлений: ${s.listingsTotal}, активных поисков: ${s.watchlistsActive}, ` +
-      `сигналов за сутки: ${s.alerts24h}, в очереди: ${s.notificationsPending}`;
+      `сигналов за сутки: ${s.alerts24h}, в очереди: ${s.notificationsPending}\n${fastModeLine()}`;
   }
 
   function searchesText(scope: string) {
@@ -295,7 +328,8 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return `Уведомления: ${s.enabled ? "вкл" : "выкл"} · ${s.mode === "instant" ? "сразу" : `каждые ${s.digestMinutes} мин`}\n` +
       `Какие: ${s.filter === "deals" ? "только выгодные" : "все"}\n` +
       `Цена: ${priceRangeText(s)}\n` +
-      `Тихие часы: ${q.enabled ? `${q.start}–${q.end}` : "выкл"}`;
+      `Тихие часы: ${q.enabled ? `${q.start}–${q.end}` : "выкл"}\n` +
+      fastModeLine();
   }
 
   function filterText(scope: string) {
@@ -461,6 +495,18 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         patchNotificationSettings(db, { enabled: cmd === "/resume" }, scope);
         return reply(cmd === "/resume" ? "Уведомления включены" : "Уведомления приостановлены", menuKeyboard());
       }
+      case "/fast": {
+        const arg = (code ?? "").toLowerCase();
+        const current = getFastModeState(db).enabled;
+        let next: boolean;
+        if (!arg) next = !current;
+        else if (["вкл", "on", "1"].includes(arg)) next = true;
+        else if (["выкл", "off", "0"].includes(arg)) next = false;
+        else return reply("Напишите /fast, чтобы переключить fast-режим, или /fast вкл и /fast выкл.");
+        await applyFastMode(next);
+        const view = screen("settings", scope);
+        return reply(`${next ? "Fast-режим включён" : "Fast-режим выключен"}.\n\n${view.text}`, view.reply_markup);
+      }
       case "/settings": {
         const view = screen("settings", scope);
         return reply(view.text, view.reply_markup);
@@ -544,6 +590,15 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       edit(view.text, view.reply_markup);
       return;
     }
+    if (action === "fast_mode") {
+      const next = !getFastModeState(db).enabled;
+      await applyFastMode(next);
+      const text = next ? "Fast-режим включён" : "Fast-режим выключен";
+      const view = screen("settings", scope);
+      answer(text);
+      edit(`${text}\n\n${view.text}`, view.reply_markup);
+      return;
+    }
     if (action === "filter:all" || action === "filter:deals") {
       const res = patchNotificationSettings(db, { filter: action === "filter:deals" ? "deals" : "all" }, scope);
       const view = screen("notify_filter", scope);
@@ -589,15 +644,21 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
   }
 
   async function poll() {
-    let delay = 500;
+    let delay = 0;
     try {
       let offset = Number(getMeta(db, offsetKey));
-      // Короткий опрос вместо long polling: на мобильной сети «долгие» соединения
-      // иногда зависают до таймаута, и нажатия в боте ждут десятки секунд.
+      const startedAt = now();
+      // Long polling: Telegram сам возвращает ответ сразу при новом сообщении и держит
+      // запрос до 25 с, если обновлений нет. Это один запрос раз в ~25 с вместо
+      // коротких опросов каждые полсекунды — меньше нагрузки на сеть и никаких
+      // ложных таймаутов на медленном мобильном соединении.
       const updates = await api<Update[]>("getUpdates", {
-        offset, timeout: 0, allowed_updates: ["message", "callback_query"]
+        offset, timeout: 25, allowed_updates: ["message", "callback_query"]
       });
-      if (updates.length) delay = 50;
+      // Пустой ответ, пришедший почти мгновенно (например, прокси/сеть вернули
+      // ответ раньше сервера), не должен превращаться в плотный цикл запросов.
+      if (updates.length) delay = 0;
+      else if (now() - startedAt < 1_000) delay = 250;
       for (const update of updates) {
         stop.signal.throwIfAborted();
         if (!Number.isSafeInteger(update.update_id) || update.update_id < offset) continue;

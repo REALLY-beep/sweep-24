@@ -18,6 +18,20 @@ export function formatDiscountPct(discountPct: number | null | undefined): strin
   return `+${abs}%`;
 }
 
+/** Процент снижения относительно предыдущей цены; null, если снижения нет. */
+export function priceDropPct(price: number, previousPrice: number | null | undefined): number | null {
+  if (previousPrice == null || !Number.isFinite(previousPrice) || !Number.isFinite(price) || previousPrice <= price) {
+    return null;
+  }
+  return ((previousPrice - price) / previousPrice) * 100;
+}
+
+/** Короткая метка снижения «−25.0%»; null, если старая цена не выше новой. */
+export function formatPriceDropPct(price: number, previousPrice: number | null | undefined): string | null {
+  const pct = priceDropPct(price, previousPrice);
+  return pct == null ? null : `−${pct.toFixed(1)}%`;
+}
+
 /** Подпись «к рынку»: «−24.6% к рынку» / «+12.0% к рынку» */
 export function formatDiscountToMarket(discountPct: number | null | undefined): string {
   if (discountPct == null || !Number.isFinite(discountPct)) return "—";

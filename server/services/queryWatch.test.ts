@@ -9,7 +9,9 @@ import {
   getActiveQueryWatchlists,
   isQueryWatchlist,
   loadQueryDeepOffsets,
-  saveQueryDeepOffsets
+  loadQueryFrontiers,
+  saveQueryDeepOffsets,
+  saveQueryFrontiers
 } from "./queryWatch";
 import { OlxKzAdapter, type FetchLike, type OlxFeedBatch } from "../ingest/olx";
 
@@ -66,14 +68,17 @@ function adapterWith(handler: (url: URL, call: number) => Record<string, unknown
   return { calls, adapter: new OlxKzAdapter({ apiUrl: API, limit: 50, fetchImpl }) };
 }
 
-function responseAdapter(handler: (url: URL, call: number) => Response | Promise<Response>) {
+function responseAdapter(
+  handler: (url: URL, call: number) => Response | Promise<Response>,
+  limit = 50
+) {
   const calls: URL[] = [];
   const fetchImpl: FetchLike = async (input) => {
     const url = new URL(input);
     calls.push(url);
     return handler(url, calls.length);
   };
-  return { calls, adapter: new OlxKzAdapter({ apiUrl: API, limit: 50, fetchImpl }) };
+  return { calls, adapter: new OlxKzAdapter({ apiUrl: API, limit, fetchImpl }) };
 }
 
 function okOffers(offers: Record<string, unknown>[]): Response {
@@ -339,6 +344,24 @@ describe("queryWatch: проверка поисков без модели", () =
     }
   });
 
+  it("сохраняет и загружает границы frontier, игнорируя битые данные", () => {
+    const db = openDb(":memory:");
+    try {
+      expect(loadQueryFrontiers(db).size).toBe(0);
+      saveQueryFrontiers(db, new Map([[7, NOW - 60_000], [9, NOW - 120_000]]));
+      expect([...loadQueryFrontiers(db).entries()]).toEqual([
+        [7, NOW - 60_000],
+        [9, NOW - 120_000]
+      ]);
+      setMeta(db, "query_watch_frontiers", "{broken");
+      expect(loadQueryFrontiers(db).size).toBe(0);
+      setMeta(db, "query_watch_frontiers", JSON.stringify({ "7": NOW - 5000, "0": 100, "9": -1, x: 100 }));
+      expect([...loadQueryFrontiers(db).entries()]).toEqual([[7, NOW - 5000]]);
+    } finally {
+      db.close();
+    }
+  });
+
   it("цикл запоминает курсор глубокого обхода в БД и продолжает с него после перезапуска", async () => {
     vi.useFakeTimers();
     const db = openDb(":memory:");
@@ -587,6 +610,216 @@ describe("queryWatch: проверка поисков без модели", () =
     expect(n.external_id).toBe("402");
     expect(JSON.parse(n.watchlist_ids)).toEqual([wl]);
     db.close();
+  });
+
+  it("снижение цены существующего query-лота пишет историю и шлёт price_drop только с queue:true", async () => {
+    const db = openDb(":memory:");
+    const wl = addWatchlist(db, "ноутбук");
+    const offerAt = (price: number) => queryOffer("501", "Ноутбук ASUS Vivobook 16", price);
+    let current = offerAt(250_000);
+    const { adapter } = adapterWith(() => [current]);
+
+    const initial = await checkQueryWatchlists(db, adapter, { now: NOW, queue: false });
+    expect(initial).toMatchObject({ status: "ok", inserted: 1, matched: 1 });
+    expect(count(db, "notifications")).toBe(0);
+    const listingId = (db.prepare("SELECT id FROM listings").get() as { id: string }).id;
+    expect(
+      getListingDetail(db, listingId)!.priceHistory.map((p) => ({
+        kind: p.kind,
+        price: p.price,
+        oldPrice: p.oldPrice,
+        observedAt: p.observedAt
+      }))
+    ).toEqual([{ kind: "initial", price: 250_000, oldPrice: null, observedAt: NOW }]);
+
+    // queue:false — история и цена обновляются, но уведомление не ставится.
+    current = offerAt(230_000);
+    const quiet = await checkQueryWatchlists(db, adapter, { now: NOW + 1000, queue: false });
+    expect(quiet).toMatchObject({ status: "ok", inserted: 0, matched: 0 });
+    expect(count(db, "notifications")).toBe(0);
+    let detail = getListingDetail(db, listingId)!;
+    expect(detail.price).toBe(230_000);
+    expect(detail.previousPrice).toBe(250_000);
+    expect(detail.priceChangedAt).toBe(NOW + 1000);
+    expect(detail.priceHistory.map((p) => p.kind)).toEqual(["drop", "initial"]);
+
+    // queue:true — снижение ставится в очередь с уникальным ключом изменения.
+    current = offerAt(220_000);
+    const loud = await checkQueryWatchlists(db, adapter, { now: NOW + 2000, queue: true });
+    expect(loud).toMatchObject({ status: "ok", inserted: 0, matched: 0 });
+    expect(count(db, "notifications")).toBe(1);
+    const notif = db
+      .prepare("SELECT dedupe_key, listing_id, kind, watchlist_ids FROM notifications")
+      .get() as unknown as { dedupe_key: string; listing_id: string; kind: string; watchlist_ids: string };
+    expect(notif).toMatchObject({
+      dedupe_key: `price_drop:${listingId}:${NOW + 2000}:230000:220000`,
+      listing_id: listingId,
+      kind: "price_drop"
+    });
+    expect(JSON.parse(notif.watchlist_ids)).toEqual([wl]);
+    detail = getListingDetail(db, listingId)!;
+    expect(detail.priceHistory[0]).toMatchObject({
+      kind: "drop",
+      price: 220_000,
+      oldPrice: 230_000,
+      observedAt: NOW + 2000
+    });
+    expect(detail.previousPrice).toBe(230_000);
+    expect(detail.priceChangedAt).toBe(NOW + 2000);
+
+    // Повтор с той же ценой не пишет историю и не дублирует уведомление.
+    const same = await checkQueryWatchlists(db, adapter, { now: NOW + 3000, queue: true });
+    expect(same).toMatchObject({ status: "ok", inserted: 0, matched: 0 });
+    expect(getListingDetail(db, listingId)!.priceHistory).toHaveLength(3);
+    expect(count(db, "notifications")).toBe(1);
+
+    // Рост пишется в историю, но price_drop не шлётся; previousPrice — старая цена последнего изменения.
+    current = offerAt(240_000);
+    const rise = await checkQueryWatchlists(db, adapter, { now: NOW + 4000, queue: true });
+    expect(rise).toMatchObject({ status: "ok", inserted: 0, matched: 0 });
+    detail = getListingDetail(db, listingId)!;
+    expect(detail.price).toBe(240_000);
+    expect(detail.priceHistory[0]).toMatchObject({
+      kind: "rise",
+      price: 240_000,
+      oldPrice: 220_000,
+      observedAt: NOW + 4000
+    });
+    expect(detail.previousPrice).toBe(220_000);
+    expect(detail.priceChangedAt).toBe(NOW + 4000);
+    expect(count(db, "notifications")).toBe(1);
+
+    // Без алерта в момент снижения price_drop не ставится; matchAndAlert лишь создаёт новый in-app алерт.
+    db.prepare("DELETE FROM alerts").run();
+    current = offerAt(210_000);
+    const noAlert = await checkQueryWatchlists(db, adapter, { now: NOW + 5000, queue: true });
+    expect(noAlert).toMatchObject({ status: "ok", inserted: 0, matched: 1 });
+    expect(getListingDetail(db, listingId)!.priceHistory).toHaveLength(5);
+    expect(count(db, "alerts")).toBe(1);
+    expect(count(db, "notifications")).toBe(1);
+    db.close();
+  });
+
+  it("снижение цены на глубокой странице обновляет историю, но не ставит price_drop в очередь", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "ноутбук");
+      const target = getActiveQueryWatchlists(db)[0];
+      let phase = 0;
+      const { adapter } = responseAdapter((url) => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (phase === 0) {
+          return okOffers([
+            queryOffer("deep-501", "Ноутбук ASUS Vivobook 16", 250_000),
+            queryOffer("deep-502", "Ноутбук Lenovo IdeaPad 3", 200_000)
+          ]);
+        }
+        if (offset === 0) {
+          return okOffers([
+            queryOffer("head-601", "Ноутбук HP Pavilion 15", 190_000),
+            queryOffer("head-602", "Ноутбук Dell Inspiron 15", 180_000)
+          ]);
+        }
+        if (offset === 2) {
+          return okOffers([queryOffer("deep-501", "Ноутбук ASUS Vivobook 16", 220_000)]);
+        }
+        return okOffers([]);
+      }, 2);
+
+      const initial = await checkQueryWatchlist(db, adapter, target, { now: NOW, queue: false });
+      expect(initial).toMatchObject({ status: "ok", inserted: 2, matched: 2 });
+      const listingId = (
+        db.prepare("SELECT id FROM listings WHERE external_id = 'deep-501'").get() as { id: string }
+      ).id;
+
+      phase = 1;
+      const deep = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 1000,
+        queue: true,
+        deepOffset: 2,
+        maxDeepPages: 1
+      });
+      expect(deep).toMatchObject({ status: "ok", inserted: 2, matched: 2, complete: true });
+      const detail = getListingDetail(db, listingId)!;
+      expect(detail.price).toBe(220_000);
+      expect(detail.priceHistory.map((p) => p.kind)).toEqual(["drop", "initial"]);
+      expect(detail.priceHistory[0]).toMatchObject({ price: 220_000, oldPrice: 250_000, observedAt: NOW + 1000 });
+      // Новые лоты с первой страницы уведомляют, а снижение цены на глубокой странице — только история.
+      expect(count(db, "alerts")).toBe(4);
+      const kinds = (
+        db
+          .prepare(
+            "SELECT n.kind AS kind FROM notifications n JOIN listings l ON l.id = n.listing_id WHERE l.external_id LIKE 'head-%' ORDER BY l.external_id"
+          )
+          .all() as { kind: string }[]
+      ).map((r) => r.kind);
+      expect(kinds).toEqual(["alert", "alert"]);
+      expect(count(db, "notifications")).toBe(2);
+      const notifIds = (
+        db
+          .prepare("SELECT l.external_id AS id FROM notifications n JOIN listings l ON l.id = n.listing_id ORDER BY l.external_id")
+          .all() as { id: string }[]
+      ).map((r) => r.id);
+      expect(notifIds).toEqual(["head-601", "head-602"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("снижение цены на странице overflow добора ставит price_drop в очередь", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "ноутбук");
+      const target = getActiveQueryWatchlists(db)[0];
+      const at = (id: string, title: string, refreshMs: number, price: number) =>
+        queryOffer(id, title, price, { last_refresh_time: new Date(refreshMs).toISOString() });
+      let phase = 0;
+      const { adapter } = responseAdapter((url) => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (phase === 0) {
+          return okOffers([
+            at("ov-1", "Ноутбук ASUS Vivobook 16", NOW - 60_000, 250_000),
+            at("ov-2", "Ноутбук Lenovo IdeaPad 3", NOW - 120_000, 200_000)
+          ]);
+        }
+        if (offset === 0) {
+          return okOffers([
+            at("ov-new-1", "Ноутбук HP Pavilion 15", NOW - 10_000, 220_000),
+            at("ov-new-2", "Ноутбук Dell Inspiron 15", NOW - 20_000, 210_000)
+          ]);
+        }
+        if (offset === 2) {
+          return okOffers([
+            at("ov-1", "Ноутбук ASUS Vivobook 16", NOW - 60_000, 230_000),
+            at("ov-2", "Ноутбук Lenovo IdeaPad 3", NOW - 120_000, 200_000)
+          ]);
+        }
+        return okOffers([]);
+      }, 2);
+
+      const first = await checkQueryWatchlist(db, adapter, target, { now: NOW, queue: false });
+      expect(first).toMatchObject({ status: "ok", inserted: 2, frontier: NOW - 60_000 });
+      const listingId = (db.prepare("SELECT id FROM listings WHERE external_id = 'ov-1'").get() as { id: string }).id;
+
+      phase = 1;
+      const second = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 1000,
+        queue: true,
+        frontier: first.frontier,
+        overflowPages: 3
+      });
+      expect(second).toMatchObject({ status: "ok", inserted: 2, frontier: NOW - 10_000 });
+      expect(getListingDetail(db, listingId)!.priceHistory.map((p) => p.kind)).toEqual(["drop", "initial"]);
+      const rows = db
+        .prepare("SELECT kind, listing_id FROM notifications ORDER BY id")
+        .all() as { kind: string; listing_id: string }[];
+      expect(rows.filter((r) => r.kind === "price_drop")).toHaveLength(1);
+      expect(rows.filter((r) => r.kind === "price_drop")[0].listing_id).toBe(listingId);
+      expect(rows.filter((r) => r.kind === "alert")).toHaveLength(2);
+      expect(count(db, "notifications")).toBe(3);
+    } finally {
+      db.close();
+    }
   });
 
   it("проверяет только активные поиски без модели и последовательно", async () => {
@@ -869,5 +1102,511 @@ describe("queryWatch: проверка поисков без модели", () =
     await sleep(180);
     expect(calls.length).toBe(callsAfterStop);
     db.close();
+  });
+
+  it("fast-цикл: стартовый глубокий проход, затем лёгкие только по первой странице и полный обход по расписанию", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const db = openDb(":memory:");
+    try {
+      const wl = addWatchlist(db, "ноутбук");
+      const calls: number[] = [];
+      let phase = 0;
+      const pageOffers = (offset: number): Record<string, unknown>[] => {
+        if (offset === 0) {
+          if (phase === 0) {
+            return [
+              queryOffer("f-0", "Ноутбук ASUS Vivobook 16", 250000),
+              queryOffer("f-1", "Ноутбук Lenovo IdeaPad 3", 180000)
+            ];
+          }
+          if (phase === 1) {
+            return [
+              queryOffer("f-new", "Ноутбук HP Pavilion 15", 210000),
+              queryOffer("f-0", "Ноутбук ASUS Vivobook 16", 250000)
+            ];
+          }
+          return [
+            queryOffer("f-deep-new", "Ноутбук MSI Modern 14", 195000),
+            queryOffer("f-0", "Ноутбук ASUS Vivobook 16", 250000)
+          ];
+        }
+        if (offset <= 8) {
+          return [
+            queryOffer(`f-${offset}-a`, `Ноутбук Dell Inspiron ${offset} A`, 190000),
+            queryOffer(`f-${offset}-b`, `Ноутбук Acer Aspire ${offset} B`, 170000)
+          ];
+        }
+        return [];
+      };
+      const adapter = new OlxKzAdapter({
+        apiUrl: API,
+        limit: 2,
+        fetchImpl: async (input) => {
+          const url = new URL(input);
+          const offset = Number(url.searchParams.get("offset"));
+          calls.push(offset);
+          return Response.json(payload(pageOffers(offset)));
+        }
+      });
+      const logs: string[] = [];
+      const loop = createQueryWatchLoop(db, adapter, 60_000, (m) => logs.push(m), {
+        isFastMode: () => true,
+        fastIntervalMs: 1000,
+        fastFullScanMs: 3500
+      });
+      loop.start();
+
+      // Первый проход в fast-режиме — полный: 1 + 4 дополнительные страницы, тихий добор.
+      await vi.advanceTimersByTimeAsync(750);
+      expect(calls).toEqual([0, 2, 4, 6, 8]);
+      expect(count(db, "notifications")).toBe(0);
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[wl, 10]]);
+      expect(logs.some((l) => l.includes("добор без уведомлений завершён"))).toBe(true);
+
+      // Лёгкий проход через fastIntervalMs(1000): только первая страница, новый лот в очереди,
+      // курсор глубокого обхода не сбрасывается.
+      phase = 1;
+      calls.length = 0;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(calls).toEqual([0]);
+      expect(count(db, "notifications")).toBe(1);
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[wl, 10]]);
+      expect(logs.some((l) => l.includes("быстрый проход (fast)"))).toBe(true);
+
+      // Следующие лёгкие проходы снова читают только первую страницу.
+      for (let i = 0; i < 2; i++) {
+        calls.length = 0;
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(calls).toEqual([0]);
+        expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[wl, 10]]);
+      }
+
+      // Прошёл fastFullScanMs(3500) — снова полный проход с сохранённого курсора.
+      calls.length = 0;
+      phase = 2;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(calls).toEqual([0, 10]);
+      expect(loadQueryDeepOffsets(db).size).toBe(0);
+      expect(logs.some((l) => l.includes("полный обход (fast)"))).toBe(true);
+
+      loop.stop();
+      await loop.whenIdle();
+    } finally {
+      db.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("fast-цикл: wake сразу запускает проход и переключает интервал на лету", async () => {
+    vi.useFakeTimers();
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "ноутбук");
+      let fast = false;
+      const { adapter, calls } = responseAdapter(() => okOffers([]));
+      const loop = createQueryWatchLoop(db, adapter, 60_000, () => undefined, {
+        isFastMode: () => fast,
+        fastIntervalMs: 1000,
+        fastFullScanMs: 60_000
+      });
+      loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(1);
+
+      // В обычном режиме следующий проход через минуту — wake будит сразу.
+      fast = true;
+      loop.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(calls).toHaveLength(2);
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(calls).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calls).toHaveLength(3);
+
+      loop.stop();
+      await loop.whenIdle();
+    } finally {
+      db.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("frontier: переполнение первой страницы дочитывает страницы до границы и ставит новые лоты в очередь", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "ноутбук");
+      const target = getActiveQueryWatchlists(db)[0];
+      const at = (id: string, title: string, refreshMs: number, price: number) =>
+        queryOffer(id, title, price, { last_refresh_time: new Date(refreshMs).toISOString() });
+      let phase = 0;
+      const { adapter, calls } = responseAdapter((url) => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (phase === 0) {
+          return okOffers([
+            at("old-1", "Ноутбук ASUS старый 1", NOW - 60_000, 250000),
+            at("old-2", "Ноутбук Lenovo старый 2", NOW - 120_000, 180000)
+          ]);
+        }
+        if (offset === 0) {
+          return okOffers([
+            at("new-1", "Ноутбук HP новый 1", NOW - 10_000, 220000),
+            at("new-2", "Ноутбук Dell новый 2", NOW - 20_000, 210000)
+          ]);
+        }
+        if (offset === 2) {
+          return okOffers([
+            at("mid-3", "Ноутбук Acer средний 3", NOW - 30_000, 200000),
+            at("reached-4", "Ноутбук MSI старый 4", NOW - 70_000, 190000)
+          ]);
+        }
+        return okOffers([]);
+      }, 2);
+
+      const first = await checkQueryWatchlist(db, adapter, target, { now: NOW, queue: false });
+      expect(first).toMatchObject({ status: "ok", inserted: 2, frontier: NOW - 60_000 });
+      expect(count(db, "notifications")).toBe(0);
+
+      phase = 1;
+      calls.length = 0;
+      const second = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 1000,
+        queue: true,
+        frontier: first.frontier,
+        overflowPages: 3
+      });
+      expect(calls.map((u) => u.searchParams.get("offset"))).toEqual(["0", "2"]);
+      expect(second).toMatchObject({
+        status: "ok",
+        fetched: 4,
+        inserted: 4,
+        matched: 4,
+        frontier: NOW - 10_000
+      });
+      expect(count(db, "listings")).toBe(6);
+      expect(count(db, "notifications")).toBe(4);
+      const notified = (
+        db
+          .prepare(
+            "SELECT l.external_id AS id FROM notifications n JOIN listings l ON l.id = n.listing_id ORDER BY l.external_id"
+          )
+          .all() as { id: string }[]
+      ).map((r) => r.id);
+      expect(notified).toEqual(["mid-3", "new-1", "new-2", "reached-4"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("frontier: без overflowPages граница не сдвигается, а дошедшая до границы страница не вызывает добор", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "ноутбук");
+      const target = getActiveQueryWatchlists(db)[0];
+      const at = (id: string, title: string, refreshMs: number, price: number) =>
+        queryOffer(id, title, price, { last_refresh_time: new Date(refreshMs).toISOString() });
+      let phase = 0;
+      const { adapter, calls } = responseAdapter((url) => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (phase === 0) {
+          return okOffers([
+            at("base-1", "Ноутбук ASUS базовый 1", NOW - 10_000, 250000),
+            at("base-2", "Ноутбук Lenovo базовый 2", NOW - 20_000, 180000)
+          ]);
+        }
+        if (phase === 1) {
+          return okOffers([
+            at("hi-1", "Ноутбук HP верх 1", NOW - 5_000, 220000),
+            at("hi-2", "Ноутбук Dell верх 2", NOW - 6_000, 210000)
+          ]);
+        }
+        if (phase === 2) {
+          if (offset === 0) {
+            return okOffers([
+              at("hi-1", "Ноутбук HP верх 1", NOW - 5_000, 220000),
+              at("hi-2", "Ноутбук Dell верх 2", NOW - 6_000, 210000)
+            ]);
+          }
+          if (offset === 2) {
+            return okOffers([
+              at("mid-new", "Ноутбук Acer средний", NOW - 8_000, 200000),
+              at("low-old", "Ноутбук MSI старый", NOW - 12_000, 190000)
+            ]);
+          }
+        }
+        if (phase === 3 && offset === 0) {
+          return okOffers([
+            at("fresh-1", "Ноутбук Huawei свежий", NOW - 1_000, 230000),
+            at("low-old-2", "Ноутбук Honor старый", NOW - 12_000, 170000)
+          ]);
+        }
+        return okOffers([]);
+      }, 2);
+
+      const first = await checkQueryWatchlist(db, adapter, target, { now: NOW, queue: false });
+      expect(first).toMatchObject({ status: "ok", inserted: 2, frontier: NOW - 10_000 });
+
+      // Первая страница переполнена, но добор не разрешён (например, глубокий проход):
+      // читается только первая страница, граница остаётся прежней.
+      phase = 1;
+      calls.length = 0;
+      const noOverflow = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 1000,
+        queue: true,
+        frontier: first.frontier
+      });
+      expect(calls.map((u) => u.searchParams.get("offset"))).toEqual(["0"]);
+      expect(noOverflow).toMatchObject({ status: "ok", inserted: 2, frontier: NOW - 10_000 });
+
+      // Следующий проход с добором закрывает тот же разрыв и ставит в очередь вытесненный лот.
+      phase = 2;
+      calls.length = 0;
+      const closed = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 2000,
+        queue: true,
+        frontier: noOverflow.frontier,
+        overflowPages: 3
+      });
+      expect(calls.map((u) => u.searchParams.get("offset"))).toEqual(["0", "2"]);
+      expect(closed).toMatchObject({ status: "ok", inserted: 2, matched: 2, frontier: NOW - 5_000 });
+      expect(count(db, "notifications")).toBe(4);
+
+      // Первая страница уже доходит до новой границы (oldest <= frontier) — вторая не нужна.
+      phase = 3;
+      calls.length = 0;
+      const reached = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 3000,
+        queue: true,
+        frontier: closed.frontier,
+        overflowPages: 3
+      });
+      expect(calls.map((u) => u.searchParams.get("offset"))).toEqual(["0"]);
+      expect(reached).toMatchObject({ status: "ok", inserted: 2, matched: 2, frontier: NOW - 1_000 });
+      expect(count(db, "notifications")).toBe(6);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("frontier: ошибка страницы добора оставляет границу прежней и статус ok, следующий проход повторяет добор", async () => {
+    const db = openDb(":memory:");
+    try {
+      addWatchlist(db, "ноутбук");
+      const target = getActiveQueryWatchlists(db)[0];
+      const at = (id: string, title: string, refreshMs: number, price: number) =>
+        queryOffer(id, title, price, { last_refresh_time: new Date(refreshMs).toISOString() });
+      let failOverflow = false;
+      let secondPageReady = false;
+      const { adapter, calls } = responseAdapter((url) => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (offset === 0) {
+          if (!secondPageReady) {
+            return okOffers([
+              at("base-1", "Ноутбук ASUS базовый 1", NOW - 60_000, 250000),
+              at("base-2", "Ноутбук Lenovo базовый 2", NOW - 120_000, 180000)
+            ]);
+          }
+          return okOffers([
+            at("new-1", "Ноутбук HP новый 1", NOW - 10_000, 220000),
+            at("new-2", "Ноутбук Dell новый 2", NOW - 20_000, 210000)
+          ]);
+        }
+        if (offset === 2) {
+          if (failOverflow) return new Response("fail", { status: 500 });
+          return okOffers([
+            at("mid-3", "Ноутбук Acer средний 3", NOW - 30_000, 200000),
+            at("reached-4", "Ноутбук MSI старый 4", NOW - 70_000, 190000)
+          ]);
+        }
+        return okOffers([]);
+      }, 2);
+
+      const first = await checkQueryWatchlist(db, adapter, target, { now: NOW, queue: false });
+      expect(first).toMatchObject({ status: "ok", inserted: 2, frontier: NOW - 60_000 });
+
+      secondPageReady = true;
+      failOverflow = true;
+      calls.length = 0;
+      const failed = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 1000,
+        queue: true,
+        frontier: first.frontier,
+        overflowPages: 3
+      });
+      expect(calls.map((u) => u.searchParams.get("offset"))).toEqual(["0", "2"]);
+      expect(failed).toMatchObject({ status: "ok", inserted: 2, matched: 2, frontier: NOW - 60_000 });
+      expect(failed.note).toContain("добор после переполнения не удался");
+      expect(count(db, "notifications")).toBe(2);
+
+      failOverflow = false;
+      calls.length = 0;
+      const retried = await checkQueryWatchlist(db, adapter, target, {
+        now: NOW + 2000,
+        queue: true,
+        frontier: failed.frontier,
+        overflowPages: 3
+      });
+      expect(calls.map((u) => u.searchParams.get("offset"))).toEqual(["0", "2"]);
+      expect(retried).toMatchObject({ status: "ok", inserted: 2, matched: 2, frontier: NOW - 10_000 });
+      expect(count(db, "notifications")).toBe(4);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("fast-цикл: лёгкий проход добирает переполненную первую страницу до границы и уведомляет о вытесненных лотах", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const db = openDb(":memory:");
+    try {
+      const wl = addWatchlist(db, "ноутбук");
+      const at = (id: string, title: string, refreshMs: number, price: number) =>
+        queryOffer(id, title, price, { last_refresh_time: new Date(refreshMs).toISOString() });
+      let phase = 0;
+      const { adapter, calls } = responseAdapter((url) => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (offset === 0) {
+          if (phase === 0) {
+            return okOffers([
+              at("head-1", "Ноутбук ASUS начальный 1", NOW - 60_000, 250000),
+              at("head-2", "Ноутбук Lenovo начальный 2", NOW - 120_000, 180000)
+            ]);
+          }
+          return okOffers([
+            at("fresh-1", "Ноутбук HP свежий 1", NOW - 5_000, 220000),
+            at("fresh-2", "Ноутбук Dell свежий 2", NOW - 6_000, 210000)
+          ]);
+        }
+        if (phase === 0 && offset <= 8) {
+          return okOffers([
+            at(`deep-${offset}-a`, `Ноутбук Acer глубокий ${offset} A`, NOW - 120_000, 190000),
+            at(`deep-${offset}-b`, `Ноутбук MSI глубокий ${offset} B`, NOW - 120_000, 170000)
+          ]);
+        }
+        if (phase === 1 && offset === 2) {
+          return okOffers([
+            at("overflow-new", "Ноутбук Xiaomi вытесненный", NOW - 30_000, 200000),
+            at("head-2", "Ноутбук Lenovo начальный 2", NOW - 120_000, 180000)
+          ]);
+        }
+        return okOffers([]);
+      }, 2);
+      const logs: string[] = [];
+      const loop = createQueryWatchLoop(db, adapter, 60_000, (m) => logs.push(m), {
+        isFastMode: () => true,
+        fastIntervalMs: 1000,
+        fastFullScanMs: 60_000
+      });
+      const offsets = () => calls.map((u) => Number(u.searchParams.get("offset")));
+      loop.start();
+
+      // Стартовый глубокий проход: 1 + 4 страницы, тихо, граница — самое новое в первой странице.
+      await vi.advanceTimersByTimeAsync(750);
+      expect(offsets()).toEqual([0, 2, 4, 6, 8]);
+      expect(count(db, "notifications")).toBe(0);
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[wl, 10]]);
+
+      // Лёгкий проход: первая страница переполнена (все записи новее границы) —
+      // дочитывается вторая страница, вытесненный лот попадает в очередь.
+      phase = 1;
+      calls.length = 0;
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(offsets()).toEqual([0, 2]);
+      expect(count(db, "listings")).toBe(13);
+      expect(count(db, "notifications")).toBe(3);
+      expect(
+        (db.prepare("SELECT external_id AS id FROM listings WHERE external_id = 'overflow-new'").get() as { id: string }).id
+      ).toBe("overflow-new");
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[wl, 10]]);
+      expect(logs.some((l) => l.includes("быстрый проход (fast)"))).toBe(true);
+
+      // Следующий лёгкий проход: новая граница уже достигнута первой страницей — только offset=0.
+      phase = 2;
+      calls.length = 0;
+      const notificationsBefore = count(db, "notifications");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(offsets()).toEqual([0]);
+      expect(count(db, "notifications")).toBe(notificationsBefore);
+      expect([...loadQueryDeepOffsets(db).entries()]).toEqual([[wl, 10]]);
+
+      loop.stop();
+      await loop.whenIdle();
+    } finally {
+      db.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("fast-цикл: граница frontier сохраняется в БД и используется после перезапуска", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const db = openDb(":memory:");
+    try {
+      const wl = addWatchlist(db, "ноутбук");
+      const at = (id: string, title: string, refreshMs: number, price: number) =>
+        queryOffer(id, title, price, { last_refresh_time: new Date(refreshMs).toISOString() });
+      let phase = 0;
+      const { adapter, calls } = responseAdapter((url) => {
+        const offset = Number(url.searchParams.get("offset"));
+        if (phase === 0) {
+          return okOffers([
+            at("base-1", "Ноутбук ASUS базовый 1", NOW - 60_000, 250_000),
+            at("base-2", "Ноутбук Lenovo базовый 2", NOW - 120_000, 180_000)
+          ]);
+        }
+        if (offset === 0) {
+          return okOffers([
+            at("fresh-1", "Ноутбук HP свежий 1", NOW - 5_000, 220_000),
+            at("fresh-2", "Ноутбук Dell свежий 2", NOW - 6_000, 210_000)
+          ]);
+        }
+        if (offset === 4) {
+          return okOffers([
+            at("mid-3", "Ноутбук Acer средний 3", NOW - 30_000, 200_000),
+            at("old-4", "Ноутбук MSI старый 4", NOW - 70_000, 190_000)
+          ]);
+        }
+        return okOffers([]);
+      }, 4);
+
+      const loop1 = createQueryWatchLoop(db, adapter, 60_000, () => undefined, {
+        isFastMode: () => true,
+        fastIntervalMs: 60_000,
+        fastFullScanMs: 600_000
+      });
+      loop1.start();
+      await vi.advanceTimersByTimeAsync(50);
+      loop1.stop();
+      await loop1.whenIdle();
+      expect([...loadQueryFrontiers(db).entries()]).toEqual([[wl, NOW - 60_000]]);
+
+      phase = 1;
+      calls.length = 0;
+      const loop2 = createQueryWatchLoop(db, adapter, 60_000, () => undefined, {
+        isFastMode: () => true,
+        fastIntervalMs: 1000,
+        fastFullScanMs: 600_000
+      });
+      loop2.start();
+      await vi.advanceTimersByTimeAsync(50);
+      // Стартовый добор после перезапуска: первая страница переполнена относительно
+      // сохранённой границы, но добор в глубоком проходе не выполняется.
+      expect(calls.map((u) => Number(u.searchParams.get("offset")))).toEqual([0]);
+      expect([...loadQueryFrontiers(db).entries()]).toEqual([[wl, NOW - 60_000]]);
+
+      calls.length = 0;
+      await vi.advanceTimersByTimeAsync(1000);
+      // Лёгкий проход использует загруженную из БД границу и дочитывает overflow-страницу.
+      expect(calls.map((u) => Number(u.searchParams.get("offset")))).toEqual([0, 4]);
+      expect([...loadQueryFrontiers(db).entries()]).toEqual([[wl, NOW - 5_000]]);
+      expect(count(db, "listings")).toBe(6);
+      expect(count(db, "notifications")).toBe(2);
+      loop2.stop();
+      await loop2.whenIdle();
+    } finally {
+      db.close();
+      vi.useRealTimers();
+    }
   });
 });

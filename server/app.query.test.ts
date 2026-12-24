@@ -88,6 +88,36 @@ describe("API: фильтр watchlistId и немедленная проверк
     db.close();
   });
 
+  it("PATCH /api/watchlists/:id с паузой скрывает алерты из API и возвращает после возобновления", async () => {
+    const db = openDb(":memory:");
+    db.prepare(
+      "INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES ('ноутбук', '{}', 1, 1, 1)"
+    ).run();
+    insertLot(db, "a", "electronics");
+    db.prepare("INSERT INTO alerts(listing_id, watchlist_id, created_at, channel) VALUES (?, 1, ?, 'in_app')").run("a", NOW);
+    const app = buildApp({ db, mode: "olx" });
+
+    const pause = await app.inject({ method: "PATCH", url: "/api/watchlists/1", payload: { active: false } });
+    expect(pause.statusCode).toBe(200);
+    const alerted = await app.inject({ method: "GET", url: "/api/listings?alerted=true" });
+    expect((alerted.json() as ListingsResponse).total).toBe(0);
+    const byWatchlist = await app.inject({ method: "GET", url: "/api/listings?watchlistId=1" });
+    expect((byWatchlist.json() as ListingsResponse).total).toBe(0);
+    const alerts = await app.inject({ method: "GET", url: "/api/alerts" });
+    expect((alerts.json() as { items: unknown[] }).items).toHaveLength(0);
+    const list = await app.inject({ method: "GET", url: "/api/watchlists" });
+    expect((list.json() as { items: WatchlistDTO[] }).items[0]).toMatchObject({ currentMatches: 0, matchesTotal: 1 });
+
+    const resume = await app.inject({ method: "PATCH", url: "/api/watchlists/1", payload: { active: true } });
+    expect(resume.statusCode).toBe(200);
+    const restored = await app.inject({ method: "GET", url: "/api/listings?alerted=true" });
+    expect((restored.json() as ListingsResponse).total).toBe(1);
+    const restoredAlerts = await app.inject({ method: "GET", url: "/api/alerts" });
+    expect((restoredAlerts.json() as { items: unknown[] }).items).toHaveLength(1);
+    await app.close();
+    db.close();
+  });
+
   it("POST /api/watchlists для query-поиска вызывает хук с watchlistId и queue:false и возвращает matched", async () => {
     const db = openDb(":memory:");
     const hook = vi.fn(async () => ({ matched: 2 }));

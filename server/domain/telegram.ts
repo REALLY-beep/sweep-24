@@ -255,6 +255,80 @@ export function formatDigestLine(
   return line;
 }
 
+function formatTengeTelegram(price: number): string {
+  return Math.round(price).toLocaleString("ru-RU").replace(/\u00a0/g, " ");
+}
+
+/** Сообщение о снижении цены: было → стало, разница и процент снижения. */
+export function formatPriceDropMessage(
+  l: {
+    title: string;
+    oldPrice: number;
+    price: number;
+    city: string;
+    discountPct: number | null;
+    verdict: string;
+    url: string;
+    score: number | null;
+  },
+  opts: { demo?: boolean } = {}
+): string {
+  const oldPrice = formatTengeTelegram(l.oldPrice);
+  const price = formatTengeTelegram(l.price);
+  const diff = Math.max(0, l.oldPrice - l.price);
+  const dropPct = l.oldPrice > 0 ? (diff / l.oldPrice) * 100 : 0;
+  const lines = [
+    `${opts.demo ? "<b>DEMO</b> · " : ""}<b>▼ ЦЕНА СНИЖЕНА</b> · ${esc(l.city)}`,
+    `<b>${esc(l.title)}</b>`,
+    `<s>${oldPrice} ₸</s> → <b>${price} ₸</b> · −${formatTengeTelegram(diff)} ₸ (−${dropPct.toFixed(1)}%)`
+  ];
+  if (l.discountPct != null) {
+    const sign = l.discountPct > 0 ? "+" : "";
+    lines.push(`К рынку: ${sign}${l.discountPct.toFixed(1)}%`);
+  } else {
+    lines.push("К рынку: без оценки");
+  }
+  if (l.score != null) lines.push(`Скор: ${l.score}/100`);
+  if (!opts.demo) {
+    const url = safeTelegramUrl(l.url);
+    if (url) lines.push(`<a href="${esc(url)}">Открыть объявление</a>`);
+  }
+  return lines.join("\n");
+}
+
+/** Компактная строка о снижении цены для дайджеста. */
+export function formatPriceDropDigestLine(
+  l: {
+    title: string;
+    oldPrice: number;
+    price: number;
+    city: string;
+    discountPct: number | null;
+    verdict: string;
+    url: string;
+  },
+  opts: { demo?: boolean } = {}
+): string {
+  const parts: string[] = [];
+  if (l.verdict === "suspicious") parts.push("⚠");
+  parts.push(
+    "▼",
+    `<b>${esc(l.title)}</b>`,
+    `<s>${formatTengeTelegram(l.oldPrice)}</s> → ${formatTengeTelegram(l.price)} ₸`,
+    esc(l.city)
+  );
+  if (l.discountPct != null) {
+    const sign = l.discountPct > 0 ? "+" : "";
+    parts.push(`к рынку ${sign}${l.discountPct.toFixed(1)}%`);
+  }
+  let line = parts.join(" · ");
+  if (!opts.demo) {
+    const url = safeTelegramUrl(l.url);
+    if (url) line += ` · <a href="${esc(url)}">открыть</a>`;
+  }
+  return line;
+}
+
 /** Тестовое сообщение из настроек: не содержит данных объявлений и секретов. */
 export function formatTestMessage(opts: { demo?: boolean } = {}): string {
   return [

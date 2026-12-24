@@ -3,7 +3,7 @@ import { Link, useOutletContext } from "react-router-dom";
 import { Info, MapPin, Plus, RefreshCw, TriangleAlert } from "lucide-react";
 import { api } from "../../lib/api";
 import { isTelegramMiniApp } from "../../lib/telegram";
-import { cx, formatClock, formatNumber, formatTime, formatTimeSec, timeAgo } from "../../lib/format";
+import { cx, formatClock, formatNumber, formatTime, formatTimeSec, plural, timeAgo } from "../../lib/format";
 import { useNow } from "../../lib/useNow";
 import { Led, RadarGlyph, Screw } from "../../components/ui";
 import type { ConsoleOutletContext } from "./ConsoleLayout";
@@ -213,15 +213,19 @@ export function CoverageView() {
             </div>
             <div>
               <dt>Последний сбой</dt>
-              <dd>{totals.blocked24h > 0 ? `${totals.blocked24h} блокировок за 24 ч` : "не зафиксирован"}</dd>
+              <dd>
+                {totals.blocked24h > 0
+                  ? `${totals.blocked24h} ${plural(totals.blocked24h, ["блокировка", "блокировки", "блокировок"])} за 24 ч`
+                  : "не зафиксирован"}
+              </dd>
             </div>
           </dl>
           <div className="sourcelist__note">
             <Info size={14} aria-hidden="true" />
             <p>
               {cov.mode === "demo"
-                ? "Демо-стенд не обращается к olx.kz: объявления генерируются локально по рыночным приорам. Боевой режим включается в настольном приложении или переменной INGEST_MODE=olx."
-                : "Пульт опрашивает публичную JSON-ленту OLX.kz каждые 25 с (в настольном приложении — через сетевой стек Chromium, без прокси). При 403/429 делает паузу и пишет событие в журнал ниже — без обхода капчи. При первом запуске приложение запрашивает первые две страницы ленты, чтобы подхватить свежие объявления; полный добор за 24 часа не гарантируется."}
+                ? "Демо-стенд не обращается к olx.kz: объявления генерируются локально по рыночным приорам. Fast-режим ускоряет здесь только очередь уведомлений; интервалы ленты и текстовых поисков действуют в боевом режиме OLX.kz. Боевой режим включается в настольном приложении или переменной INGEST_MODE=olx."
+                : "Пульт опрашивает публичную JSON-ленту OLX.kz каждые 25 с (в fast-режиме — каждые 12 с; в настольном приложении — через сетевой стек Chromium, без прокси). Fast-режим также ускоряет проверку очереди уведомлений в любом режиме. При 403/429 делает паузу и пишет событие в журнал ниже — без обхода капчи. При первом запуске приложение запрашивает первые две страницы ленты, чтобы подхватить свежие объявления; полный добор за 24 часа не гарантируется."}
             </p>
           </div>
         </section>

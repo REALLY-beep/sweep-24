@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { formatAlertMessage, notifyTelegram, safeTelegramUrl, telegramConfigured } from "./telegram";
+import {
+  formatAlertMessage,
+  formatPriceDropDigestLine,
+  formatPriceDropMessage,
+  notifyTelegram,
+  safeTelegramUrl,
+  telegramConfigured
+} from "./telegram";
 
 const ENV_KEYS = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALLOW_DEMO"] as const;
 let savedEnv: Partial<Record<(typeof ENV_KEYS)[number], string | undefined>> = {};
@@ -66,6 +73,106 @@ describe("Telegram-уведомления", () => {
     }
     const noDiscount = formatAlertMessage({ ...base, discountPct: null, url: "https://www.olx.kz/d/x" });
     expect(noDiscount).toContain("без рыночной оценки");
+  });
+
+  it("formatPriceDropMessage экранирует данные, показывает старую и новую цену, разницу и процент", () => {
+    const msg = formatPriceDropMessage({
+      title: 'iPhone 13 <b>"Pro"</b> & \'чехол\'',
+      oldPrice: 250_000,
+      price: 200_000,
+      city: "Алматы <script>",
+      discountPct: 12.5,
+      verdict: "deal",
+      url: 'https://www.olx.kz/d/x?q="><script>alert(1)</script>',
+      score: 78
+    });
+    expect(msg).toContain("<b>▼ ЦЕНА СНИЖЕНА</b>");
+    expect(msg).toContain("Алматы &lt;script&gt;");
+    expect(msg).toContain("iPhone 13 &lt;b&gt;&quot;Pro&quot;&lt;/b&gt; &amp; &#39;чехол&#39;");
+    expect(msg).not.toContain("<script>");
+    expect(msg).toContain("<s>250 000 ₸</s> → <b>200 000 ₸</b>");
+    expect(msg).toContain("−50 000 ₸ (−20.0%)");
+    expect(msg).toContain("К рынку: +12.5%");
+    expect(msg).toContain("Скор: 78/100");
+    const href = msg.match(/<a href="([^"]+)">/);
+    expect(href).not.toBeNull();
+    expect(href![1]).not.toContain('"');
+    expect(href![1]).not.toContain("<");
+  });
+
+  it("formatPriceDropMessage без оценки и без безопасной ссылки не ломается; DEMO скрывает ссылку", () => {
+    const base = {
+      title: "iPhone 13",
+      oldPrice: 150_000,
+      price: 120_000,
+      city: "Алматы",
+      discountPct: null,
+      verdict: "unknown",
+      url: "https://evil.example/x",
+      score: null
+    };
+    const msg = formatPriceDropMessage(base);
+    expect(msg).toContain("без оценки");
+    expect(msg).not.toContain("<a href=");
+    expect(msg).not.toContain("Скор:");
+    expect(msg).toContain("−30 000 ₸ (−20.0%)");
+
+    const demo = formatPriceDropMessage(
+      { ...base, discountPct: -5, url: "https://www.olx.kz/d/x", score: 50 },
+      { demo: true }
+    );
+    expect(demo).toContain("<b>DEMO</b>");
+    expect(demo).toContain("К рынку: -5.0%");
+    expect(demo).not.toContain("<a href=");
+    expect(demo).not.toContain("olx.kz");
+
+    const emptyOld = formatPriceDropMessage({ ...base, oldPrice: 0, price: 100, discountPct: 0 });
+    expect(emptyOld).toContain("−0.0%");
+  });
+
+  it("formatPriceDropDigestLine компактно показывает снижение и соблюдает DEMO/ссылку", () => {
+    const line = formatPriceDropDigestLine({
+      title: "iPhone 13 <Pro>",
+      oldPrice: 250_000,
+      price: 200_000,
+      city: "Алматы",
+      discountPct: 12.5,
+      verdict: "deal",
+      url: "https://www.olx.kz/d/x?a=1&b=2"
+    });
+    expect(line).toContain("▼");
+    expect(line).toContain("iPhone 13 &lt;Pro&gt;");
+    expect(line).toContain("<s>250 000</s> → 200 000 ₸");
+    expect(line).toContain("к рынку +12.5%");
+    expect(line).toContain('<a href="https://www.olx.kz/d/x?a=1&amp;b=2">открыть</a>');
+
+    const suspicious = formatPriceDropDigestLine(
+      {
+        title: "iPhone 13",
+        oldPrice: 100_000,
+        price: 80_000,
+        city: "Алматы",
+        discountPct: -30,
+        verdict: "suspicious",
+        url: "https://evil.example/x"
+      },
+      { demo: true }
+    );
+    expect(suspicious).toContain("⚠");
+    expect(suspicious).toContain("к рынку -30.0%");
+    expect(suspicious).not.toContain("<a href=");
+    expect(suspicious).not.toContain("evil.example");
+
+    const noDiscount = formatPriceDropDigestLine({
+      title: "iPhone 13",
+      oldPrice: 100_000,
+      price: 90_000,
+      city: "Алматы",
+      discountPct: null,
+      verdict: "unknown",
+      url: "https://www.olx.kz/d/x"
+    });
+    expect(noDiscount).not.toContain("к рынку");
   });
 
   it("демо-сообщение помечено DEMO и не содержит внешней ссылки", () => {

@@ -29,15 +29,17 @@ import {
   NO_PERSONAL_LISTING_MARKS,
   insertListing,
   nextListingId,
+  recordListingPriceChange,
   withTransaction,
   type ListingRow,
   type NewListingInput
 } from "../db";
-import { matchAndAlert } from "../domain/alerts";
+import { matchAndAlert, notifyPriceDrop } from "../domain/alerts";
 import { extractAttributes, extractRamFromText, extractStorageFromText, hasDamageText } from "../domain/normalize";
 import { cityByName, modelByKey } from "../domain/ontology";
 import { norm } from "../domain/text";
 import { buildValuation } from "../domain/valuation";
+import { applyListingPrice } from "../services/priceHistory";
 import { COMPS_RETRO_MS } from "../services/queries";
 import { recordSweep } from "./simulator";
 
@@ -809,6 +811,7 @@ export function enrichGenericPhoneListing(
   return withTransaction(db, () => {
     const current = getListingRow(db, existing.id);
     if (!current || !needsPhoneEnrichment(current)) return 0;
+    const oldPrice = current.price;
     // Сохраняем момент первого обнаружения (caught_at) и считаем возраст лота на него,
     // а не на момент обогащения телефонной лентой.
     const latencyMs = Math.max(0, current.caught_at - r.postedAt);
@@ -846,6 +849,27 @@ export function enrichGenericPhoneListing(
       valuation.score, valuation.verdict, valuation.confidence, valuation.comps,
       JSON.stringify(valuation), now, current.id
     );
+    if (r.price !== oldPrice) {
+      recordListingPriceChange(db, current.id, oldPrice, r.price, now);
+      if (r.price < oldPrice && queue) {
+        notifyPriceDrop(
+          db,
+          {
+            id: current.id,
+            title: r.title,
+            price: r.price,
+            city: r.city,
+            discountPct: valuation.discountPct,
+            verdict: valuation.verdict,
+            score: valuation.score,
+            url: r.url,
+            source: "olx"
+          },
+          oldPrice,
+          now
+        );
+      }
+    }
     const hits = matchAndAlert(
       db,
       {
@@ -957,6 +981,8 @@ export async function pollOlxOnce(db: Db, adapter: OlxKzAdapter, opts: OlxPollOp
         // телефонная лента дополняет его атрибутами и оценкой, не создавая дубль.
         if (needsPhoneEnrichment(existing)) {
           alerts += enrichGenericPhoneListing(db, existing, r, detectedAt, !opts.silent);
+        } else if (r.price !== existing.price) {
+          applyListingPrice(db, existing, r.price, detectedAt, { queue: !opts.silent });
         }
         continue;
       }

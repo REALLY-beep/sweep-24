@@ -14,13 +14,14 @@
  *    но очередь получают только реально новые лоты; сбой одного поиска не блокирует остальные,
  *    а Retry-After от OLX учитывается как минимальная пауза перед следующей попыткой.
  */
-import { getComps, getListingRow, getMeta, insertListing, nextListingId, setMeta, updateListingValuation, withTransaction, type Db, type ListingRow, type NewListingInput } from "../db";
-import { matchAndAlert } from "../domain/alerts";
+import { getComps, getListingRow, getMeta, insertListing, nextListingId, recordListingPriceChange, setMeta, updateListingValuation, withTransaction, type Db, type ListingRow, type NewListingInput } from "../db";
+import { matchAndAlert, notifyPriceDrop } from "../domain/alerts";
 import { detectGenericModel, type GenericModel } from "../domain/genericModel";
 import { matchListing, type MatchableListing } from "../domain/matcher";
 import type { ParsedQuery } from "../domain/normalize";
 import { buildValuation, type Comp, type Valuation } from "../domain/valuation";
 import { enrichGenericPhoneListing, OlxBlockedError, validRefreshedAt, type OlxKzAdapter, type RawOlxListing } from "../ingest/olx";
+import { applyListingPrice } from "./priceHistory";
 import { COMPS_RETRO_MS } from "./queries";
 
 export const QUERY_WATCH_DEFAULT_INTERVAL_MS = 5 * 60_000;
@@ -28,10 +29,13 @@ const QUERY_WATCH_MAX_BACKOFF_MS = 15 * 60_000;
 const QUERY_WATCH_MAX_TIMER_MS = 2_147_483_647; // максимум задержки setTimeout в Node.js
 /** Сколько дополнительных страниц выдачи дочитывает плановый проход по каждому поиску. */
 export const QUERY_WATCH_DEEP_PAGES_PER_PASS = 4;
+/** Сколько дополнительных страниц дочитывает лёгкий fast-проход, если первая страница переполнилась. */
+export const QUERY_WATCH_FRONTIER_MAX_BACKFILL_PAGES = 3;
 /** Верхний предел дополнительных страниц при немедленной проверке нового поиска (ограничена таймаутом). */
 export const QUERY_CREATE_SCAN_MAX_PAGES = 20;
 const DEEP_PAGE_PAUSE_MS = 250;
 const DEEP_OFFSETS_META_KEY = "query_watch_deep_offsets";
+const FRONTIERS_META_KEY = "query_watch_frontiers";
 
 /** Сохранённые в БД смещения глубокого обхода, чтобы прогресс не терялся при перезапуске. */
 export function loadQueryDeepOffsets(db: Db): Map<number, number> {
@@ -66,11 +70,78 @@ export function saveQueryDeepOffsets(db: Db, offsets: ReadonlyMap<number, number
   }
 }
 
+/** Сохранённые в БД границы прочитанного last_refresh_time по поискам (frontier). */
+export function loadQueryFrontiers(db: Db): Map<number, number> {
+  const out = new Map<number, number>();
+  try {
+    const raw = getMeta(db, FRONTIERS_META_KEY);
+    if (!raw) return out;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return out;
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const id = Number(key);
+      const frontier = Number(value);
+      if (Number.isInteger(id) && id > 0 && Number.isFinite(frontier) && frontier > 0) {
+        out.set(id, frontier);
+      }
+    }
+  } catch {
+    // битые метаданные не должны ломать обход
+  }
+  return out;
+}
+
+export function saveQueryFrontiers(db: Db, frontiers: ReadonlyMap<number, number>): void {
+  const serialized: Record<string, number> = {};
+  for (const [id, frontier] of frontiers) {
+    if (Number.isInteger(id) && id > 0 && Number.isFinite(frontier) && frontier > 0) {
+      serialized[String(id)] = frontier;
+    }
+  }
+  try {
+    setMeta(db, FRONTIERS_META_KEY, JSON.stringify(serialized));
+  } catch {
+    // сохранение границы не должно ронять проверку поисков
+  }
+}
+
 function pause(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
     timer.unref?.();
   });
+}
+
+/** Валидный last_refresh_time страницы: непустой, конечный и не позже момента проверки. */
+function offerRefreshMs(offer: RawOlxListing, now: number): number | null {
+  return validRefreshedAt(offer.refreshedAt, now);
+}
+
+function pageOldestRefresh(offers: readonly RawOlxListing[], now: number): number | null {
+  let oldest: number | null = null;
+  for (const offer of offers) {
+    const t = offerRefreshMs(offer, now);
+    if (t != null && (oldest === null || t < oldest)) oldest = t;
+  }
+  return oldest;
+}
+
+function pageNewestRefresh(offers: readonly RawOlxListing[], now: number): number | null {
+  let newest: number | null = null;
+  for (const offer of offers) {
+    const t = offerRefreshMs(offer, now);
+    if (t != null && (newest === null || t > newest)) newest = t;
+  }
+  return newest;
+}
+
+/**
+ * Страница дошла до прежней границы прочитанного: её самая старая запись
+ * не новее границы. Страница без валидных last_refresh_time считается дошедшей.
+ */
+function pageReached(offers: readonly RawOlxListing[], frontier: number, now: number): boolean {
+  const oldest = pageOldestRefresh(offers, now);
+  return oldest === null || oldest <= frontier;
 }
 
 export interface QueryWatchTarget {
@@ -232,6 +303,16 @@ export interface QueryWatchCheckOptions {
   maxDeepPages?: number;
   /** Момент (epoch ms), после которого новые страницы уже не запрашиваются. */
   deadline?: number;
+  /**
+   * Граница last_refresh_time (ms), до которой выдача уже прочитана.
+   * Если самая старая запись первой страницы новее границы, страница переполнилась.
+   */
+  frontier?: number | null;
+  /**
+   * Сколько дополнительных страниц максимум дочитать при переполнении первой страницы
+   * (0 — не добирать; граница тогда не сдвигается, чтобы добор повторился позже).
+   */
+  overflowPages?: number;
 }
 
 export interface QueryWatchCheckResult {
@@ -247,6 +328,8 @@ export interface QueryWatchCheckResult {
   retryAfterMs: number | null;
   complete: boolean;
   nextOffset?: number;
+  /** Актуальная граница прочитанного last_refresh_time (null — определить не удалось). */
+  frontier: number | null;
 }
 
 /** Одна проверка одного query-поиска: запрос к OLX → локальный матчинг → дедупликация → сохранение/алерты. */
@@ -257,6 +340,10 @@ export async function checkQueryWatchlist(
   opts: QueryWatchCheckOptions = {}
 ): Promise<QueryWatchCheckResult> {
   const now = opts.now ?? Date.now();
+  const initialFrontier =
+    typeof opts.frontier === "number" && Number.isFinite(opts.frontier) && opts.frontier > 0
+      ? opts.frontier
+      : null;
   const base = {
     watchlistId: target.id,
     query: target.query,
@@ -264,7 +351,8 @@ export async function checkQueryWatchlist(
     relevant: 0,
     inserted: 0,
     matched: 0,
-    complete: false
+    complete: false,
+    frontier: initialFrontier
   };
   try {
     const catalogQuery = catalogSearchText(target.parsed);
@@ -272,11 +360,97 @@ export async function checkQueryWatchlist(
     const fetchOpts = { signal: opts.signal, catalogPhone: Boolean(catalogQuery) };
     const head = await adapter.fetchQueryListings(query, now, fetchOpts);
     const offers = [...head.offers];
-    const headIds = new Set(head.offers.map(offer => offer.externalId));
-    const seenIds = new Set(headIds);
+    // В очередь попадают новые лоты только с первой страницы и со страниц добора
+    // при переполнении; обычные глубокие страницы уведомления не ставят.
+    const notifyIds = new Set(head.offers.map((offer) => offer.externalId));
+    const seenIds = new Set(notifyIds);
     let fetched = head.organicCount;
     let nextOffset: number | undefined;
     let pageError: { cause: unknown } | undefined;
+
+    // Граница прочитанного (frontier): если первая страница вся новее прежней границы,
+    // с прошлого прохода пришло больше страницы объявлений. Дочитываем следующие страницы
+    // (до 3), пока не дойдём до границы, чтобы не пропустить вытесненные с первой страницы лоты.
+    let frontier: number | null = initialFrontier;
+    let frontierNote = "";
+    let overflowBlocked: OlxBlockedError | null = null;
+    let newestRefresh = pageNewestRefresh(head.offers, now);
+    const oldestHead = pageOldestRefresh(head.offers, now);
+    const headOverflowed =
+      initialFrontier !== null &&
+      head.offers.length > 0 &&
+      oldestHead !== null &&
+      oldestHead > initialFrontier;
+    const overflowMax = Math.min(
+      QUERY_WATCH_FRONTIER_MAX_BACKFILL_PAGES,
+      Math.max(0, Math.floor(opts.overflowPages ?? 0))
+    );
+    if (headOverflowed && overflowMax > 0) {
+      let reached = false;
+      let stoppedEarly = false;
+      let overflowError: { cause: unknown } | undefined;
+      let offset = adapter.pageSize;
+      for (let i = 0; i < overflowMax; i++) {
+        if (i > 0) {
+          await pause(DEEP_PAGE_PAUSE_MS);
+          if (opts.signal?.aborted) break;
+        }
+        if (opts.signal?.aborted) break;
+        if (opts.deadline != null && Date.now() >= opts.deadline) {
+          stoppedEarly = true;
+          break;
+        }
+        try {
+          const page = await adapter.fetchQueryListings(query, now, { ...fetchOpts, offset });
+          fetched += page.organicCount;
+          for (const offer of page.offers) {
+            notifyIds.add(offer.externalId);
+            if (seenIds.has(offer.externalId)) continue;
+            seenIds.add(offer.externalId);
+            offers.push(offer);
+          }
+          const pageNewest = pageNewestRefresh(page.offers, now);
+          if (pageNewest != null && (newestRefresh === null || pageNewest > newestRefresh)) {
+            newestRefresh = pageNewest;
+          }
+          offset += adapter.pageSize;
+          if (page.organicCount === 0 || page.offers.length === 0 || pageReached(page.offers, initialFrontier, now)) {
+            reached = true;
+            break;
+          }
+        } catch (cause) {
+          overflowError = { cause };
+          if (cause instanceof OlxBlockedError) overflowBlocked = cause;
+          break;
+        }
+      }
+      if (!opts.signal?.aborted) {
+        if (overflowError || stoppedEarly) {
+          // Граница остаётся прежней: следующий проход снова закроет тот же разрыв.
+          frontier = initialFrontier;
+          if (overflowBlocked) {
+            frontierNote = "";
+          } else if (overflowError) {
+            frontierNote = `; добор после переполнения не удался: ${String(overflowError.cause)}`;
+          } else {
+            frontierNote = "; добор после переполнения отложен по времени";
+          }
+        } else {
+          frontier =
+            newestRefresh !== null && newestRefresh > initialFrontier ? newestRefresh : initialFrontier;
+          if (!reached) {
+            // Даже если 3 страниц не хватило, границу двигаем на самое новое прочитанное,
+            // чтобы не перечитывать тот же разрыв бесконечно; хвост доберёт глубокий обход.
+            frontierNote = `; граница не достигнута за ${overflowMax} стр.`;
+          }
+        }
+      }
+    } else if (!headOverflowed) {
+      if (initialFrontier === null) frontier = newestRefresh;
+      else if (newestRefresh !== null && newestRefresh > initialFrontier) frontier = newestRefresh;
+    }
+    // Если первая страница переполнилась, а добор в этом проходе не разрешён (overflowPages = 0),
+    // граница не сдвигается: следующий лёгкий проход дочитает вытесненные лоты.
     // Ссылку `links.next` OLX может не прислать даже на неполной странице; заполненная
     // страница считается признаком продолжения, а лишний запрос пустой страницы безвреден.
     const hasNext = (batch: typeof head) => batch.hasNextPage === true || batch.organicCount >= adapter.pageSize;
@@ -371,26 +545,55 @@ export async function checkQueryWatchlist(
       }
       const existing = existsStmt.get(offer.externalId) as { id: string } | undefined;
       if (existing) {
-        const row = getListingRow(db, existing.id);
+        const shouldNotify = opts.queue === true && notifyIds.has(offer.externalId);
+        let row = getListingRow(db, existing.id);
         if (!row) continue;
         if (catalogQuery && row.phone_processed_at == null) {
-          const hits = enrichGenericPhoneListing(db, row, offer, now, false, target.id);
+          const hits = enrichGenericPhoneListing(db, row, offer, now, shouldNotify, target.id);
           if (hits > 0) {
             matched += hits;
             continue;
           }
+          row = getListingRow(db, existing.id) ?? row;
         }
         let hits: number[] = [];
         withTransaction(db, () => {
-          if (row.discovery_kind === "query" && row.phone_processed_at == null &&
-              model && (comps.length || row.market_estimate == null)) {
-            const valuation = valueQueryOffer(offer, model, comps, row.latency_ms);
-            updateListingValuation(db, row.id, offer.price, valuation);
+          const current = getListingRow(db, existing.id) ?? row;
+          if (current.discovery_kind === "query" && current.phone_processed_at == null &&
+              model && (comps.length || current.market_estimate == null)) {
+            const valuation = valueQueryOffer(offer, model, comps, current.latency_ms);
+            const oldPrice = current.price;
+            updateListingValuation(db, current.id, offer.price, valuation);
             db.prepare("UPDATE listings SET model_key = ?, model_name = ? WHERE id = ?")
-              .run(model.key, model.name, row.id);
+              .run(model.key, model.name, current.id);
+            if (offer.price !== oldPrice) {
+              recordListingPriceChange(db, current.id, oldPrice, offer.price, now);
+              if (offer.price < oldPrice && shouldNotify) {
+                notifyPriceDrop(
+                  db,
+                  {
+                    id: current.id,
+                    title: offer.title,
+                    price: offer.price,
+                    city: offer.city,
+                    discountPct: valuation.discountPct,
+                    verdict: valuation.verdict,
+                    score: valuation.score,
+                    url: offer.url,
+                    source: "olx"
+                  },
+                  oldPrice,
+                  now
+                );
+              }
+            }
+          } else if (offer.price !== current.price) {
+            applyListingPrice(db, current, offer.price, now, { queue: shouldNotify });
           }
+          // Матчеру нужен уже обновлённый лот (цена/модель), а не снимок до записи.
+          const updated = getListingRow(db, existing.id) ?? current;
           // Существующему объявлению — только in-app алерт новому поиску, без Telegram.
-          hits = matchAndAlert(db, rowMatchable(row), now, { watchlistId: target.id, queue: false });
+          hits = matchAndAlert(db, rowMatchable(updated), now, { watchlistId: target.id, queue: false });
         });
         if (hits.includes(target.id)) matched++;
         continue;
@@ -402,15 +605,21 @@ export async function checkQueryWatchlist(
       const latencyMs = Math.max(0, now - offer.postedAt);
       const valuation = valueQueryOffer(offer, model, comps, latencyMs);
       const res = insertQueryOffer(db, offer, now, model, valuation, {
-        queue: opts.queue === true && headIds.has(offer.externalId) &&
+        queue: opts.queue === true && notifyIds.has(offer.externalId) &&
           (!catalogQuery || latencyMs <= adapter.freshnessHours * 3600_000)
       });
       inserted++;
       if (res.hits.includes(target.id)) matched++;
     }
 
-    const blocked = pageError?.cause instanceof OlxBlockedError ? pageError.cause : null;
+    const blocked =
+      pageError?.cause instanceof OlxBlockedError ? pageError.cause : overflowBlocked;
     const summary = `OLX-запрос «${target.query}»: просмотрено ${fetched}, релевантных ${relevant.length}, новых ${inserted}, совпадений ${matched}`;
+    const suffix = pageError
+      ? `; следующая страница: ${String(pageError.cause)}`
+      : overflowBlocked
+        ? `; добор после переполнения: ${overflowBlocked.message}`
+        : frontierNote;
     return {
       ...base,
       status: blocked ? "blocked" : pageError ? "error" : "ok",
@@ -420,8 +629,9 @@ export async function checkQueryWatchlist(
       matched,
       complete: !pageError && nextOffset === undefined,
       nextOffset,
+      frontier,
       retryAfterMs: blocked?.retryAfterMs ?? null,
-      note: pageError ? `${summary}; следующая страница: ${String(pageError.cause)}` : summary
+      note: `${summary}${suffix}`
     };
   } catch (err) {
     if (opts.signal?.aborted) {
@@ -448,6 +658,10 @@ export interface QueryWatchBatchOptions {
   scanPages?: number;
   /** Момент (epoch ms), после которого не начинать новые страницы (для ограниченной проверки при создании). */
   deadline?: number;
+  /** Границы прочитанного last_refresh_time по поискам (для добора при переполнении первой страницы). */
+  frontiers?: ReadonlyMap<number, number>;
+  /** Сколько дополнительных страниц дочитывать при переполнении первой страницы (0 — не добирать). */
+  overflowPages?: number;
   includeCatalog?: boolean;
 }
 
@@ -498,7 +712,9 @@ export async function checkQueryWatchlists(
       queue: backfill?.has(target.id) ? false : opts.queue,
       deepOffset,
       maxDeepPages: scanPages > 0 ? scanPages : undefined,
-      deadline: opts.deadline
+      deadline: opts.deadline,
+      frontier: opts.frontiers?.get(target.id),
+      overflowPages: opts.overflowPages
     });
     results.push(res);
     fetched += res.fetched;
@@ -567,13 +783,32 @@ export async function checkQueryWatchlists(
 export interface QueryWatchLoopHandle {
   start: () => void;
   stop: () => void;
+  /** Разбудить цикл: пересчитать режим и сделать проход вне очереди (например, после переключения fast-режима). */
+  wake: () => void;
   whenIdle: () => Promise<void>;
+}
+
+export interface QueryWatchLoopOptions {
+  /** Текущее состояние fast-режима (читается на каждом проходе). */
+  isFastMode?: () => boolean;
+  /** Интервал лёгкого прохода в fast-режиме (только первая страница), мс. */
+  fastIntervalMs?: number;
+  /** Интервал полного глубокого обхода в fast-режиме, мс. */
+  fastFullScanMs?: number;
+  now?: () => number;
 }
 
 /**
  * Последовательный цикл проверки query-поисков: стартовый добор выполняется тихо
  * (queue:false) отдельно для каждого поиска, который ещё не завершил первый успешный
  * проход; новые и уже догруженные поиски идут в плановом режиме (queue:true).
+ * В fast-режиме лёгкий проход (первая страница) идёт чаще, а полный глубокий обход
+ * с курсорами — реже (по умолчанию раз в 10 минут); стартовый добор всегда глубокий.
+ * Лёгкие проходы хранят для каждого поиска границу прочитанного last_refresh_time (frontier):
+ * если первая страница целиком новее границы (за интервал пришло больше страницы лотов
+ * или OLX отдал накопленный батч), дочитываются следующие страницы (до 3) до границы,
+ * а новые лоты с них тоже ставятся в очередь уведомлений. Ошибка дополнительной страницы
+ * не сдвигает границу — следующий лёгкий проход повторит добор.
  * При блокировке/ошибке — локальный экспоненциальный backoff (до 15 минут),
  * а Retry-After от OLX учитывается как минимальная пауза (может быть длиннее 15 минут).
  * Без параллельных проходов.
@@ -582,20 +817,40 @@ export function createQueryWatchLoop(
   db: Db,
   adapter: OlxKzAdapter,
   intervalMs: number,
-  log: (message: string) => void
+  log: (message: string) => void,
+  opts: QueryWatchLoopOptions = {}
 ): QueryWatchLoopHandle {
   const baseInterval = Math.max(
     100,
     Math.round(Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : QUERY_WATCH_DEFAULT_INTERVAL_MS)
   );
+  const rawFastInterval = opts.fastIntervalMs ?? 15_000;
+  const fastInterval = Math.max(
+    100,
+    Math.round(Number.isFinite(rawFastInterval) && rawFastInterval > 0 ? rawFastInterval : 15_000)
+  );
+  const rawFastFull = opts.fastFullScanMs ?? 10 * 60_000;
+  const fastFullScanMs = Math.max(
+    fastInterval,
+    Math.round(Number.isFinite(rawFastFull) && rawFastFull > 0 ? rawFastFull : 10 * 60_000)
+  );
+  const isFastMode = opts.isFastMode ?? (() => false);
+  const clock = opts.now ?? (() => Date.now());
   let stopRequested = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let abort: AbortController | null = null;
   let inFlight: Promise<void> | null = null;
   let failures = 0;
+  let wakeRequested = false;
+  // Момент последнего успешного глубокого прохода в fast-режиме.
+  let lastDeepAt: number | null = null;
   // Поиски, ещё не завершившие стартовый тихий добор. Снимок берётся на первом проходе,
   // чтобы созданные позже поиски сразу работали в плановом режиме (queue:true).
   let pendingBackfill: Set<number> | null = null;
+  // Граница прочитанного last_refresh_time по каждому поиску (загружается из БД,
+  // чтобы перезапуск не терял frontier). Нужна лёгким проходам, чтобы заметить
+  // переполнение первой страницы и дочитать хвост.
+  const frontiers = loadQueryFrontiers(db);
 
   const schedule = (delay: number): void => {
     if (stopRequested) return;
@@ -612,6 +867,12 @@ export function createQueryWatchLoop(
     if (pendingBackfill === null) {
       pendingBackfill = new Set(getActiveQueryWatchlists(db, undefined, true).map((t) => t.id));
     }
+    const fastMode = isFastMode();
+    const deepPass =
+      !fastMode ||
+      lastDeepAt === null ||
+      pendingBackfill.size > 0 ||
+      clock() - lastDeepAt >= fastFullScanMs;
     const backfillSnapshot = new Set(pendingBackfill);
     const hadBackfill = backfillSnapshot.size > 0;
     // Курсоры глубокого обхода читаем из БД на каждом проходе: их может обновить
@@ -625,7 +886,11 @@ export function createQueryWatchLoop(
         queue: true,
         backfillWatchlistIds: backfillSnapshot,
         deepOffsets,
-        scanPages: QUERY_WATCH_DEEP_PAGES_PER_PASS,
+        scanPages: deepPass ? QUERY_WATCH_DEEP_PAGES_PER_PASS : 0,
+        frontiers,
+        // Добор при переполнении первой страницы — только в лёгких проходах:
+        // полный глубокий обход и так читает дальше по своим курсорам.
+        overflowPages: deepPass ? 0 : QUERY_WATCH_FRONTIER_MAX_BACKFILL_PAGES,
         includeCatalog: true
       });
     } catch (err) {
@@ -637,10 +902,14 @@ export function createQueryWatchLoop(
       // Успешный поиск завершает свой стартовый добор даже внутри частично упавшего прохода.
       for (const result of res.results) {
         if (result.status === "ok") pendingBackfill.delete(result.watchlistId);
+        if (result.frontier != null) frontiers.set(result.watchlistId, result.frontier);
+        else frontiers.delete(result.watchlistId);
+        // Лёгкий fast-проход не трогает курсоры глубокого обхода.
+        if (!deepPass) continue;
         if (result.nextOffset !== undefined) deepOffsets.set(result.watchlistId, result.nextOffset);
         else if (result.complete) deepOffsets.delete(result.watchlistId);
       }
-      // Выключенные/удалённые во время прохода поиски не держим в очереди добора.
+      // Выключенные/удалённые во время прохода поиски не держим в очереди добора и границах.
       const activeIds = new Set(getActiveQueryWatchlists(db, undefined, true).map((t) => t.id));
       for (const id of deepOffsets.keys()) {
         if (!activeIds.has(id)) deepOffsets.delete(id);
@@ -648,27 +917,42 @@ export function createQueryWatchLoop(
       for (const id of [...pendingBackfill]) {
         if (!activeIds.has(id)) pendingBackfill.delete(id);
       }
-      saveQueryDeepOffsets(db, deepOffsets);
+      for (const id of [...frontiers.keys()]) {
+        if (!activeIds.has(id)) frontiers.delete(id);
+      }
+      saveQueryFrontiers(db, frontiers);
+      if (deepPass) saveQueryDeepOffsets(db, deepOffsets);
     }
 
     if (res && res.status === "ok") {
       const recovered = failures > 0;
       failures = 0;
+      if (deepPass) lastDeepAt = clock();
       const remaining = pendingBackfill.size;
       const mode = hadBackfill
         ? remaining > 0
           ? `добор без уведомлений, осталось поисков: ${remaining}`
           : "добор без уведомлений завершён"
-        : "плановая проверка";
+        : fastMode
+          ? deepPass
+            ? "полный обход (fast)"
+            : "быстрый проход (fast)"
+          : "плановая проверка";
       if (res.checked > 0 && (hadBackfill || recovered || res.inserted > 0 || res.matched > 0)) {
         log(`[sweep] Поиски по запросу (${mode}): ${res.note}`);
       }
-      schedule(baseInterval);
+      if (wakeRequested) {
+        wakeRequested = false;
+        schedule(0);
+      } else {
+        schedule(isFastMode() ? fastInterval : baseInterval);
+      }
       return;
     }
 
     failures += 1;
-    const localDelay = Math.min(QUERY_WATCH_MAX_BACKOFF_MS, baseInterval * 2 ** Math.min(failures, 4));
+    const activeBase = fastMode ? fastInterval : baseInterval;
+    const localDelay = Math.min(QUERY_WATCH_MAX_BACKOFF_MS, activeBase * 2 ** Math.min(failures, 4));
     const retryAfter = res?.status === "blocked" ? res.retryAfterMs : null;
     // Сначала ограничиваем только локальный бэкофф; серверный Retry-After — минимальная пауза.
     const delay = Math.min(
@@ -679,7 +963,12 @@ export function createQueryWatchLoop(
     log(
       `[sweep] Поиски по запросу (${res?.status ?? "error"}): ${note}. Следующая попытка через ${Math.round(delay / 1000)} с.`
     );
-    schedule(delay);
+    if (wakeRequested) {
+      wakeRequested = false;
+      schedule(0);
+    } else {
+      schedule(delay);
+    }
   };
 
   const startPass = (): void => {
@@ -707,6 +996,18 @@ export function createQueryWatchLoop(
         timer = null;
       }
       abort?.abort();
+    },
+    wake: () => {
+      if (stopRequested) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      wakeRequested = true;
+      if (!inFlight) {
+        wakeRequested = false;
+        startPass();
+      }
     },
     whenIdle: async () => {
       const task = inFlight;

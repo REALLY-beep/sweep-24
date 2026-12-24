@@ -105,6 +105,31 @@ export function SettingsView() {
   const settings = data?.settings ?? null;
   const status = data?.status ?? null;
 
+  const fastMode = usePolling(api.fastMode, 5000, []);
+  const fastEnabled = fastMode.data?.enabled ?? false;
+  const [fastBusy, setFastBusy] = useState(false);
+  const [fastNote, setFastNote] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+
+  const toggleFastMode = async (next: boolean) => {
+    if (fastBusy || !fastMode.data) return;
+    setFastBusy(true);
+    setFastNote(null);
+    try {
+      const saved = await api.updateFastMode(next);
+      fastMode.setData(saved);
+      setFastNote({
+        type: "ok",
+        text: saved.enabled
+          ? "Fast-режим включён: в боевом режиме OLX.kz лента опрашивается каждые 12 с, текстовые поиски — коротким проходом каждые 15 с и полным обходом раз в 10 мин; очередь уведомлений проверяется каждые 2 с в любом режиме, включая демо."
+          : "Fast-режим выключен: обычные интервалы опроса OLX и отправки уведомлений."
+      });
+    } catch (err) {
+      setFastNote({ type: "err", text: err instanceof Error ? err.message : "Не удалось переключить fast-режим" });
+    } finally {
+      setFastBusy(false);
+    }
+  };
+
   const [form, setForm] = useState<FormState | null>(null);
   const [dirty, setDirty] = useState(false);
   const lastSyncedRef = useRef<string | null>(null);
@@ -251,6 +276,50 @@ export function SettingsView() {
           : "Канал активен";
   const channelTone: "ink" | "red" | "dim" = activeChannel ? (status && status.failed24h > 0 ? "red" : "ink") : "dim";
 
+  const fastPanel = (
+    <section className="panel setpanel" aria-labelledby="set-fast-title">
+      <Screw className="panel__screw panel__screw--tl" />
+      <Screw className="panel__screw panel__screw--tr" />
+      <Screw className="panel__screw panel__screw--bl" />
+      <Screw className="panel__screw panel__screw--br" />
+      <div className="panel__head">
+        <div>
+          <span className="mono-label">СЕКЦИЯ 04.4 / СКОРОСТЬ</span>
+          <h2 id="set-fast-title" className="panel__title">
+            Fast-режим
+          </h2>
+        </div>
+        <Toggle
+          checked={fastEnabled}
+          onChange={(next) => void toggleFastMode(next)}
+          label="Fast-режим"
+          onText="БЫСТРО"
+          offText="ОБЫЧНО"
+          disabled={fastBusy || !fastMode.data}
+          ariaLabel="Включить или выключить fast-режим"
+        />
+      </div>
+      <p className="setfield__hint">
+        Ускоряет обнаружение и отправку. В боевом режиме OLX.kz телефонная лента опрашивается каждые 12 с вместо 25 с
+        (телефоны), текстовые поиски — первая страница каждые 15 с плюс полный глубокий обход раз в 10 мин (обычно один
+        проход раз в 5 мин). Очередь Telegram в любом режиме, включая демо, проверяется каждые 2 с вместо 30 с; в демо
+        интервалы ленты и текстовых поисков не меняются. Пауза Retry-After, бэкофф при 403/429 и дедупликация
+        сохраняются. Настройка общая для пульта и переключается на лету.
+      </p>
+      {fastMode.error && (
+        <p className="setfield__hint" role="alert">
+          Не удалось получить состояние fast-режима: {fastMode.error}
+        </p>
+      )}
+      {fastNote && (
+        <div className={cx("notice", fastNote.type === "ok" ? "notice--ok" : "notice--err")} role="status">
+          {fastNote.type === "ok" ? <Check size={15} aria-hidden="true" /> : <TriangleAlert size={15} aria-hidden="true" />}
+          <span>{fastNote.text}</span>
+        </div>
+      )}
+    </section>
+  );
+
   const transferPanel = (
     <section className="panel setpanel setpanel--transfer" aria-labelledby="set-transfer-title">
       <Screw className="panel__screw panel__screw--tl" />
@@ -388,6 +457,7 @@ export function SettingsView() {
 
               </section>
 
+              {fastPanel}
               {transferPanel}
             </div>
 
@@ -597,7 +667,10 @@ export function SettingsView() {
             </div>
           </div>
       ) : (
-        transferPanel
+        <>
+          {fastPanel}
+          {transferPanel}
+        </>
       )}
 
       {/* ── Настольное приложение: фон и автозапуск ── */}

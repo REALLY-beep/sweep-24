@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizePriceInput, priceParam } from "./priceFilter";
+import { normalizePriceInput, priceParam, priceRangeError } from "./priceFilter";
 
 describe("ценовые фильтры ленты", () => {
   it("оставляет только целые цифры и ограничивает длину серверным максимумом", () => {
@@ -20,5 +20,14 @@ describe("ценовые фильтры ленты", () => {
     expect(priceParam("150000")).toBe(150000);
     expect(priceParam("999999999999999")).toBe(999999999999999);
     expect(priceParam("999999999999999")!).toBeLessThan(1e15);
+  });
+
+  it("сообщает о перевёрнутом диапазоне цен только когда заданы обе границы", () => {
+    expect(priceRangeError("150000", "100000")).toContain("Минимальная цена больше максимальной");
+    expect(priceRangeError("150000", "150000")).toBeNull();
+    expect(priceRangeError("100000", "150000")).toBeNull();
+    expect(priceRangeError("150000", "")).toBeNull();
+    expect(priceRangeError("", "100000")).toBeNull();
+    expect(priceRangeError("abc", "100000")).toBeNull();
   });
 });

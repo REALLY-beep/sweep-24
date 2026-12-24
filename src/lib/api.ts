@@ -4,6 +4,7 @@ import type {
   CoverageDTO,
   CreateWatchlistResponse,
   DiagnosticsDTO,
+  FastModeDTO,
   ListingDetailDTO,
   ListingQuery,
   ListingsResponse,
@@ -193,6 +194,12 @@ export const api = {
   deleteWatchlist: (id: number) =>
     request<{ ok: true }>(`/watchlists/${id}`, {
       method: "DELETE"
+    }),
+  fastMode: (signal?: AbortSignal) => request<FastModeDTO>("/fast-mode", { signal }),
+  updateFastMode: (enabled: boolean) =>
+    request<FastModeDTO>("/fast-mode", {
+      method: "PATCH",
+      body: JSON.stringify({ enabled })
     }),
   notifications: (signal?: AbortSignal) => request<NotificationStateDTO>("/notifications", { signal }),
   updateNotificationSettings: (patch: NotificationSettingsPatch) =>

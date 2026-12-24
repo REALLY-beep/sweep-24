@@ -16,6 +16,16 @@ export type ConditionKey = "like_new" | "good" | "used" | "damaged";
 export type ListingStatus = "new" | "contacted" | "bought" | "declined";
 /** Источник замера перехвата: обычный категорийный опрос, первичный добор или произвольный query-поиск. */
 export type DiscoveryKind = "category" | "query" | "backfill";
+/** Вид записи истории цен: первый замер, снижение или рост. */
+export type PriceHistoryKind = "initial" | "drop" | "rise";
+
+export interface PriceHistoryPointDTO {
+  id: number;
+  price: number;
+  oldPrice: number | null;
+  observedAt: number;
+  kind: PriceHistoryKind;
+}
 
 export interface RiskFlagDTO {
   code: string;
@@ -30,6 +40,10 @@ export interface ListingDTO {
   title: string;
   description: string;
   price: number;
+  /** Предыдущая цена до последнего изменения; null — цена не менялась. */
+  previousPrice: number | null;
+  /** Момент последнего изменения цены (мс); null — цена не менялась. */
+  priceChangedAt: number | null;
   currency: string;
   city: string;
   district: string | null;
@@ -76,6 +90,8 @@ export interface ListingDTO {
 
 export interface ListingDetailDTO extends ListingDTO {
   valuation: Valuation | null;
+  /** История цены от новых замеров к старым (первый замер, снижения и роста). */
+  priceHistory: PriceHistoryPointDTO[];
   matchedWatchlists: { id: number; query: string; name: string }[];
 }
 
@@ -260,6 +276,11 @@ export interface DiagnosticsDTO {
   checks: DiagnosticCheckDTO[];
   /** Готовый текстовый отчёт для кнопки «Скопировать отчёт». */
   report: string;
+}
+
+export interface FastModeDTO {
+  /** Включён ли ускоренный режим сбора и отправки уведомлений. */
+  enabled: boolean;
 }
 
 export interface WebUpdateStatusDTO {

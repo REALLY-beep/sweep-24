@@ -22,6 +22,7 @@ import {
   patchNotificationSettings,
   sendTestNotification
 } from "./services/notifications";
+import { getFastModeState, setFastModeEnabled } from "./services/fastMode";
 import {
   MAX_WATCHLIST_QUERY_LENGTH,
   createWatchlist,
@@ -53,6 +54,8 @@ export interface AppOptions {
   secretCipher?: SecretCipher;
   telegramFetchImpl?: typeof fetch;
   onTelegramConfigChanged?: () => void | Promise<void>;
+  /** Вызывается после сохранения переключателя fast-режима (runtime будит циклы и диспетчер). */
+  onFastModeChanged?: () => void | Promise<void>;
   db: Db;
   mode: "demo" | "olx";
   /**
@@ -567,6 +570,24 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     }
     if (!updateWatchlist(db, id, patch, requestUserId(req, db))) return reply.code(404).send({ error: "Поиск не найден" });
     return { ok: true };
+  });
+
+  app.get("/api/fast-mode", async () => getFastModeState(db));
+
+  app.patch("/api/fast-mode", async (req, reply) => {
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const keys = Object.keys(req.body);
+    if (keys.length !== 1 || keys[0] !== "enabled") {
+      return reply.code(400).send({ error: "Ожидается только поле enabled (boolean)" });
+    }
+    if (typeof req.body.enabled !== "boolean") {
+      return reply.code(400).send({ error: "Поле enabled должно быть boolean" });
+    }
+    setFastModeEnabled(db, req.body.enabled);
+    await opts.onFastModeChanged?.();
+    return getFastModeState(db);
   });
 
   app.get("/api/notifications", async req => getNotificationState(db, mode, opts.now?.(), requestUserId(req, db)));

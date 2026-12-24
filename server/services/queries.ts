@@ -1,5 +1,5 @@
 import type { Db } from "../db";
-import { getListingRow, withTransaction, type ListingRow } from "../db";
+import { getListingPriceHistory, getListingRow, withTransaction, type ListingRow } from "../db";
 import type {
   AlertDTO,
   CoverageCityDTO,
@@ -11,6 +11,7 @@ import type {
   ListingStatus,
   ListingsResponse,
   ParsedQuery,
+  PriceHistoryPointDTO,
   StatsDTO,
   Verdict,
   WatchlistDTO
@@ -49,6 +50,8 @@ export function toListingDTO(row: ListingRow, valuation?: Valuation | null): Lis
     title: row.title,
     description: row.description,
     price: row.price,
+    previousPrice: row.previous_price ?? null,
+    priceChangedAt: row.price_changed_at ?? null,
     currency: row.currency,
     city: row.city,
     district: row.district,
@@ -144,7 +147,7 @@ export function searchListings(db: Db, params: SearchParams, userId?: string): L
   const favorite = personal ? "COALESCE(s.favorite, 0)" : "listings.favorite";
   const status = personal ? "COALESCE(s.status, 'new')" : "listings.status";
   const scopedAlerts = `FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
-    WHERE a.listing_id = listings.id AND w.user_id = ?`;
+    WHERE a.listing_id = listings.id AND w.user_id = ? AND w.active = 1`;
   const now = params.now ?? Date.now();
   const where: string[] = [];
   const args: (string | number)[] = [];
@@ -235,6 +238,12 @@ export function searchListings(db: Db, params: SearchParams, userId?: string): L
   const rows = db
     .prepare(
       `SELECT listings.*, (SELECT COUNT(*) ${scopedAlerts}) AS alert_count,
+              (SELECT h.old_price FROM listing_price_history h
+                 WHERE h.listing_id = listings.id AND h.old_price IS NOT NULL
+                 ORDER BY h.observed_at DESC, h.id DESC LIMIT 1) AS previous_price,
+              (SELECT h.observed_at FROM listing_price_history h
+                 WHERE h.listing_id = listings.id AND h.old_price IS NOT NULL
+                 ORDER BY h.observed_at DESC, h.id DESC LIMIT 1) AS price_changed_at,
               ${favorite} AS profile_favorite, ${status} AS profile_status
        FROM ${from} ${whereSql} ${orderSql} LIMIT ? OFFSET ?`
     )
@@ -263,12 +272,30 @@ export function getListingDetail(db: Db, id: string, userId?: string): ListingDe
   const matched = db
     .prepare(
       `SELECT w.id AS id, w.query AS query, w.name AS name FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
-       WHERE a.listing_id = ? AND w.user_id = ? ORDER BY a.created_at DESC`
+       WHERE a.listing_id = ? AND w.user_id = ? AND w.active = 1 ORDER BY a.created_at DESC`
     )
     .all(id, scope) as unknown as { id: number; query: string; name: string | null }[];
+  const history = getListingPriceHistory(db, id);
+  const latestChange = history[0] && history[0].kind !== "initial" ? history[0] : null;
+  const priceHistory: PriceHistoryPointDTO[] = history.map((h) => ({
+    id: h.id,
+    price: h.price,
+    oldPrice: h.old_price,
+    observedAt: h.observed_at,
+    kind: h.kind
+  }));
   return {
-    ...toListingDTO({ ...row, alert_count: matched.length }, valuation),
+    ...toListingDTO(
+      {
+        ...row,
+        alert_count: matched.length,
+        previous_price: latestChange?.old_price ?? null,
+        price_changed_at: latestChange ? latestChange.observed_at : null
+      },
+      valuation
+    ),
     valuation,
+    priceHistory,
     matchedWatchlists: matched.map((w) => ({ id: w.id, query: w.query, name: watchlistDisplayName(w.name, w.query) }))
   };
 }
@@ -327,7 +354,7 @@ export function getStats(db: Db, ingestMode: "demo" | "olx", now: number = Date.
 
   const listingsTotal = Number((db.prepare("SELECT COUNT(*) AS n FROM listings").get() as { n: number }).n);
   const alerts24h = Number(db.prepare(`SELECT COUNT(*) AS n FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
-    WHERE a.created_at >= ? AND w.user_id = ?`).get(since, scope)?.n);
+    WHERE a.created_at >= ? AND w.user_id = ? AND w.active = 1`).get(since, scope)?.n);
   const watchlistsActive = Number(db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE active = 1 AND user_id = ?").get(scope)?.n);
 
   // В статистику перехвата попадают только пригодные замеры: обычный категорийный опрос
@@ -409,7 +436,7 @@ export function getWatchlists(db: Db, userId?: string): WatchlistDTO[] {
     .prepare(
       `SELECT w.*,
               (SELECT MAX(created_at) FROM alerts a WHERE a.watchlist_id = w.id) AS last_match_at,
-              (SELECT COUNT(*) FROM alerts a JOIN listings l ON l.id = a.listing_id WHERE a.watchlist_id = w.id) AS current_matches
+              (SELECT COUNT(*) FROM alerts a JOIN listings l ON l.id = a.listing_id WHERE a.watchlist_id = w.id AND w.active = 1) AS current_matches
        FROM watchlists w WHERE w.user_id = ? ORDER BY w.active DESC, w.id DESC`
     )
     .all(resolveUserId(db, userId)) as unknown as {
@@ -634,6 +661,12 @@ export function getAlerts(db: Db, limit = 30, userId?: string): AlertDTO[] {
   const rows = db
     .prepare(
       `SELECT l.*, ar.alert_id AS alert_id, ar.listing_id AS alert_listing_id,
+              (SELECT h.old_price FROM listing_price_history h
+                 WHERE h.listing_id = l.id AND h.old_price IS NOT NULL
+                 ORDER BY h.observed_at DESC, h.id DESC LIMIT 1) AS previous_price,
+              (SELECT h.observed_at FROM listing_price_history h
+                 WHERE h.listing_id = l.id AND h.old_price IS NOT NULL
+                 ORDER BY h.observed_at DESC, h.id DESC LIMIT 1) AS price_changed_at,
               ar.watchlist_id AS alert_watchlist_id, ar.created_at AS alert_created_at,
               ar.query AS alert_query, ar.name AS alert_name,
               CASE WHEN ? = ? THEN l.favorite ELSE COALESCE(s.favorite, 0) END AS profile_favorite,
@@ -642,7 +675,7 @@ export function getAlerts(db: Db, limit = 30, userId?: string): AlertDTO[] {
          SELECT a.id AS alert_id, a.listing_id AS listing_id, a.watchlist_id AS watchlist_id,
                 a.created_at AS created_at, w.query AS query, w.name AS name
          FROM alerts a JOIN watchlists w ON w.id = a.watchlist_id
-         WHERE w.user_id = ?
+         WHERE w.user_id = ? AND w.active = 1
          ORDER BY a.created_at DESC, a.id DESC LIMIT ?
        ) ar
        JOIN listings l ON l.id = ar.listing_id

@@ -1,5 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { formatDurationMs } from "./format";
+import { formatDurationMs, formatPriceDropPct, priceDropPct } from "./format";
+
+describe("снижение цены", () => {
+  it("считает процент и метку только при снижении", () => {
+    expect(priceDropPct(150_000, 200_000)).toBe(25);
+    expect(formatPriceDropPct(150_000, 200_000)).toBe("−25.0%");
+    expect(formatPriceDropPct(133_333, 200_000)).toBe("−33.3%");
+    expect(formatPriceDropPct(200_000, 200_000)).toBeNull();
+    expect(formatPriceDropPct(210_000, 200_000)).toBeNull();
+    expect(formatPriceDropPct(150_000, null)).toBeNull();
+    expect(formatPriceDropPct(150_000, undefined)).toBeNull();
+    expect(formatPriceDropPct(Number.NaN, 200_000)).toBeNull();
+    expect(formatPriceDropPct(150_000, 0)).toBeNull();
+  });
+});
 
 describe("formatDurationMs", () => {
   it("показывает секунды, минуты, часы и дни, а для отсутствующего замера — прочерк", () => {

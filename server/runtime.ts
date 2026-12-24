@@ -20,6 +20,13 @@ import type { AccessStateDTO } from "../shared/capabilities";
 import { getAccessState, type AccessOptions } from "./services/capabilities";
 import { createNotificationDispatcher, type NotificationDispatcher } from "./services/notifications";
 import {
+  FAST_NOTIFICATION_POLL_MS,
+  FAST_OLX_POLL_MS,
+  FAST_QUERY_FULL_MS,
+  FAST_QUERY_POLL_MS,
+  isFastModeEnabled
+} from "./services/fastMode";
+import {
   QUERY_CREATE_SCAN_MAX_PAGES,
   QUERY_WATCH_DEFAULT_INTERVAL_MS,
   checkQueryWatchlists,
@@ -192,7 +199,15 @@ export function initializeOlxDatabase(db: Db): { removed: { listings: number; al
 interface OlxLoopHandle {
   start: () => void;
   stop: () => void;
+  wake: () => void;
   whenIdle: () => Promise<void>;
+}
+
+export interface OlxLoopOptions {
+  /** Текущее состояние fast-режима (читается после каждого прохода). */
+  isFastMode?: () => boolean;
+  /** Интервал опроса ленты в fast-режиме, мс (по умолчанию 12 000). */
+  fastPollMs?: number;
 }
 
 /**
@@ -201,20 +216,25 @@ interface OlxLoopHandle {
  * 403/429, до 5 минут для сетевых ошибок). Первый успешный опрос после каждого запуска
  * приложения запрашивает две страницы ленты (чтобы после паузы подхватить свежие лоты,
  * ушедшие глубже первой страницы), последующие — одну.
+ * В fast-режиме успешные проходы идут чаще (fastPollMs), не меняя логику добора и бэкоффа.
  */
 export function createOlxLoop(
   db: Db,
   adapter: OlxKzAdapter,
   pollMs: number,
   log: (message: string) => void,
-  pageDelayMs = 1200
+  pageDelayMs = 1200,
+  opts: OlxLoopOptions = {}
 ): OlxLoopHandle {
+  const fastPollMs = Math.max(100, Math.round(Number.isFinite(opts.fastPollMs) && (opts.fastPollMs ?? 0) > 0 ? opts.fastPollMs! : 12_000));
+  const isFastMode = opts.isFastMode ?? (() => false);
   let stopRequested = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let abort: AbortController | null = null;
   let inFlight: Promise<void> | null = null;
   let failures = 0;
   let hadSuccess = false;
+  let wakeRequested = false;
   // Двухстраничный добор выполняется один раз за запуск приложения, а не один раз за жизнь базы:
   // после долгой паузы свежие объявления могли уйти на вторую страницу ленты.
   let backfillDone = false;
@@ -246,7 +266,8 @@ export function createOlxLoop(
     }
     if (stopRequested) return;
 
-    let delay = pollMs;
+    const activePollMs = isFastMode() ? fastPollMs : pollMs;
+    let delay = activePollMs;
     if (res && res.status === "ok") {
       const recovered = failures > 0;
       failures = 0;
@@ -262,16 +283,21 @@ export function createOlxLoop(
       // Частичный обход мог что-то вставить — пригодится для журнала
       if (res && res.inserted > 0) hadSuccess = true;
       if (res && res.status === "blocked") {
-        const backoff = res.retryAfterMs != null ? Math.max(pollMs, res.retryAfterMs) : pollMs * 2 ** Math.min(failures, 5);
+        const backoff = res.retryAfterMs != null ? Math.max(activePollMs, res.retryAfterMs) : activePollMs * 2 ** Math.min(failures, 5);
         delay = Math.min(15 * 60_000, Math.round(backoff));
       } else {
-        delay = Math.min(5 * 60_000, Math.round(pollMs * 2 ** Math.min(failures, 5)));
+        delay = Math.min(5 * 60_000, Math.round(activePollMs * 2 ** Math.min(failures, 5)));
       }
       const note = res ? res.note : `сбой опроса: ${failure ?? "неизвестная ошибка"}`;
       const sentence = /[.!?…]$/.test(note) ? note : `${note}.`;
       log(`[sweep] OLX (${res ? res.status : "error"}): ${sentence} Следующая попытка через ${Math.round(delay / 1000)} с.`);
     }
-    schedule(delay);
+    if (wakeRequested) {
+      wakeRequested = false;
+      schedule(0);
+    } else {
+      schedule(delay);
+    }
   };
 
   const startPoll = (): void => {
@@ -297,6 +323,18 @@ export function createOlxLoop(
         timer = null;
       }
       abort?.abort();
+    },
+    wake: () => {
+      if (stopRequested) return;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      wakeRequested = true;
+      if (!inFlight) {
+        wakeRequested = false;
+        startPoll();
+      }
     },
     whenIdle: async () => {
       const task = inFlight;
@@ -394,19 +432,29 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   const olxAdapter = mode === "olx" ? new OlxKzAdapter({ fetchImpl: opts.fetchImpl }) : null;
 
   let bot: ReturnType<typeof createTelegramBot> | undefined;
+  let notifications: NotificationDispatcher | null = null;
+  let wakeLoops: (() => void) | null = null;
   let generation = 0;
+  const onFastModeChanged = () => {
+    // Пересчитываем интервалы на лету: будим циклы OLX и диспетчер без перезапуска ядра.
+    wakeLoops?.();
+    notifications?.wake();
+  };
   const restartBot = async () => {
     const current = ++generation;
     bot?.stop();
     await bot?.whenIdle();
     if (closed || current !== generation) return;
-    bot = createTelegramBot(db, { mode, log, secretCipher: opts.secretCipher, fetchImpl: opts.telegramFetchImpl });
+    bot = createTelegramBot(db, {
+      mode, log, secretCipher: opts.secretCipher, fetchImpl: opts.telegramFetchImpl, onFastModeChanged
+    });
     bot.start();
   };
   const app = buildApp({
     secretCipher: opts.secretCipher,
     telegramFetchImpl: opts.telegramFetchImpl,
     onTelegramConfigChanged: restartBot,
+    onFastModeChanged,
     db,
     mode,
     demoIngestAllowed,
@@ -471,7 +519,28 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   });
   const hasDist = Boolean(distDir) && fs.existsSync(path.join(distDir as string, "index.html"));
   if (hasDist && distDir) {
-    await app.register(fastifyStatic, { root: distDir, prefix: "/" });
+    await app.register(fastifyStatic, {
+      root: distDir,
+      prefix: "/",
+      // Хэшированные ассеты неизменны — кэшируем их надолго. index.html и SPA-fallback
+      // должны ревалидироваться, чтобы новая сборка подхватывалась сразу.
+      // cacheControl выключен, чтобы заголовок ниже не перезаписывался значением send.
+      cacheControl: false,
+      // Сжатые .br/.gz рядом с файлами готовит vite.config.ts: меньше трафика в туннеле.
+      preCompressed: true,
+      setHeaders(res, filePath) {
+        const relative = path.relative(distDir, filePath).split(path.sep).join("/");
+        res.setHeader("Vary", "Accept-Encoding");
+        if (relative.startsWith("assets/")) {
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        } else if (relative === "index.html" || relative.endsWith(".html")) {
+          res.setHeader("Cache-Control", "no-cache");
+        } else {
+          // theme-init.js, favicon.ico, console-shot.png — нехэшированные файлы.
+          res.setHeader("Cache-Control", "public, max-age=3600");
+        }
+      }
+    });
     app.setNotFoundHandler((req, reply) => {
       if (req.url.startsWith("/api/")) {
         return reply.code(404).send({ error: "Метод API не найден" });
@@ -530,10 +599,25 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     let loop: OlxLoopHandle | null = null;
     let queryLoop: QueryWatchLoopHandle | null = null;
     ingestStart = () => {
-      loop = createOlxLoop(db, adapter, pollMs, log);
-      queryLoop = createQueryWatchLoop(db, adapter, queryPollMs, log);
+      const isFastMode = () => isFastModeEnabled(db);
+      loop = createOlxLoop(db, adapter, pollMs, log, 1200, {
+        isFastMode,
+        fastPollMs: FAST_OLX_POLL_MS
+      });
+      queryLoop = createQueryWatchLoop(db, adapter, queryPollMs, log, {
+        isFastMode,
+        fastIntervalMs: FAST_QUERY_POLL_MS,
+        fastFullScanMs: FAST_QUERY_FULL_MS
+      });
+      wakeLoops = () => {
+        loop?.wake();
+        queryLoop?.wake();
+      };
+      const fastNote = isFastMode()
+        ? `; fast-режим: лента каждые ${Math.round(FAST_OLX_POLL_MS / 1000)} с, первый проход поисков каждые ${Math.round(FAST_QUERY_POLL_MS / 1000)} с, полный обход раз в ${Math.round(FAST_QUERY_FULL_MS / 60_000)} мин`
+        : "";
       log(
-        `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч; целевые поиски — каждые ${Math.round(queryPollMs / 1000)} с`
+        `[sweep] режим OLX: реальные объявления OLX.kz (JSON API), опрос каждые ${Math.round(pollMs / 1000)} с, свежесть до ${adapter.freshnessHours} ч; целевые поиски — каждые ${Math.round(queryPollMs / 1000)} с${fastNote}`
       );
       loop.start();
       queryLoop.start();
@@ -566,8 +650,6 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     ingestStop?.();
     if (ingestSettle) await ingestSettle();
   };
-
-  let notifications: NotificationDispatcher | null = null;
 
   const close = async () => {
     if (closed) return;
@@ -609,7 +691,14 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   }
   // Очередь уведомлений живёт отдельно от ingest: она дочитывает накопленные
   // сигналы даже после остановки сбора, но останавливается до закрытия базы.
-  notifications = createNotificationDispatcher(db, { mode, log, secretCipher: opts.secretCipher, fetchImpl: opts.telegramFetchImpl });
+  notifications = createNotificationDispatcher(db, {
+    mode,
+    log,
+    secretCipher: opts.secretCipher,
+    fetchImpl: opts.telegramFetchImpl,
+    isFastMode: () => isFastModeEnabled(db),
+    fastIntervalMs: FAST_NOTIFICATION_POLL_MS
+  });
   notifications.start();
   log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
 
