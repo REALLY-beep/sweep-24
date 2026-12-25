@@ -5,6 +5,24 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] — 2026-12-25
+
+### Fixed
+
+- **Personal bot connection restored:** Settings once again connects a personal Telegram bot created in @BotFather (`/newbot`) through the token wizard, one-time sign-in link, waiting/expiry states and «Проверить связь». The autonomous @sweep24_kz_bot is no longer advertised as a working bot without a server and token. A rejected token (`401`) or an undecryptable stored token now shows a clear alert with «Заменить токен» and «Удалить бота с этого ПК»; the bottom action is also renamed to «Удалить бота с этого ПК».
+- **Manual sync server removed from Settings:** «Настройки» no longer renders `SyncConnect` (sync-server address and device-name fields are gone); the legacy device-sync backend and routes remain for devices linked in 0.9.0. The Telegram panel stays visible while notification settings load or fail and when the Telegram status is missing, showing a neutral channel label instead of hiding the panel.
+- **Mini App on the console's public HTTPS address:** a connected personal bot shows a «Mini App на телефоне» block with a public HTTPS address field, saved/cleared through `/api/telegram/mini-app`. When the console itself is opened over public HTTPS, `window.location.origin` is filled automatically; localhost, loopback, `.local`, `0.0.0.0` and private networks (`10.*`, `127.*`, `192.168.*`, `169.254.*`, `172.16–31.*`) are rejected, and a saved address takes priority. The bot shows the shared «App» menu button and `/app`, opens the console inside Telegram, and the Mini App reads/writes the same SQLite database as the PC console — searches, favorites, statuses, price history and notification rules match without a separate sync server. Bot administration is hidden inside the Mini App.
+
+### Changed
+
+- **Settings layout and wording:** panels stack in the order Telegram → «Когда и как присылать» → Fast mode → «Перенос данных» (and keep that order on narrow screens); Telegram no longer waits for notification data to render. «Перенос данных» now explains that the local PC database and Mini App are shared while the JSON file is for backup or moving to another console.
+- **Bot and documentation:** bot `/app` and `/devices` help texts no longer point to a manual server address; READMEs, console manual, landing FAQ, comparison docs, contributor/agent notes and CHANGELOG describe the personal bot, public-HTTPS Mini App and shared database model.
+- Version bumped to 0.9.1 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.9.1-win32-x64.zip`.
+
+### Tests
+
+- Added `src/pages/console/SettingsView.test.ts` (10) for panel resilience/order, absent sync-server fields and Mini App hiding; rewrote `src/components/TelegramConnect.test.ts` (17) and extended `src/components/DataTransfer.test.ts` (16) and `src/lib/telegramFeedback.test.ts` (15) for the personal-bot wizard, 401/decrypt actions, public-HTTPS origin handling, Mini App block and shared-database wording. The suite is now **575 tests in 44 files**.
+
 ## [0.9.0] — 2026-12-25
 
 ### Added

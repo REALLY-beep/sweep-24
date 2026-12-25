@@ -4750,6 +4750,44 @@
   font: 600 12px var(--font-mono);
 }
 .tg-remove { justify-self: start; color: var(--error-text); text-decoration: underline; }
+.tg-connect__alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--red);
+  border-radius: var(--radius);
+  background: var(--red-tint-6);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.tg-connect__alert > svg { flex: none; margin-top: 2px; color: var(--error-text); }
+.tg-connect__alert-body { display: grid; gap: 8px; min-width: 0; }
+.tg-connect__alert-body p { margin: 0; color: var(--error-text); }
+.tg-connect__mini {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line-faint);
+  border-radius: var(--radius);
+  background: var(--paper);
+}
+.tg-connect__mini > strong {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  line-height: 1.3;
+}
+.tg-connect__confirm {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--ink);
+  border-radius: var(--radius);
+  background: var(--panel-hi);
+}
+.tg-connect__confirm .setactions { margin-top: 0; }
+.tg-connect .notice { width: 100%; margin-top: 0; }
 .sync-connect {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

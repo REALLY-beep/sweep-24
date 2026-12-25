@@ -144,16 +144,22 @@ describe("DataTransfer: отображение", () => {
     expect(html).toContain('accept=".json,application/json"');
     expect(html).toContain("sweep-transfer-v1.json");
     expect(html).toContain("1 МиБ");
+    expect(html).toContain("Локальная база ПК и Mini App общие");
+    expect(html).not.toContain("отдельные — обмен только через файл");
     expect(html).not.toContain("Подтвердить импорт");
   });
 
-  it("SettingsView показывает «Перенос данных» и переключатель Fast-режима даже без настроенного Telegram", () => {
+  it("SettingsView показывает Telegram, «Перенос данных» и переключатель Fast-режима даже без загруженных уведомлений", () => {
     const html = renderToStaticMarkup(createElement(SettingsView));
+    expect(html).toContain("Telegram и очередь");
+    expect(html).toContain("Личный бот в Telegram");
     expect(html).toContain("Перенос данных");
     expect(html).toContain("Скачать файл");
     expect(html).toContain("Выбрать файл");
     expect(html).toContain("Fast-режим");
     expect(html).toContain('aria-label="Включить или выключить fast-режим"');
+    expect(html).not.toContain("Синхронизация с Telegram");
+    expect(html).not.toContain("Привязать устройство");
   });
 
   it("в Mini App сохраняет импорт для текущего профиля и скрывает экспорт", () => {

@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { BellRing, Check, Monitor, RefreshCw, Save, TriangleAlert } from "lucide-react";
 import { useOutletContext } from "react-router-dom";
 import { TelegramConnect } from "../../components/TelegramConnect";
-import { SyncConnect } from "../../components/SyncConnect";
 import { DataTransfer } from "../../components/DataTransfer";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import {
@@ -131,7 +130,7 @@ export function SettingsView() {
     }
   };
 
-  const [form, setForm] = useState<FormState | null>(null);
+  const [form, setForm] = useState<FormState | null>(() => (settings ? toForm(settings) : null));
   const [dirty, setDirty] = useState(false);
   const lastSyncedRef = useRef<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -381,11 +380,11 @@ export function SettingsView() {
         </div>
       )}
 
-      {data && status && form && settings ? (
-          <div className="settings__grid">
-            <div className="settings__col">
-              {/* ── Состояние канала ── */}
-              <section className="panel setpanel" aria-labelledby="set-channel-title">
+      <div className="settings__grid">
+        <div className="settings__col">
+          {/* ── Состояние канала ── */}
+          {(connection || telegram.error) && (
+            <section className="panel setpanel" aria-labelledby="set-channel-title">
               <Screw className="panel__screw panel__screw--tl" />
               <Screw className="panel__screw panel__screw--tr" />
               <Screw className="panel__screw panel__screw--bl" />
@@ -403,77 +402,59 @@ export function SettingsView() {
               </div>
 
               <div className="setstatus" role="status">
-                <Led tone={channelTone} pulse={activeChannel && !status.quietNow} />
+                <Led tone={channelTone} pulse={activeChannel && !status?.quietNow} />
                 <span className="setstatus__text">{channelLabel}</span>
-                {status.lastError && <span className="setstatus__err">Последняя ошибка: {status.lastError}</span>}
+                {status?.lastError && <span className="setstatus__err">Последняя ошибка: {status.lastError}</span>}
               </div>
 
-              {demo && !status.configured && (
+              {demo && status && !status.configured && (
                 <p className="setfield__hint">В демо-режиме отправка сообщений в Telegram по умолчанию отключена.</p>
               )}
-              {connection?.configured && connection.linked && status.configured && !settings.enabled && (
+              {connection?.configured && connection.linked && status?.configured && settings && !settings.enabled && (
                 <p className="setfield__hint">Бот подключён. Чтобы получать объявления, включите «Внешние уведомления» в разделе «Когда и как присылать» и сохраните изменения.</p>
               )}
               {telegram.error && <p role="alert" className="setfield__hint">{telegram.error}</p>}
-              {!mini && connection && <TelegramConnect
-                status={connection}
-                refresh={telegram.refresh}
-                dirty={dirty || saving}
-                onImport={() => {
-                  setSaveNote(null);
-                  notifications.refresh();
-                }}
-              />}
-              {!mini && (
-                <SyncConnect
-                  onSynced={() => {
-                    notifications.refresh();
-                    watchlists.refresh();
-                    stats.refresh();
-                    coverage.refresh();
-                  }}
-                />
+              {!mini && connection && <TelegramConnect status={connection} refresh={telegram.refresh} />}
+              {status && settings && (
+                <dl className="sourcelist setlist">
+                  <div>
+                    <dt>Режим</dt>
+                    <dd>
+                      {settings.mode === "digest"
+                        ? `Дайджест раз в ${settings.digestMinutes} мин`
+                        : "Мгновенная отправка"}
+                      {!settings.enabled && " · выключено"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Очередь</dt>
+                    <dd>
+                      {status.pending} ждёт · {status.sent24h} отправлено за 24 ч · {status.failed24h} с ошибкой
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Последняя отправка</dt>
+                    <dd>{status.lastSentAt ? formatDateTime(status.lastSentAt) : "ещё не было"}</dd>
+                  </div>
+                  <div>
+                    <dt>Следующая попытка</dt>
+                    <dd>
+                      {status.pending === 0
+                        ? "—"
+                        : status.nextAttemptAt != null
+                          ? formatDateTime(status.nextAttemptAt)
+                          : "—"}
+                    </dd>
+                  </div>
+                </dl>
               )}
-              <dl className="sourcelist setlist">
-                <div>
-                  <dt>Режим</dt>
-                  <dd>
-                    {settings.mode === "digest"
-                      ? `Дайджест раз в ${settings.digestMinutes} мин`
-                      : "Мгновенная отправка"}
-                    {!settings.enabled && " · выключено"}
-                  </dd>
-                </div>
-                <div>
-                  <dt>Очередь</dt>
-                  <dd>
-                    {status.pending} ждёт · {status.sent24h} отправлено за 24 ч · {status.failed24h} с ошибкой
-                  </dd>
-                </div>
-                <div>
-                  <dt>Последняя отправка</dt>
-                  <dd>{status.lastSentAt ? formatDateTime(status.lastSentAt) : "ещё не было"}</dd>
-                </div>
-                <div>
-                  <dt>Следующая попытка</dt>
-                  <dd>
-                    {status.pending === 0
-                      ? "—"
-                      : status.nextAttemptAt != null
-                        ? formatDateTime(status.nextAttemptAt)
-                        : "—"}
-                  </dd>
-                </div>
-              </dl>
+            </section>
+          )}
+        </div>
 
-              </section>
-
-              {fastPanel}
-              {transferPanel}
-            </div>
-
-            <div className="settings__col">
-            {/* ── Правила уведомлений ── */}
+        <div className="settings__col">
+          {/* ── Правила уведомлений ── */}
+          {data && status && form && settings && (
             <section className="panel setpanel" aria-labelledby="set-rules-title">
               <div className="panel__head">
                 <div>
@@ -675,14 +656,11 @@ export function SettingsView() {
                 {dirty && <span className="mono-note">Есть несохранённые изменения</span>}
               </div>
             </section>
-            </div>
-          </div>
-      ) : (
-        <>
+          )}
           {fastPanel}
           {transferPanel}
-        </>
-      )}
+        </div>
+      </div>
 
       {/* ── Настольное приложение: фон и автозапуск ── */}
       {data && status && form && settings && !mini && <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">

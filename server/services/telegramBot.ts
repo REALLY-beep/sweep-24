@@ -385,8 +385,8 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     const items = listDevices(db, scope);
     if (!items.length) {
       return "💻 Устройства синхронизации\nПока нет привязанных устройств.\n\n" +
-        "Откройте SWEEP на компьютере, укажите адрес сервера и нажмите «Привязать устройство» — " +
-        "ссылка откроет этого бота для подтверждения.";
+        "Mini App и пульт на ПК используют общую базу SQLite, поэтому отдельный сервер синхронизации не нужен. " +
+        "Устройства, привязанные в прежних версиях, остаются в этом списке.";
     }
     const lines = items.map((device) => {
       const synced = device.lastSyncAt
@@ -592,7 +592,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       }
       case "/app": {
         const url = miniAppUrl();
-        if (!url) return reply("Мини-приложение ещё не настроено. Уведомления могут работать без него.");
+        if (!url) return reply("Мини-приложение ещё не настроено. Укажите публичный HTTPS-адрес пульта в «Настройках» → «Telegram и очередь» → «Mini App на телефоне».");
         return reply("SWEEP (24)", { inline_keyboard: [[{ text: "🚀 Открыть пульт", web_app: { url } }]] });
       }
       case "/export":

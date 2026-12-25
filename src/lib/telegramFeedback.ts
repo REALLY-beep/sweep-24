@@ -32,7 +32,7 @@ export function telegramErrorMessage(stage: "configure" | "link" | "polling" | "
       if (message === "Не удалось расшифровать токен")
         return "Не удалось прочитать сохранённый токен. Подключите бота заново на этом ПК.";
       if (message.startsWith("401:") || error === 401)
-        return "Telegram отклонил токен. Проверьте его в @BotFather и заново настройте подключение.";
+        return "Telegram отклонил токен. Получите новый токен в @BotFather и нажмите «Заменить токен» или удалите бота с этого ПК.";
       if (message.startsWith("409:") || error === 409)
         return "Этот бот уже используется другим приложением. Остановите другой экземпляр бота или создайте отдельного бота для SWEEP.";
       if (message.startsWith("429:") || error === 429)
