@@ -16,6 +16,13 @@ import type {
 } from "../../shared/types";
 import type { NotificationSettingsPatch, NotificationStateDTO } from "../../shared/notifications";
 import type { TelegramConnectionDTO, TelegramLinkDTO, TelegramTransferFile } from "../../shared/telegram";
+import type {
+  SyncLinkPollDTO,
+  SyncLinkStartDTO,
+  SyncLocalStatusDTO,
+  SyncRunResponseDTO,
+  SyncServerSettingsDTO
+} from "../../shared/sync";
 import { getTelegramInitData, getTelegramMiniSession, setTelegramMiniSession } from "./telegram";
 import { telegramErrorMessage } from "./telegramFeedback";
 
@@ -151,6 +158,21 @@ export const api = {
     request<TransferReport>("/telegram/import/preview", { method: "POST", body: JSON.stringify(file) }),
   telegramImport: (file: TelegramTransferFile) =>
     request<TransferReport>("/telegram/import", { method: "POST", body: JSON.stringify(file) }),
+  /** Локальный пульт: состояние привязки устройства и синхронизации. */
+  syncStatus: (signal?: AbortSignal) => request<SyncLocalStatusDTO>("/sync/status", { signal }),
+  saveSyncServer: (url: string) =>
+    request<SyncServerSettingsDTO>("/sync/server", {
+      method: "POST",
+      body: JSON.stringify({ url })
+    }),
+  startSyncLink: (payload: { deviceName?: string; platform?: string }) =>
+    request<SyncLinkStartDTO>("/sync/link/start", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  pollSyncLink: () => request<SyncLinkPollDTO>("/sync/link/poll", { method: "POST" }),
+  unlinkSync: () => request<SyncServerSettingsDTO>("/sync/link", { method: "DELETE" }),
+  runSync: () => request<SyncRunResponseDTO>("/sync/run", { method: "POST" }),
   stats: (signal?: AbortSignal) => request<StatsDTO>("/stats", { signal }),
   meta: (signal?: AbortSignal) => request<MetaDTO>("/meta", { signal }),
   listings: (params: ListingSearch = {}, signal?: AbortSignal) => {

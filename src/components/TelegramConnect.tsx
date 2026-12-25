@@ -32,7 +32,7 @@ export function TelegramConnect({ status, refresh, onImport, dirty }: Props) {
             Открыть SWEEP в Telegram
           </button>
         </div>
-        <p className="mono-note">Поиски и уведомления настраиваются в меню бота и Mini App. Локальная база этого пульта отдельно.</p>
+        <p className="mono-note">Поиски и уведомления настраиваются в меню бота и Mini App. Свяжите этот пульт с аккаунтом в блоке «Синхронизация с Telegram» ниже — поиски, настройки и отметки объявлений будут общими.</p>
       </div>
     </div>
   );

@@ -1,8 +1,33 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import { getMeta, type Db } from "./db";
 import { installApiAuth, isDirectLocalRequest, requestUserId } from "./apiAuth";
 import { DEFAULT_PROFILE_ID, getUserProfile } from "./services/profiles";
 import { TELEGRAM_META, TELEGRAM_TRANSFER_MAX_BYTES } from "../shared/telegram";
+import { SYNC_MAX_BYTES } from "../shared/sync";
+import {
+  DeviceAuthError,
+  createDeviceLinkRequest,
+  listDevices,
+  pollDeviceLink,
+  revokeDevice,
+  touchDeviceSync
+} from "./services/deviceAuth";
+import {
+  SyncValidationError,
+  exportSyncSnapshot,
+  getSyncRevision,
+  mergeAndApplySyncSnapshot,
+  parseSyncSnapshot
+} from "./services/sync";
+import {
+  SyncClientError,
+  getSyncLocalStatus,
+  pollSyncLink,
+  runSyncNow,
+  saveSyncServerSettings,
+  startSyncLink,
+  unlinkSyncDevice
+} from "./services/syncClient";
 import {
   configureTelegramBot, createTelegramLink, disconnectTelegram, getTelegramStatus, registerTelegramCipher,
   removeTelegramConfiguration, setTelegramMiniAppUrl, type SecretCipher
@@ -53,6 +78,8 @@ export interface QueryCheckHookResult {
 export interface AppOptions {
   secretCipher?: SecretCipher;
   telegramFetchImpl?: typeof fetch;
+  /** Сетевой стек для клиента синхронизации с удалённым сервером (в тестах — подмена). */
+  syncFetchImpl?: typeof fetch;
   onTelegramConfigChanged?: () => void | Promise<void>;
   /** Вызывается после сохранения переключателя fast-режима (runtime будит циклы и диспетчер). */
   onFastModeChanged?: () => void | Promise<void>;
@@ -187,6 +214,40 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   const app = Fastify({ logger: false, bodyLimit: 64 * 1024 });
   registerTelegramCipher(db, opts.secretCipher);
   installApiAuth(app, db, opts.secretCipher, opts.now);
+  // Глобальный обработчик ошибок не затрагивает telegram-плагин: у него свой setErrorHandler
+  // (он маскирует фрагменты токена из ошибок разбора JSON).
+  app.setErrorHandler((error, req, reply) => {
+    const rawStatus = typeof error === "object" && error !== null && "statusCode" in error
+      ? Number((error as { statusCode?: unknown }).statusCode)
+      : 500;
+    const status = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+    const route = req.routeOptions.url;
+    if (status === 413) {
+      return reply.code(413).send({
+        error: route === "/api/sync" ? "Снимок синхронизации больше 2 МиБ" : "Тело запроса слишком большое"
+      });
+    }
+    if (status === 400) {
+      return reply.code(400).send({ error: "Некорректный JSON в теле запроса" });
+    }
+    if (status === 415) {
+      return reply.code(415).send({ error: "Неподдерживаемый тип содержимого запроса" });
+    }
+    return reply.code(status).send({ error: status >= 500 ? "Внутренняя ошибка сервера" : "Некорректный запрос" });
+  });
+  const now = () => opts.now?.() ?? Date.now();
+  const sendLocalSyncError = (reply: FastifyReply, err: unknown) => {
+    if (err instanceof SyncClientError) return reply.code(err.status).send({ error: err.message });
+    if (err instanceof SyncValidationError) return reply.code(400).send({ error: err.message });
+    throw err;
+  };
+  const sendDeviceError = (reply: FastifyReply, err: unknown) => {
+    if (err instanceof DeviceAuthError) return reply.code(err.status).send({ error: err.message });
+    if (err instanceof SyncValidationError) return reply.code(400).send({ error: err.message });
+    throw err;
+  };
+  const emptyOrEmptyObject = (body: unknown): boolean =>
+    body === undefined || (isRecord(body) && Object.keys(body).length === 0);
   const version = opts.version ?? rootPkg.version;
   const access = getAccessState({ level: opts.accessLevel, channel: opts.channel, version });
   const startedAt = opts.startedAt ?? Date.now();
@@ -653,6 +714,190 @@ export function buildApp(opts: AppOptions): FastifyInstance {
         return reply.code(409).send({ error: `Демо-генератор недоступен для этой базы: ${err.message}` });
       }
       throw err;
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Привязка устройств и синхронизация пользовательских данных с Telegram.
+  // Публичные маршруты привязки (одноразовый код из deep-link бота + опрос).
+  // ---------------------------------------------------------------------------
+
+  app.post("/api/device-links", async (req, reply) => {
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = req.body;
+    for (const key of Object.keys(body)) {
+      if (key !== "name" && key !== "platform") {
+        return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
+      }
+    }
+    if (body.platform !== undefined && typeof body.platform !== "string") {
+      return reply.code(400).send({ error: "Поле platform должно быть строкой" });
+    }
+    try {
+      const created = createDeviceLinkRequest(db, body.name, body.platform, {
+        secretCipher: opts.secretCipher,
+        now: now()
+      });
+      return reply.code(201).send(created);
+    } catch (err) {
+      return sendDeviceError(reply, err);
+    }
+  });
+
+  app.post("/api/device-links/poll", async (req, reply) => {
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = req.body;
+    for (const key of Object.keys(body)) {
+      if (key !== "requestId" && key !== "pollToken") {
+        return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
+      }
+    }
+    try {
+      return pollDeviceLink(db, body.requestId, body.pollToken, now());
+    } catch (err) {
+      return sendDeviceError(reply, err);
+    }
+  });
+
+  // Маршруты сервера синхронизации: только для запросов с валидным X-Sweep-Device.
+  app.get("/api/sync", async (req, reply) => {
+    if (!req.sweepDeviceId) {
+      return reply.code(403).send({ error: "Доступно только привязанному устройству" });
+    }
+    const at = now();
+    return {
+      revision: getSyncRevision(db, req.telegramUserId),
+      snapshot: exportSyncSnapshot(db, req.telegramUserId, at)
+    };
+  });
+
+  app.post("/api/sync", { bodyLimit: SYNC_MAX_BYTES }, async (req, reply) => {
+    if (!req.sweepDeviceId) {
+      return reply.code(403).send({ error: "Доступно только привязанному устройству" });
+    }
+    if (!isRecord(req.body) || Object.keys(req.body).length !== 1 || !Object.hasOwn(req.body, "snapshot")) {
+      return reply.code(400).send({ error: "Тело запроса должно содержать только поле snapshot" });
+    }
+    try {
+      const snapshot = parseSyncSnapshot(req.body.snapshot);
+      const at = now();
+      const applied = mergeAndApplySyncSnapshot(db, snapshot, req.telegramUserId, at);
+      touchDeviceSync(db, req.sweepDeviceId, at);
+      return applied;
+    } catch (err) {
+      return sendDeviceError(reply, err);
+    }
+  });
+
+  app.get("/api/devices", async (req, reply) => {
+    if (!req.sweepDeviceId) {
+      return reply.code(403).send({ error: "Доступно только привязанному устройству" });
+    }
+    return { items: listDevices(db, req.telegramUserId) };
+  });
+
+  app.delete("/api/devices/:id", async (req, reply) => {
+    if (!req.sweepDeviceId) {
+      return reply.code(403).send({ error: "Доступно только привязанному устройству" });
+    }
+    const { id } = req.params as { id: string };
+    if (!revokeDevice(db, id, req.telegramUserId)) {
+      return reply.code(404).send({ error: "Устройство не найдено" });
+    }
+    return { ok: true };
+  });
+
+  // Локальные маршруты пульта: управление привязкой и ручной запуск синхронизации.
+  // Удалённые запросы к ним отсекает installApiAuth (403) и повторная проверка здесь.
+  app.get("/api/sync/status", async (req, reply) => {
+    if (!isDirectLocalRequest(req)) return reply.code(403).send({ error: "Только с локального компьютера" });
+    return getSyncLocalStatus(db, opts.secretCipher, now());
+  });
+
+  app.post("/api/sync/server", async (req, reply) => {
+    if (!isDirectLocalRequest(req)) return reply.code(403).send({ error: "Только с локального компьютера" });
+    if (!isRecord(req.body) || Object.keys(req.body).length !== 1 || !Object.hasOwn(req.body, "url")) {
+      return reply.code(400).send({ error: "Тело запроса должно содержать только поле url" });
+    }
+    try {
+      return saveSyncServerSettings(db, req.body.url, { cipher: opts.secretCipher, now });
+    } catch (err) {
+      return sendLocalSyncError(reply, err);
+    }
+  });
+
+  app.post("/api/sync/link/start", async (req, reply) => {
+    if (!isDirectLocalRequest(req)) return reply.code(403).send({ error: "Только с локального компьютера" });
+    if (req.body !== undefined && !isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    for (const key of Object.keys(body)) {
+      if (key !== "deviceName" && key !== "platform") {
+        return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
+      }
+    }
+    if (body.deviceName !== undefined && typeof body.deviceName !== "string") {
+      return reply.code(400).send({ error: "Поле deviceName должно быть строкой" });
+    }
+    if (body.platform !== undefined && typeof body.platform !== "string") {
+      return reply.code(400).send({ error: "Поле platform должно быть строкой" });
+    }
+    try {
+      return await startSyncLink(db, {
+        cipher: opts.secretCipher,
+        fetchImpl: opts.syncFetchImpl,
+        now,
+        deviceName: body.deviceName,
+        platform: body.platform
+      });
+    } catch (err) {
+      return sendLocalSyncError(reply, err);
+    }
+  });
+
+  app.post("/api/sync/link/poll", async (req, reply) => {
+    if (!isDirectLocalRequest(req)) return reply.code(403).send({ error: "Только с локального компьютера" });
+    if (!emptyOrEmptyObject(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть пустым" });
+    }
+    try {
+      return await pollSyncLink(db, {
+        cipher: opts.secretCipher,
+        fetchImpl: opts.syncFetchImpl,
+        now
+      });
+    } catch (err) {
+      return sendLocalSyncError(reply, err);
+    }
+  });
+
+  app.delete("/api/sync/link", async (req, reply) => {
+    if (!isDirectLocalRequest(req)) return reply.code(403).send({ error: "Только с локального компьютера" });
+    try {
+      return unlinkSyncDevice(db, { cipher: opts.secretCipher, now });
+    } catch (err) {
+      return sendLocalSyncError(reply, err);
+    }
+  });
+
+  app.post("/api/sync/run", async (req, reply) => {
+    if (!isDirectLocalRequest(req)) return reply.code(403).send({ error: "Только с локального компьютера" });
+    if (!emptyOrEmptyObject(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть пустым" });
+    }
+    try {
+      return await runSyncNow(db, {
+        cipher: opts.secretCipher,
+        fetchImpl: opts.syncFetchImpl,
+        now
+      });
+    } catch (err) {
+      return sendLocalSyncError(reply, err);
     }
   });
 

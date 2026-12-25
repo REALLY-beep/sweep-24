@@ -1,5 +1,5 @@
 import { TELEGRAM_META as K } from "../../shared/telegram";
-import { NOTIFICATION_LAST_DIGEST_META_KEY, NOTIFICATION_SETTINGS_META_KEY } from "../../shared/notifications";
+import { NOTIFICATION_LAST_DIGEST_META_KEY, NOTIFICATION_SETTINGS_META_KEY, NOTIFICATION_SETTINGS_UPDATED_META_KEY } from "../../shared/notifications";
 import { getMeta, setMeta, type Db } from "../db";
 
 /**
@@ -88,7 +88,11 @@ export function ensureUserProfile(
 export function mergeUserIntoDefaultProfile(db: Db, telegramUserId: string): void {
   if (!isTelegramUserId(telegramUserId)) return;
   const settings = getMeta(db, `${NOTIFICATION_SETTINGS_META_KEY}:${telegramUserId}`);
-  if (settings && !getMeta(db, NOTIFICATION_SETTINGS_META_KEY)) setMeta(db, NOTIFICATION_SETTINGS_META_KEY, settings);
+  if (settings && !getMeta(db, NOTIFICATION_SETTINGS_META_KEY)) {
+    setMeta(db, NOTIFICATION_SETTINGS_META_KEY, settings);
+    const updatedAt = getMeta(db, `${NOTIFICATION_SETTINGS_UPDATED_META_KEY}:${telegramUserId}`);
+    if (updatedAt !== null) setMeta(db, NOTIFICATION_SETTINGS_UPDATED_META_KEY, updatedAt);
+  }
   const lastDigest = Number(getMeta(db, `${NOTIFICATION_LAST_DIGEST_META_KEY}:${telegramUserId}`));
   if (lastDigest > Number(getMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY))) {
     setMeta(db, NOTIFICATION_LAST_DIGEST_META_KEY, String(lastDigest));
@@ -109,14 +113,15 @@ export function mergeUserIntoDefaultProfile(db: Db, telegramUserId: string): voi
 
   // Отметки объявлений переносим в legacy-колонки listings, удаляя персональные строки.
   const states = db
-    .prepare("SELECT listing_id AS listingId, favorite, status FROM user_listing_states WHERE user_id = ?")
-    .all(telegramUserId) as unknown as { listingId: string; favorite: number; status: string }[];
-  const update = db.prepare("UPDATE listings SET favorite = ?, status = ? WHERE id = ?");
-  for (const state of states) update.run(state.favorite, state.status, state.listingId);
+    .prepare("SELECT listing_id AS listingId, favorite, status, updated_at AS updatedAt FROM user_listing_states WHERE user_id = ?")
+    .all(telegramUserId) as unknown as { listingId: string; favorite: number; status: string; updatedAt: number }[];
+  const update = db.prepare("UPDATE listings SET favorite = ?, status = ?, state_updated_at = ? WHERE id = ?");
+  for (const state of states) update.run(state.favorite, state.status, state.updatedAt, state.listingId);
   db.prepare("DELETE FROM user_listing_states WHERE user_id = ?").run(telegramUserId);
-  db.prepare("DELETE FROM meta WHERE key IN (?, ?, ?, ?)").run(
+  db.prepare("DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)").run(
     `${K.preview}:${telegramUserId}`, `${K.input}:${telegramUserId}`,
-    `${NOTIFICATION_SETTINGS_META_KEY}:${telegramUserId}`, `${NOTIFICATION_LAST_DIGEST_META_KEY}:${telegramUserId}`
+    `${NOTIFICATION_SETTINGS_META_KEY}:${telegramUserId}`, `${NOTIFICATION_LAST_DIGEST_META_KEY}:${telegramUserId}`,
+    `${NOTIFICATION_SETTINGS_UPDATED_META_KEY}:${telegramUserId}`
   );
 }
 

@@ -48,7 +48,8 @@ describe("TelegramConnect", () => {
     expect(html).toContain("@sweep24_kz_bot — бот SWEEP (24)");
     expect(html).toContain("Мониторинг 24/7 и Mini App работают на сервере бота");
     expect(html).toMatch(/<button\b[^>]*>Открыть SWEEP в Telegram<\/button>/);
-    expect(html).toContain("Локальная база этого пульта отдельно");
+    expect(html).toContain("Свяжите этот пульт с аккаунтом в блоке «Синхронизация с Telegram» ниже");
+    expect(html).not.toContain("Локальная база этого пульта отдельно");
     expect(html).not.toMatch(/BotFather|личный бот|tg-token/i);
   });
 

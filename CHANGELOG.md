@@ -5,6 +5,23 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] — 2026-12-25
+
+### Added
+
+- **Device linking and Telegram account sync:** the local console gained a «Синхронизация с Telegram» panel (`SyncConnect`) that links this PC to the user's Telegram account through @sweep24_kz_bot: enter the sync-server origin and device name, press «Привязать устройство», confirm the one-time deep link `https://t.me/sweep24_kz_bot?start=dl_<code>` with explicit «✅ Подтвердить» / «❌ Отклонить» buttons in the bot (10-minute TTL), and the PC receives a device token and starts syncing. The bot gained the `/devices` command, the «💻 Устройства» section in `/settings` and per-device revoke buttons; `/start dl_...` shows the device name and platform before confirmation and explains expired, processed or invalid links. Only searches (query, name, active, notify, minDiscountPct, deletions as tombstones), notification settings and listing marks (favorites/statuses) are synchronized; the shared listings catalogue, price history and notification queue stay local. Merges are deterministic full-snapshot LWW by key with a canonical-JSON tie-break and apply identically on server and client; limits are 2 MiB, 200 searches including up to 100 tombstones and 20,000 listing states.
+- **Sync API and storage:** public `POST /api/device-links` (requires a configured personal bot; returns `{ requestId, pollToken, url, expiresAt }`; only SHA-256 hashes are stored) and `POST /api/device-links/poll` (`pending`/`linked`/`denied`/`expired`, one-time result); device-token routes (`X-Sweep-Device`) `GET/POST /api/sync`, `GET /api/devices` and `DELETE /api/devices/:id` scoped to the device owner; local-only `GET /api/sync/status`, `POST /api/sync/server`, `POST /api/sync/link/start`, `POST /api/sync/link/poll`, `DELETE /api/sync/link` and `POST /api/sync/run` (remote requests get `403`, invalid device tokens `401`, device tokens on foreign routes `403`, oversized `/api/sync` bodies `413`). Poll secrets and device tokens are encrypted locally with `SecretCipher`; new tables `devices`, `device_link_requests` and `watchlist_tombstones`, columns `watchlists.updated_at` and `listings.state_updated_at`, and notification-settings update timestamps in `meta` with automatic migrations and backfill.
+- **Automatic sync:** the runtime scheduler runs linked-device sync every 30 s without overlapping runs and drains on `close()`; concurrent `runSyncNow` calls for one database are deduplicated, and a `401` revocation clears the local link while preserving the server URL.
+- **Bot callback fix:** `dl_no:<requestId>` callbacks now parse the request id after the colon instead of slicing by `"dl_yes:".length`, which dropped the first character.
+
+### Tests
+
+- Added `shared/sync.test.ts` (13), `server/services/deviceAuth.test.ts` (12), `server/services/sync.test.ts` (14), `server/services/syncClient.test.ts` (19), `server/app.sync.test.ts` (12) and `src/components/SyncConnect.test.ts` (16), and extended `server/services/telegramBot.test.ts` to 20 tests (device list, `/start dl_` confirmation, deny, expiry/invalid links, revoke). The suite is now **537 tests in 43 files**.
+
+### Changed
+
+- Version bumped to 0.9.0 in `package.json`, `desktop/package.json`, `package-lock.json` and the frontend fallback; Windows release archives are named `SWEEP-24-0.9.0-win32-x64.zip`. READMEs, the console manual, comparison docs and contributor/agent notes were updated for device linking, sync, storage and API changes.
+
 ## [0.8.8] — 2026-12-24
 
 ### Added

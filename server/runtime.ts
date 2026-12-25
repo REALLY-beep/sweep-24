@@ -5,6 +5,7 @@ import fastifyStatic from "@fastify/static";
 import { buildApp } from "./app";
 import { createTelegramBot } from "./services/telegramBot";
 import type { SecretCipher } from "./services/telegramConnection";
+import { createSyncScheduler, type SyncSchedulerHandle } from "./services/syncClient";
 import { getMeta, openDb, setMeta, withTransaction, type Db } from "./db";
 import {
   DB_MODE_META_KEY,
@@ -65,6 +66,8 @@ export function formatUrlHost(host: string): string {
 export interface StartRadarOptions {
   secretCipher?: SecretCipher;
   telegramFetchImpl?: typeof fetch;
+  /** Сетевой стек для синхронизации с удалённым сервером (в тестах — подмена). */
+  syncFetchImpl?: typeof fetch;
   /** Папка с .env и data/ по умолчанию (для настольного приложения — userData) */
   root?: string;
   /** Готовая сборка фронтенда; null — не раздавать статику */
@@ -433,6 +436,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
 
   let bot: ReturnType<typeof createTelegramBot> | undefined;
   let notifications: NotificationDispatcher | null = null;
+  let syncScheduler: SyncSchedulerHandle | null = null;
   let wakeLoops: (() => void) | null = null;
   let generation = 0;
   const onFastModeChanged = () => {
@@ -453,6 +457,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   const app = buildApp({
     secretCipher: opts.secretCipher,
     telegramFetchImpl: opts.telegramFetchImpl,
+    syncFetchImpl: opts.syncFetchImpl,
     onTelegramConfigChanged: restartBot,
     onFastModeChanged,
     db,
@@ -656,8 +661,11 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     closed = true;
     bot?.stop();
     notifications?.stop();
+    syncScheduler?.stop();
     await bot?.whenIdle();
     await notifications?.whenIdle();
+    await syncScheduler?.whenIdle();
+    syncScheduler = null;
     notifications = null;
     await stopIngest();
     // Если запуск ingest завершился ошибкой, stopIngest уже вызван в catch — всё равно ждём завершения опроса.
@@ -700,6 +708,14 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     fastIntervalMs: FAST_NOTIFICATION_POLL_MS
   });
   notifications.start();
+  // Автосинк запускается после ядра: таймер не держит процесс, а stop() в close()
+  // отменяет текущий запрос и дожидается завершения до закрытия базы.
+  syncScheduler = createSyncScheduler(db, {
+    cipher: opts.secretCipher,
+    fetchImpl: opts.syncFetchImpl,
+    log
+  });
+  syncScheduler.start();
   log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
 
   return {

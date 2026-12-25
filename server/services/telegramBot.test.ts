@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 import { getMeta, openDb, recordListingPriceChange, setMeta, type Db } from "../db";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../../shared/notifications";
 import { TELEGRAM_META as K } from "../../shared/telegram";
+import { TELEGRAM_DEVICE_LINK_TTL_MS, type DeviceLinkStartDTO } from "../../shared/devices";
+import { confirmDeviceLink, createDeviceLinkRequest, pollDeviceLink } from "./deviceAuth";
 import { getFastModeState } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
 import { getUserProfile } from "./profiles";
@@ -437,6 +439,170 @@ describe("Telegram-бот: fast-режим и старая цена", () => {
       expect(text).not.toContain("iPhone 13 128GB");
       expect(text).not.toContain("▼ было");
     }
+  });
+});
+
+describe("Telegram-бот: устройства и привязка пульта", () => {
+  function codeFromUrl(url: string): string {
+    return new URL(url).searchParams.get("start") ?? "";
+  }
+
+  it("показывает «Устройства» в настройках, команду /devices и пустой список", async () => {
+    const { calls } = await runUpdates([msg(1, "/settings"), cb(2, "devices"), msg(3, "/devices")]);
+
+    const settingsMessage = calls.find((c) => c.method === "sendMessage" && String(c.body.text).includes("Уведомления:"));
+    expect(settingsMessage).toBeDefined();
+    const settingsButtons = flatButtons(settingsMessage!.body.reply_markup);
+    expect(settingsButtons.find((b) => b.callback_data === "devices")?.text).toBe("💻 Устройства");
+
+    const deviceEdit = calls.find((c) => c.method === "editMessageText");
+    expect(deviceEdit).toBeDefined();
+    expect(String(deviceEdit!.body.text)).toContain("Пока нет привязанных устройств.");
+    expect(flatButtons(deviceEdit!.body.reply_markup).map((b) => b.callback_data)).toEqual([
+      "devices",
+      "settings",
+      "menu"
+    ]);
+
+    const devicesReply = calls.find(
+      (c) => c.method === "sendMessage" && String(c.body.text).includes("Устройства синхронизации")
+    );
+    expect(devicesReply).toBeDefined();
+    expect(String(devicesReply!.body.text)).toContain("Пока нет привязанных устройств.");
+    expect(flatButtons(devicesReply!.body.reply_markup).map((b) => b.callback_data)).toEqual([
+      "devices",
+      "settings",
+      "menu"
+    ]);
+  });
+
+  it("/start dl_<код> показывает подтверждение, а кнопка «Подтвердить» привязывает устройство", async () => {
+    let request!: DeviceLinkStartDTO;
+    const updates: Update[] = [];
+    const { calls, db } = await runUpdates(updates, {
+      setup: (db) => {
+        request = createDeviceLinkRequest(db, "Рабочий ПК", "windows", { secretCipher: cipher });
+        updates.push(msg(1, `/start ${codeFromUrl(request.url)}`), cb(2, `dl_yes:${request.requestId}`));
+      }
+    });
+
+    const prompt = calls.find((c) => c.method === "sendMessage");
+    expect(prompt).toBeDefined();
+    expect(String(prompt!.body.text)).toContain("Подтверждение привязки устройства");
+    expect(String(prompt!.body.text)).toContain("Рабочий ПК");
+    expect(String(prompt!.body.text)).toContain("Windows");
+    const promptButtons = flatButtons(prompt!.body.reply_markup);
+    expect(promptButtons.map((b) => b.callback_data)).toEqual(
+      expect.arrayContaining([`dl_yes:${request.requestId}`, `dl_no:${request.requestId}`, "menu"])
+    );
+
+    const answers = calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text));
+    expect(answers).toContain("Устройство привязано");
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(String(edit!.body.text)).toContain("привязано к вашему Telegram-аккаунту");
+    expect(String(edit!.body.text)).toContain("Рабочий ПК");
+    expect(flatButtons(edit!.body.reply_markup).map((b) => b.callback_data)).toEqual(["devices", "menu"]);
+
+    const row = db.prepare("SELECT status, telegram_user_id AS userId, chat_id AS chatId FROM device_link_requests WHERE id = ?")
+      .get(request.requestId) as { status: string; userId: string; chatId: string };
+    expect(row).toEqual({ status: "approved", userId: "42", chatId: "42" });
+
+    const polled = pollDeviceLink(db, request.requestId, request.pollToken, Date.now());
+    expect(polled).toMatchObject({ status: "linked", device: { name: "Рабочий ПК", platform: "windows", telegramUserId: "42" } });
+  });
+
+  it("кнопка «Отклонить» закрывает заявку без создания устройства", async () => {
+    let request!: DeviceLinkStartDTO;
+    const updates: Update[] = [];
+    const { calls, db } = await runUpdates(updates, {
+      setup: (db) => {
+        request = createDeviceLinkRequest(db, "Чужой ПК", "linux", { secretCipher: cipher });
+        updates.push(msg(1, `/start ${codeFromUrl(request.url)}`), cb(2, `dl_no:${request.requestId}`));
+      }
+    });
+
+    expect(calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text))).toContain(
+      "Привязка отклонена"
+    );
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(String(edit!.body.text)).toContain("Привязка устройства отклонена");
+    expect(db.prepare("SELECT status FROM device_link_requests WHERE id = ?").get(request.requestId)).toEqual({
+      status: "denied"
+    });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 0 });
+    const polled = pollDeviceLink(db, request.requestId, request.pollToken, Date.now());
+    expect(polled).toEqual({ status: "denied" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM device_link_requests").get()).toEqual({ n: 0 });
+  });
+
+  it("объясняет истёкшую, уже обработанную и недействительную ссылку, а также плохие callback-заявки", async () => {
+    let expiredCode = "";
+    let processedCode = "";
+    const updates: Update[] = [];
+    const { calls, db } = await runUpdates(updates, {
+      setup: (db) => {
+        const toProcess = createDeviceLinkRequest(db, "Готовый ПК", "macos", { secretCipher: cipher });
+        processedCode = codeFromUrl(toProcess.url);
+        expect(confirmDeviceLink(db, toProcess.requestId, 42, {}, Date.now())).toMatchObject({ ok: true });
+        // Истёкшую заявку создаём последней: создание новой заявки подчищает старые истёкшие.
+        const past = Date.now() - TELEGRAM_DEVICE_LINK_TTL_MS - 1000;
+        const expired = createDeviceLinkRequest(db, "Старый ПК", "windows", { secretCipher: cipher, now: past });
+        expiredCode = codeFromUrl(expired.url);
+        updates.push(
+          msg(1, `/start ${expiredCode}`),
+          msg(2, `/start ${processedCode}`),
+          msg(3, `/start dl_${"z".repeat(32)}`),
+          cb(4, "dl_yes:bad-id"),
+          cb(5, `dl_yes:${"A".repeat(22)}`)
+        );
+      }
+    });
+
+    const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(sent.some((text) => text.includes("Срок действия ссылки привязки устройства истёк"))).toBe(true);
+    expect(sent.some((text) => text.includes("Эта заявка на привязку уже обработана"))).toBe(true);
+    expect(sent.some((text) => text.includes("Ссылка привязки устройства недействительна"))).toBe(true);
+
+    const answers = calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text));
+    expect(answers).toContain("Заявка не найдена");
+    expect(answers).toContain("Заявка не найдена или уже обработана.");
+    const edits = calls.filter((c) => c.method === "editMessageText").map((c) => String(c.body.text));
+    expect(edits.some((text) => text.startsWith("⚠️"))).toBe(true);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 0 });
+  });
+
+  it("/devices показывает привязанные устройства, а кнопка отвязки отзывает доступ только своего устройства", async () => {
+    let deviceId = "";
+    const updates: Update[] = [];
+    const { calls, db } = await runUpdates(updates, {
+      setup: (db) => {
+        const mine = createDeviceLinkRequest(db, "Мой ПК", "windows", { secretCipher: cipher });
+        expect(confirmDeviceLink(db, mine.requestId, 42, { username: "alice_kz", firstName: "Алиса" }, Date.now()))
+          .toMatchObject({ ok: true });
+        const linked = pollDeviceLink(db, mine.requestId, mine.pollToken, Date.now());
+        if (linked.status !== "linked") throw new Error("Не удалось создать устройство для теста");
+        deviceId = linked.device.id;
+        const foreign = createDeviceLinkRequest(db, "ПК Друга", "linux", { secretCipher: cipher });
+        expect(confirmDeviceLink(db, foreign.requestId, 43, { username: "bob_kz" }, Date.now())).toMatchObject({ ok: true });
+        expect(pollDeviceLink(db, foreign.requestId, foreign.pollToken, Date.now())).toMatchObject({ status: "linked" });
+        updates.push(msg(1, "/devices"), cb(2, `dl_rev:${deviceId}`), cb(3, "dl_rev:bad"));
+      }
+    });
+
+    const reply = calls.find((c) => c.method === "sendMessage");
+    expect(reply).toBeDefined();
+    const replyText = String(reply!.body.text);
+    expect(replyText).toContain("• Мой ПК (Windows) — ещё не синхронизировалось");
+    expect(replyText).not.toContain("ПК Друга");
+    expect(flatButtons(reply!.body.reply_markup).map((b) => b.callback_data)).toContain(`dl_rev:${deviceId}`);
+
+    const answers = calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text));
+    expect(answers).toContain("Устройство отвязано");
+    expect(answers).toContain("Устройство не найдено");
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(String(edit!.body.text)).toContain("Устройство отвязано, доступ пульта отозван.");
+    expect(String(edit!.body.text)).toContain("Пока нет привязанных устройств.");
+    expect(db.prepare("SELECT telegram_user_id FROM devices").all()).toEqual([{ telegram_user_id: "43" }]);
   });
 });
 

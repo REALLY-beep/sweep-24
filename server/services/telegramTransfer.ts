@@ -1,6 +1,7 @@
 import { DEFAULT_NOTIFICATION_SETTINGS, mergeNotificationSettings } from "../../shared/notifications";
 import { TELEGRAM_TRANSFER_MAX_BYTES, type TelegramTransferFile } from "../../shared/telegram";
 import { type Db, withTransaction } from "../db";
+import { syncWatchlistKey } from "../../shared/sync";
 import { parseQuery } from "../domain/normalize";
 import { getNotificationSettings, saveNotificationSettings } from "./notifications";
 import { DEFAULT_PROFILE_ID, resolveUserId } from "./profiles";
@@ -114,14 +115,18 @@ export function importTelegramTransfer(db: Db, raw: unknown, mode: Mode, now = D
   return withTransaction(db, () => {
     const { additions, states, report } = plan(db, file, scope);
     // Прямое создание без ретро-проверки и пополнения очереди.
-    const insert = db.prepare(`INSERT INTO watchlists(user_id,query,name,parsed_json,active,notify,min_discount_pct,created_at,matches_total)
-      VALUES(?,?,?,?,?,?,?,?,0)`);
+    const insert = db.prepare(`INSERT INTO watchlists(user_id,query,name,parsed_json,active,notify,min_discount_pct,created_at,matches_total,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,0,?)`);
+    const clearTombstone = db.prepare("DELETE FROM watchlist_tombstones WHERE user_id = ? AND key = ?");
     for (const w of additions) {
-      insert.run(scope, w.query, w.name, JSON.stringify(parseQuery(w.query)), +w.active, +w.notify, w.minDiscountPct, now);
+      insert.run(scope, w.query, w.name, JSON.stringify(parseQuery(w.query)), +w.active, +w.notify, w.minDiscountPct, now, now);
+      clearTombstone.run(scope, syncWatchlistKey(w.query));
     }
     if (scope === DEFAULT_PROFILE_ID) {
-      const update = db.prepare("UPDATE listings SET favorite=?, status=? WHERE source=? AND external_id=?");
-      for (const s of states) update.run(+s.favorite, s.status, s.source, s.externalId);
+      const update = db.prepare(
+        "UPDATE listings SET favorite=?, status=?, state_updated_at=? WHERE source=? AND external_id=?"
+      );
+      for (const s of states) update.run(+s.favorite, s.status, now, s.source, s.externalId);
     } else {
       const upsert = db.prepare(`INSERT INTO user_listing_states(user_id, listing_id, favorite, status, updated_at)
         SELECT ?, id, ?, ?, ? FROM listings WHERE source = ? AND external_id = ?
@@ -129,7 +134,7 @@ export function importTelegramTransfer(db: Db, raw: unknown, mode: Mode, now = D
           status = excluded.status, updated_at = excluded.updated_at`);
       for (const s of states) upsert.run(scope, +s.favorite, s.status, now, s.source, s.externalId);
     }
-    saveNotificationSettings(db, file.notificationSettings, scope);
+    saveNotificationSettings(db, file.notificationSettings, scope, now);
     return report;
   });
 }

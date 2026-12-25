@@ -1,6 +1,6 @@
 import type { Db } from "../db";
 import { getMeta, setMeta, withTransaction } from "../db";
-import { NOTIFICATION_SETTINGS_META_KEY } from "../../shared/notifications";
+import { NOTIFICATION_SETTINGS_META_KEY, NOTIFICATION_SETTINGS_UPDATED_META_KEY } from "../../shared/notifications";
 import { matchAndAlert } from "./alerts";
 import { generateDraft, materializeDraft, seededRnd, type DemoDraft, type Rnd } from "./demo";
 import { parseQuery } from "./normalize";
@@ -278,9 +278,9 @@ export function seedStarterWatchlists(db: Db, now: number = Date.now()): number 
       setMeta(db, STARTER_WATCHLISTS_META_KEY, "1");
       return 0;
     }
-    const stmt = db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)");
+    const stmt = db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total, updated_at) VALUES (?, ?, 1, ?, 0, ?)");
     for (const q of SEED_WATCHLISTS) {
-      stmt.run(q, JSON.stringify(parseQuery(q)), now);
+      stmt.run(q, JSON.stringify(parseQuery(q)), now, now);
     }
     setMeta(db, STARTER_WATCHLISTS_META_KEY, "1");
     return SEED_WATCHLISTS.length;
@@ -316,10 +316,17 @@ export function seedDemo(
     if (blocked && !opts.allowDestroyLive) throw new Error(blocked);
     // Настройки уведомлений — пользовательские, их не сбрасываем вместе с демо-данными.
     db.exec(
-      "DELETE FROM notifications; DELETE FROM alerts; DELETE FROM watchlists; DELETE FROM user_listing_states; DELETE FROM listings; DELETE FROM crawl_runs;"
+      "DELETE FROM notifications; DELETE FROM alerts; DELETE FROM watchlists; DELETE FROM watchlist_tombstones; " +
+        "DELETE FROM device_link_requests; DELETE FROM user_listing_states; DELETE FROM listings; DELETE FROM crawl_runs;"
     );
-    db.prepare("DELETE FROM meta WHERE key != ? AND key NOT GLOB ?")
-      .run(NOTIFICATION_SETTINGS_META_KEY, `${NOTIFICATION_SETTINGS_META_KEY}:*`);
+    db.prepare(
+      "DELETE FROM meta WHERE key NOT IN (?, ?) AND key NOT GLOB ? AND key NOT GLOB ?"
+    ).run(
+      NOTIFICATION_SETTINGS_META_KEY,
+      NOTIFICATION_SETTINGS_UPDATED_META_KEY,
+      `${NOTIFICATION_SETTINGS_META_KEY}:*`,
+      `${NOTIFICATION_SETTINGS_UPDATED_META_KEY}:*`
+    );
 
   // 1. Расписание появления случайных объявлений
     const caughtTimes: number[] = [];
@@ -345,9 +352,10 @@ export function seedDemo(
     // 3. Поиски
     for (const q of SEED_WATCHLISTS) {
       const parsed = parseQuery(q);
-      db.prepare("INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total) VALUES (?, ?, 1, ?, 0)").run(
-        q, JSON.stringify(parsed), now - 46 * 3600 * 1000
-      );
+      const createdAt = now - 46 * 3600 * 1000;
+      db.prepare(
+        "INSERT INTO watchlists(query, parsed_json, active, created_at, matches_total, updated_at) VALUES (?, ?, 1, ?, 0, ?)"
+      ).run(q, JSON.stringify(parsed), createdAt, createdAt);
     }
     const watchlists = Number((db.prepare("SELECT COUNT(*) AS n FROM watchlists").get() as { n: number }).n);
 
@@ -372,12 +380,13 @@ export function seedDemo(
       const pickIdx = Math.floor(rnd() * dealRows.length);
       if (favPicked.has(pickIdx)) continue;
       favPicked.add(pickIdx);
-      db.prepare("UPDATE listings SET favorite = 1 WHERE id = ?").run(dealRows[pickIdx].id);
+      db.prepare("UPDATE listings SET favorite = 1, state_updated_at = ? WHERE id = ?").run(now, dealRows[pickIdx].id);
     }
     const statuses = ["contacted", "bought", "contacted", "declined"];
     dealRows.forEach((row, i) => {
       if (i >= 4 && i % 2 === 0) {
-        db.prepare("UPDATE listings SET status = ? WHERE id = ?").run(statuses[(i / 2 - 2) % statuses.length], row.id);
+        db.prepare("UPDATE listings SET status = ?, state_updated_at = ? WHERE id = ?")
+          .run(statuses[(i / 2 - 2) % statuses.length], now, row.id);
       }
     });
 

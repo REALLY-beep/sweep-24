@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
+import { TELEGRAM_DEVICE_TOKEN_HEADER } from "../shared/devices";
 import { TELEGRAM_META as K } from "../shared/telegram";
 import { getMeta, type Db } from "./db";
 import {
@@ -6,12 +7,15 @@ import {
   telegramMiniUserId,
   verifyTelegramMiniSessionUser
 } from "./domain/telegramAuth";
+import { resolveDeviceByToken } from "./services/deviceAuth";
 import { ensureUserProfile, resolveUserId } from "./services/profiles";
 import type { SecretCipher } from "./services/telegramConnection";
 
 declare module "fastify" {
   interface FastifyRequest {
     telegramUserId?: string;
+    /** id устройства из валидного заголовка X-Sweep-Device (только для device-auth запросов). */
+    sweepDeviceId?: string;
   }
 }
 
@@ -29,6 +33,22 @@ export function isDirectLocalRequest(req: FastifyRequest): boolean {
   return origin === undefined || origin === `${req.protocol}://${host}`;
 }
 
+/** Публичные маршруты привязки устройства (одноразовый код и опрос заявки). */
+const PUBLIC_DEVICE_LINK_PATHS = new Set(["/api/device-links", "/api/device-links/poll"]);
+
+/** Маршруты, доступные только с этого компьютера (управление привязкой и ручной синк). */
+const LOCAL_ONLY_SYNC_PATHS = new Set([
+  "/api/sync/status",
+  "/api/sync/server",
+  "/api/sync/link/start",
+  "/api/sync/link/poll",
+  "/api/sync/link",
+  "/api/sync/run"
+]);
+
+/** Маршруты, доступные по device-токену (заголовок X-Sweep-Device). */
+const DEVICE_AUTH_PATHS = new Set(["/api/sync", "/api/devices", "/api/devices/:id"]);
+
 export function installApiAuth(app: FastifyInstance, db: Db, cipher?: SecretCipher, now = Date.now) {
   app.addHook("onRequest", async (req, reply) => {
     // Проверяем шаблон маршрута Fastify, чтобы кодирование URL не меняло права.
@@ -36,6 +56,32 @@ export function installApiAuth(app: FastifyInstance, db: Db, cipher?: SecretCiph
     if (!path?.startsWith("/api/")) return;
     reply.header("Cache-Control", "no-store");
     if (isDirectLocalRequest(req)) return;
+    // Публичная привязка устройства: обмен одноразового кода на device-токен.
+    if (PUBLIC_DEVICE_LINK_PATHS.has(path)) return;
+    // Локальные маршруты управления синхронизацией не должны быть доступны удалённо.
+    if (LOCAL_ONLY_SYNC_PATHS.has(path)) {
+      return reply.code(403).send({ error: "Только с локального компьютера" });
+    }
+    const deviceHeader = req.headers[TELEGRAM_DEVICE_TOKEN_HEADER];
+    if (deviceHeader !== undefined) {
+      const at = now();
+      const device = typeof deviceHeader === "string"
+        ? resolveDeviceByToken(db, deviceHeader, at)
+        : null;
+      if (!device) {
+        return reply.code(401).send({ error: "Привязка устройства недействительна. Привяжите пульт заново." });
+      }
+      if (!DEVICE_AUTH_PATHS.has(path)) {
+        return reply.code(403).send({ error: "Привязанному устройству недоступен этот метод" });
+      }
+      req.telegramUserId = device.telegramUserId;
+      req.sweepDeviceId = device.id;
+      return;
+    }
+    // Синхронизация с сервером доступна только по device-токену (не по сессии Telegram).
+    if (path === "/api/sync" || path === "/api/devices" || path === "/api/devices/:id") {
+      return reply.code(403).send({ error: "Требуется привязка устройства" });
+    }
     const transfer = ["/api/telegram/export", "/api/telegram/import", "/api/telegram/import/preview"].includes(path);
     if ((path.startsWith("/api/telegram/") && path !== "/api/telegram/status" && !transfer) ||
         ["/api/diagnostics", "/api/updates", "/api/demo/tick"].includes(path)) {

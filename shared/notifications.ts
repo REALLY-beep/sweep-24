@@ -100,6 +100,7 @@ export const NOTIFICATION_RETRY_DELAYS_MS = [
 
 /** Ключи meta: настройки и служебные отметки диспетчера. */
 export const NOTIFICATION_SETTINGS_META_KEY = "notifications_settings";
+export const NOTIFICATION_SETTINGS_UPDATED_META_KEY = "notifications_settings_updated_at";
 export const NOTIFICATION_LAST_DIGEST_META_KEY = "notifications_last_digest_at";
 
 export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {

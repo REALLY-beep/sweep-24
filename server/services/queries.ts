@@ -23,6 +23,7 @@ import { parseQuery } from "../domain/normalize";
 import { getNotificationStatus } from "./notifications";
 import { fuzzyTokenEquals, norm, translit, words } from "../domain/text";
 import type { Valuation } from "../domain/valuation";
+import { syncWatchlistKey } from "../../shared/sync";
 
 const HOUR = 3600 * 1000;
 const DAY = 24 * HOUR;
@@ -310,7 +311,8 @@ export function updateListing(
   db: Db,
   id: string,
   patch: { favorite?: boolean; status?: ListingStatus },
-  userId?: string
+  userId?: string,
+  now: number = Date.now()
 ): ListingDetailDTO | null {
   const row = getListingRow(db, id);
   if (!row) return null;
@@ -318,14 +320,17 @@ export function updateListing(
   const favorite = typeof patch.favorite === "boolean" ? Number(patch.favorite) : null;
   const status = patch.status && ["new", "contacted", "bought", "declined"].includes(patch.status) ? patch.status : null;
   if (scope === DEFAULT_PROFILE_ID) {
-    db.prepare("UPDATE listings SET favorite = COALESCE(?, favorite), status = COALESCE(?, status) WHERE id = ?")
-      .run(favorite, status, id);
+    if (favorite !== null || status !== null) {
+      db.prepare(
+        "UPDATE listings SET favorite = COALESCE(?, favorite), status = COALESCE(?, status), state_updated_at = ? WHERE id = ?"
+      ).run(favorite, status, now, id);
+    }
   } else if (favorite !== null || status !== null) {
     db.prepare(`INSERT INTO user_listing_states(user_id, listing_id, favorite, status, updated_at)
       VALUES(?, ?, COALESCE(?, 0), COALESCE(?, 'new'), ?)
       ON CONFLICT(user_id, listing_id) DO UPDATE SET
         favorite = COALESCE(?, favorite), status = COALESCE(?, status), updated_at = excluded.updated_at`)
-      .run(scope, id, favorite, status, Date.now(), favorite, status);
+      .run(scope, id, favorite, status, now, favorite, status);
   }
   return getListingDetail(db, id, scope);
 }
@@ -546,8 +551,8 @@ export function createWatchlist(
   const created = withTransaction(db, () => {
     const res = db
       .prepare(
-        `INSERT INTO watchlists(user_id, query, name, parsed_json, active, notify, min_discount_pct, created_at, matches_total)
-         VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0)`
+        `INSERT INTO watchlists(user_id, query, name, parsed_json, active, notify, min_discount_pct, created_at, matches_total, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, ?)`
       )
       .run(
         scope,
@@ -556,9 +561,11 @@ export function createWatchlist(
         JSON.stringify(parsed),
         opts.notify === false ? 0 : 1,
         opts.minDiscountPct == null ? null : opts.minDiscountPct,
+        now,
         now
       );
     const id = Number(res.lastInsertRowid);
+    db.prepare("DELETE FROM watchlist_tombstones WHERE user_id = ? AND key = ?").run(scope, syncWatchlistKey(clean));
 
     const recent = db
       .prepare("SELECT id, model_key, model_name, storage_gb, price, city, title, description, condition FROM listings WHERE caught_at >= ? ORDER BY caught_at ASC")
@@ -618,7 +625,13 @@ export interface WatchlistPatch {
 }
 
 /** Частичное обновление поиска: меняет только переданные поля. */
-export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch, userId?: string): boolean {
+export function updateWatchlist(
+  db: Db,
+  id: number,
+  patch: WatchlistPatch,
+  userId?: string,
+  now: number = Date.now()
+): boolean {
   const sets: string[] = [];
   const args: (number | string | null)[] = [];
   if (patch.name !== undefined) {
@@ -641,17 +654,46 @@ export function updateWatchlist(db: Db, id: number, patch: WatchlistPatch, userI
     args.push(patch.minDiscountPct);
   }
   if (sets.length === 0) return false;
-  const res = db.prepare(`UPDATE watchlists SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`)
-    .run(...args, id, resolveUserId(db, userId));
-  return Number(res.changes) > 0;
-}
-
-export function deleteWatchlist(db: Db, id: number, userId?: string): boolean {
+  sets.push("updated_at = ?");
+  args.push(now);
   const scope = resolveUserId(db, userId);
   return withTransaction(db, () => {
-    if (!db.prepare("SELECT 1 FROM watchlists WHERE id = ? AND user_id = ?").get(id, scope)) return false;
+    const existing = db.prepare("SELECT query FROM watchlists WHERE id = ? AND user_id = ?")
+      .get(id, scope) as { query: string } | undefined;
+    if (!existing) return false;
+    const res = db.prepare(`UPDATE watchlists SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`)
+      .run(...args, id, scope);
+    if (Number(res.changes) <= 0) return false;
+    db.prepare("DELETE FROM watchlist_tombstones WHERE user_id = ? AND key = ?")
+      .run(scope, syncWatchlistKey(String(existing.query)));
+    return true;
+  });
+}
+
+export function deleteWatchlist(db: Db, id: number, userId?: string, now: number = Date.now()): boolean {
+  const scope = resolveUserId(db, userId);
+  return withTransaction(db, () => {
+    const existing = db.prepare("SELECT query FROM watchlists WHERE id = ? AND user_id = ?")
+      .get(id, scope) as { query: string } | undefined;
+    if (!existing) return false;
     db.prepare("DELETE FROM alerts WHERE watchlist_id = ?").run(id);
-    return Number(db.prepare("DELETE FROM watchlists WHERE id = ? AND user_id = ?").run(id, scope).changes) > 0;
+    const deleted = Number(db.prepare("DELETE FROM watchlists WHERE id = ? AND user_id = ?").run(id, scope).changes) > 0;
+    if (!deleted) return false;
+    const query = String(existing.query);
+    const key = syncWatchlistKey(query);
+    db.prepare(
+      `INSERT INTO watchlist_tombstones(user_id, key, query, updated_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(user_id, key) DO UPDATE SET
+         query = excluded.query,
+         updated_at = MAX(watchlist_tombstones.updated_at, excluded.updated_at)`
+    ).run(scope, key, query, now);
+    db.prepare(
+      `DELETE FROM watchlist_tombstones WHERE user_id = ? AND key NOT IN (
+         SELECT key FROM watchlist_tombstones WHERE user_id = ?
+         ORDER BY updated_at DESC, key DESC LIMIT 100
+       )`
+    ).run(scope, scope);
+    return true;
   });
 }
 

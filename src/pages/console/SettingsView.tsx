@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { BellRing, Check, Monitor, RefreshCw, Save, TriangleAlert } from "lucide-react";
 import { useOutletContext } from "react-router-dom";
 import { TelegramConnect } from "../../components/TelegramConnect";
+import { SyncConnect } from "../../components/SyncConnect";
 import { DataTransfer } from "../../components/DataTransfer";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import {
@@ -423,6 +424,16 @@ export function SettingsView() {
                   notifications.refresh();
                 }}
               />}
+              {!mini && (
+                <SyncConnect
+                  onSynced={() => {
+                    notifications.refresh();
+                    watchlists.refresh();
+                    stats.refresh();
+                    coverage.refresh();
+                  }}
+                />
+              )}
               <dl className="sourcelist setlist">
                 <div>
                   <dt>Режим</dt>

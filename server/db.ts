@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS listings (
   status TEXT NOT NULL DEFAULT 'new',
   is_repost INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
-  phone_processed_at INTEGER
+  phone_processed_at INTEGER,
+  state_updated_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_listings_caught ON listings(caught_at DESC);
 CREATE INDEX IF NOT EXISTS idx_listings_source_caught ON listings(source, caught_at DESC);
@@ -75,8 +76,47 @@ CREATE TABLE IF NOT EXISTS watchlists (
   notify INTEGER NOT NULL DEFAULT 1,
   min_discount_pct REAL,
   created_at INTEGER NOT NULL,
-  matches_total INTEGER NOT NULL DEFAULT 0
+  matches_total INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS watchlist_tombstones (
+  user_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  query TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(user_id, key)
+);
+CREATE INDEX IF NOT EXISTS idx_watchlist_tombstones_user_updated
+  ON watchlist_tombstones(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  telegram_user_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL,
+  last_seen_at INTEGER NOT NULL,
+  last_sync_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_devices_user_created ON devices(telegram_user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS device_link_requests (
+  id TEXT PRIMARY KEY,
+  code_hash TEXT NOT NULL UNIQUE,
+  poll_hash TEXT NOT NULL,
+  device_name TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  telegram_user_id TEXT,
+  chat_id TEXT,
+  username TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  decided_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_device_link_requests_expires ON device_link_requests(expires_at);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -197,6 +237,11 @@ function migrateSchema(db: Db): void {
   if (!names.has("user_id")) {
     db.exec("ALTER TABLE watchlists ADD COLUMN user_id TEXT NOT NULL DEFAULT 'default'");
   }
+  if (!names.has("updated_at")) {
+    db.exec("ALTER TABLE watchlists ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0");
+  }
+  // Старые поиски получают время последнего изменения, равное времени создания.
+  db.exec("UPDATE watchlists SET updated_at = created_at WHERE updated_at IS NULL OR updated_at <= 0");
   db.exec("CREATE INDEX IF NOT EXISTS idx_watchlists_user ON watchlists(user_id, active)");
   const notificationColumns = db.prepare("PRAGMA table_info(notifications)").all() as unknown as { name: string }[];
   if (!notificationColumns.some((c) => c.name === "user_id")) {
@@ -217,6 +262,14 @@ function migrateSchema(db: Db): void {
   if (!listingNames.has("discovery_kind")) {
     db.exec("ALTER TABLE listings ADD COLUMN discovery_kind TEXT");
   }
+  if (!listingNames.has("state_updated_at")) {
+    db.exec("ALTER TABLE listings ADD COLUMN state_updated_at INTEGER");
+  }
+  // Legacy-отметки владельца до появления синхронизации получают время обнаружения лота.
+  db.exec(
+    `UPDATE listings SET state_updated_at = caught_at
+     WHERE state_updated_at IS NULL AND (favorite = 1 OR status != 'new')`
+  );
   // Старым лотам без истории цен — начальный замер по текущей цене и моменту обнаружения.
   // Условие NOT EXISTS делает бэкфилл идемпотентным и не создаёт meta-ключей пустой базе.
   db.exec(
@@ -502,6 +555,7 @@ export interface ListingRow {
   is_repost: number;
   created_at: number;
   phone_processed_at: number | null;
+  state_updated_at: number | null;
   /** Есть только в выборках ленты (подзапрос по alerts). */
   alert_count?: number;
   /** Есть только в выборках ленты/алертов (подзапрос по последнему изменению цены). */

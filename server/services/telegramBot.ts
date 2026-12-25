@@ -1,7 +1,20 @@
 import { setTimeout as wait } from "node:timers/promises";
+import {
+  DEVICE_ID_RE,
+  DEVICE_LINK_START_PREFIX,
+  DEVICE_REQUEST_ID_RE,
+  devicePlatformLabel
+} from "../../shared/devices";
 import { NOTIFICATION_LIMITS } from "../../shared/notifications";
 import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../shared/telegram";
 import { getMeta, setMeta, withTransaction, type Db } from "../db";
+import {
+  confirmDeviceLink,
+  denyDeviceLink,
+  inspectDeviceLinkCode,
+  listDevices,
+  revokeDevice
+} from "./deviceAuth";
 import { getFastModeState, setFastModeEnabled } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
 import { DEFAULT_PROFILE_ID, ensureUserProfile, resolveUserId } from "./profiles";
@@ -61,6 +74,7 @@ const COMMANDS = [
   { command: "status", description: "Статус и поиски" },
   { command: "alerts", description: "Сигналы и избранное" },
   { command: "settings", description: "Настройки" },
+  { command: "devices", description: "Устройства и синхронизация" },
   { command: "fast", description: "Fast-режим" },
   { command: "help", description: "Меню и команды" }
 ];
@@ -240,7 +254,9 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     const rows: unknown[][] = [];
     const nav: unknown[] = [];
     if (section) nav.push({ text: "🔄 Обновить", callback_data: section });
-    const back = section === "searches" ? "status" : section === "favorites" ? "alerts" : null;
+    const back = section === "searches" ? "status"
+      : section === "favorites" ? "alerts"
+      : section === "devices" ? "settings" : null;
     if (back) nav.push({ text: "⬅️ Назад", callback_data: back });
     if (nav.length) rows.push(nav);
     if (section === "status") {
@@ -263,7 +279,14 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
           ? { text: "⏸ Пауза", callback_data: "pause" }
           : { text: "▶️ Включить", callback_data: "resume" }
       ]);
+      rows.push([{ text: "💻 Устройства", callback_data: "devices" }]);
       rows.push([{ text: "📤 Экспорт", callback_data: "export" }, { text: "📥 Импорт", callback_data: "import" }]);
+    }
+    if (section === "devices") {
+      for (const device of listDevices(db, scope).slice(0, 10)) {
+        const shortName = device.name.length > 28 ? `${device.name.slice(0, 27)}…` : device.name;
+        rows.push([{ text: `🗑 Отвязать: ${shortName}`, callback_data: `dl_rev:${device.id}` }]);
+      }
     }
     rows.push([{ text: "⬅️ В меню", callback_data: "menu" }]);
     return { inline_keyboard: rows };
@@ -352,6 +375,30 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       "Отправьте «-» или «сброс», чтобы убрать ограничение. «отмена» — вернуться назад.";
   }
 
+  function formatDeviceDate(ms: number): string {
+    const d = new Date(ms);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function devicesText(scope: string): string {
+    const items = listDevices(db, scope);
+    if (!items.length) {
+      return "💻 Устройства синхронизации\nПока нет привязанных устройств.\n\n" +
+        "Откройте SWEEP на компьютере, укажите адрес сервера и нажмите «Привязать устройство» — " +
+        "ссылка откроет этого бота для подтверждения.";
+    }
+    const lines = items.map((device) => {
+      const synced = device.lastSyncAt
+        ? `последняя синхронизация ${formatDeviceDate(device.lastSyncAt)}`
+        : "ещё не синхронизировалось";
+      return `• ${device.name} (${devicePlatformLabel(device.platform)}) — ${synced}`;
+    });
+    return `💻 Устройства синхронизации\n${lines.join("\n")}\n\n` +
+      "Синхронизируются поиски, настройки уведомлений и отметки объявлений (избранное и статусы). " +
+      "«Отвязать» отзывает доступ устройства.";
+  }
+
   function screen(section: string, scope: string): { text: string; reply_markup: unknown } {
     switch (section) {
       case "status": return { text: statusText(scope), reply_markup: sectionKeyboard("status", scope) };
@@ -359,6 +406,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       case "alerts": return { text: alertsText(scope), reply_markup: sectionKeyboard("alerts", scope) };
       case "favorites": return { text: favoritesText(scope), reply_markup: sectionKeyboard("favorites", scope) };
       case "settings": return { text: settingsText(scope), reply_markup: sectionKeyboard("settings", scope) };
+      case "devices": return { text: devicesText(scope), reply_markup: sectionKeyboard("devices", scope) };
       case "notify_filter": return { text: filterText(scope), reply_markup: filterKeyboard(scope) };
       case "price": return { text: priceText(scope), reply_markup: priceKeyboard(scope) };
       default: return { text: MAIN_TEXT, reply_markup: menuKeyboard() };
@@ -429,6 +477,33 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       enqueue(() => api("sendMessage", payload).catch(() => undefined));
       return Promise.resolve();
     };
+    if (cmd === "/start" && code && code.startsWith(DEVICE_LINK_START_PREFIX) && !extra) {
+      const inspected = inspectDeviceLinkCode(db, code.slice(DEVICE_LINK_START_PREFIX.length), now());
+      if (inspected.status === "pending") {
+        return reply(
+          "💻 Подтверждение привязки устройства\n\n" +
+            `Устройство: ${inspected.deviceName}\nПлатформа: ${devicePlatformLabel(inspected.platform)}\n\n` +
+            "После подтверждения этот пульт сможет синхронизировать с вашим аккаунтом поиски, настройки уведомлений " +
+            "и отметки объявлений (избранное и статусы).\n" +
+            "Подтверждайте только если вы сами создали эту ссылку в пульте.",
+          {
+            inline_keyboard: [
+              [
+                { text: "✅ Подтвердить", callback_data: `dl_yes:${inspected.requestId}` },
+                { text: "❌ Отклонить", callback_data: `dl_no:${inspected.requestId}` }
+              ],
+              [{ text: "⬅️ В меню", callback_data: "menu" }]
+            ]
+          }
+        );
+      }
+      const message = inspected.status === "expired"
+        ? "Срок действия ссылки привязки устройства истёк. Создайте новую ссылку в пульте."
+        : inspected.status === "processed"
+          ? "Эта заявка на привязку уже обработана. Если нужно привязать устройство заново, создайте новую ссылку в пульте."
+          : "Ссылка привязки устройства недействительна. Создайте новую ссылку в пульте.";
+      return reply(message, menuKeyboard());
+    }
     if (m.document) {
       const waiting = getMeta(db, previewKey) === "waiting";
       const doc = m.document;
@@ -511,6 +586,10 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         const view = screen("settings", scope);
         return reply(view.text, view.reply_markup);
       }
+      case "/devices": {
+        const view = screen("devices", scope);
+        return reply(view.text, view.reply_markup);
+      }
       case "/app": {
         const url = miniAppUrl();
         if (!url) return reply("Мини-приложение ещё не настроено. Уведомления могут работать без него.");
@@ -575,6 +654,65 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     };
     clearInput(scope);
     const action = q.data ?? "";
+    if (action.startsWith("dl_yes:") || action.startsWith("dl_no:")) {
+      const approve = action.startsWith("dl_yes:");
+      const requestId = action.slice(action.indexOf(":") + 1);
+      if (!DEVICE_REQUEST_ID_RE.test(requestId)) {
+        answer("Заявка не найдена");
+        return;
+      }
+      const info = { username: q.from?.username ?? null, firstName: q.from?.first_name ?? null };
+      const res = approve
+        ? confirmDeviceLink(db, requestId, id, info, now())
+        : denyDeviceLink(db, requestId, id, info, now());
+      if (res.ok) {
+        if (approve) {
+          answer("Устройство привязано");
+          edit(
+            `✅ Устройство «${res.deviceName}» (${devicePlatformLabel(res.platform)}) привязано к вашему Telegram-аккаунту.\n` +
+              "Откройте пульт на устройстве — синхронизация запустится по кнопке «Синхронизировать» " +
+              "или автоматически в течение 30 секунд.",
+            {
+              inline_keyboard: [
+                [{ text: "💻 Устройства", callback_data: "devices" }],
+                [{ text: "⬅️ В меню", callback_data: "menu" }]
+              ]
+            }
+          );
+        } else {
+          answer("Привязка отклонена");
+          edit("❌ Привязка устройства отклонена. Пульт не получит доступ к вашему аккаунту.", {
+            inline_keyboard: [[{ text: "⬅️ В меню", callback_data: "menu" }]]
+          });
+        }
+        return;
+      }
+      const reason = res.reason === "expired"
+        ? "Срок действия ссылки истёк. Создайте новую ссылку в пульте."
+        : res.reason === "processed"
+          ? "Заявка уже обработана."
+          : res.reason === "forbidden"
+            ? "Нет доступа к заявке."
+            : "Заявка не найдена или уже обработана.";
+      answer(reason);
+      edit(`⚠️ ${reason}`, { inline_keyboard: [[{ text: "⬅️ В меню", callback_data: "menu" }]] });
+      return;
+    }
+    if (action.startsWith("dl_rev:")) {
+      const deviceId = action.slice("dl_rev:".length);
+      if (!DEVICE_ID_RE.test(deviceId)) {
+        answer("Устройство не найдено");
+        return;
+      }
+      const revoked = revokeDevice(db, deviceId, scope);
+      const view = screen("devices", scope);
+      answer(revoked ? "Устройство отвязано" : "Устройство уже отвязано");
+      edit(
+        `${revoked ? "🗑 Устройство отвязано, доступ пульта отозван." : "Устройство не найдено."}\n\n${view.text}`,
+        view.reply_markup
+      );
+      return;
+    }
     if (action === "price:min" || action === "price:max") {
       setMeta(db, profileKey(K.input, scope), action);
       answer("Жду число");

@@ -5,6 +5,7 @@ import {
   NOTIFICATION_LIMITS,
   NOTIFICATION_RETRY_DELAYS_MS,
   NOTIFICATION_SETTINGS_META_KEY,
+  NOTIFICATION_SETTINGS_UPDATED_META_KEY,
   isQuietHours,
   mergeNotificationSettings,
   notificationPriority,
@@ -90,23 +91,40 @@ export function getNotificationSettings(db: Db, userId?: string | number | null)
   }
 }
 
+function settingsUpdatedAtKey(db: Db, userId?: string | number | null): string {
+  const scope = resolveUserId(db, userId);
+  return isDefaultUser(db, scope)
+    ? NOTIFICATION_SETTINGS_UPDATED_META_KEY
+    : `${NOTIFICATION_SETTINGS_UPDATED_META_KEY}:${scope}`;
+}
+
+/** Время последнего сохранения настроек уведомлений (0 — ни разу не сохранялись). */
+export function getNotificationSettingsUpdatedAt(db: Db, userId?: string | number | null): number {
+  const raw = Number(getMeta(db, settingsUpdatedAtKey(db, userId)));
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
+}
+
 export function saveNotificationSettings(
   db: Db,
   settings: NotificationSettings,
-  userId?: string | number | null
+  userId?: string | number | null,
+  updatedAt: number = Date.now()
 ): void {
   setMeta(db, settingsKey(db, userId), JSON.stringify(settings));
+  const stamp = Number.isFinite(updatedAt) && updatedAt >= 0 ? Math.trunc(updatedAt) : Date.now();
+  setMeta(db, settingsUpdatedAtKey(db, userId), String(stamp));
 }
 
 export function patchNotificationSettings(
   db: Db,
   patch: unknown,
-  userId?: string | number | null
+  userId?: string | number | null,
+  now: number = Date.now()
 ): { ok: true; settings: NotificationSettings } | { ok: false; error: string } {
   const current = getNotificationSettings(db, userId);
   const merged = mergeNotificationSettings(current, patch);
   if (!merged.ok) return merged;
-  saveNotificationSettings(db, merged.settings, userId);
+  saveNotificationSettings(db, merged.settings, userId, now);
   return merged;
 }
 
