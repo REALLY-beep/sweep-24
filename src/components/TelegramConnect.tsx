@@ -26,7 +26,7 @@ import { isTelegramMiniApp, openExternalUrl } from "../lib/telegram";
 
 const BOT_QR = qrSvgPath(TELEGRAM_OFFICIAL_BOT_URL);
 
-/** Ищет #pair=CODE (или ?pair=CODE) в адресе страницы, чтобы подставить код из ссылки бота. */
+/** Ищет #pair=CODE (или ?pair=CODE) в адресе страницы для совместимости со старыми ссылками бота. */
 function readPairFromLocation(): string {
   if (typeof window === "undefined") return "";
   try {
@@ -125,7 +125,7 @@ export function TelegramConnectView({
               В главном меню выберите «💻 Подключенные устройства» → «➕ Подключить устройство».
             </li>
             <li>
-              Получите код (или ссылку), укажите адрес сервера и код ниже — пульт подключится и начнёт обмениваться
+              Получите код и адрес сервера, укажите их ниже — пульт подключится и начнёт обмениваться
               поисками, избранным, статусами и настройками уведомлений в обе стороны.
             </li>
           </ol>
@@ -222,7 +222,7 @@ export function TelegramConnectView({
           <>
             <p className="setfield__hint">
               Получите код в боте @{TELEGRAM_OFFICIAL_BOT_USERNAME} → «Подключенные устройства» → «Подключить
-              устройство» и введите его здесь. Если бот прислал ссылку, её можно вставить в поле «Код из бота» целиком.
+              устройство» и введите его здесь. Адрес сервера синхронизации бот тоже покажет в сообщении с кодом.
             </p>
             <div className="tg-connect__fields">
               <label className="setfield" htmlFor="tg-sync-url">
@@ -239,7 +239,7 @@ export function TelegramConnectView({
                   onChange={(event) => onUrlChange(event.target.value)}
                 />
                 <span className="setfield__hint">
-                  HTTPS-адрес пульта на телефоне. Если вставить ссылку из бота, адрес возьмётся из неё.
+                  HTTPS-адрес пульта на телефоне — его бот показывает в сообщении с кодом (без пути и параметров).
                 </span>
               </label>
               <label className="setfield" htmlFor="tg-pair-code">
@@ -256,7 +256,7 @@ export function TelegramConnectView({
                   onChange={(event) => onCodeChange(event.target.value)}
                 />
                 <span className="setfield__hint">
-                  8 символов, действует 10 минут. Можно вставить ссылку вида https://…/#pair=ABCD-EFGH.
+                  8 символов, действует 10 минут. Введите код из сообщения бота.
                 </span>
               </label>
               <label className="setfield" htmlFor="tg-device-name">

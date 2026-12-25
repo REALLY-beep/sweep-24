@@ -512,7 +512,7 @@ export async function pollSyncLink(db: Db, opts: SyncClientOptions = {}): Promis
 }
 
 export interface SyncPairOptions extends SyncClientOptions {
-  /** Код из бота (ABCD-EFGH) или ссылка подключения https://host/#pair=ABCD-EFGH. */
+  /** Код из бота (ABCD-EFGH) или для совместимости старая ссылка https://host/#pair=ABCD-EFGH. */
   code?: unknown;
   /** Адрес сервера синхронизации из формы ПК; если пусто — берётся из ссылки или сохранённый. */
   url?: unknown;

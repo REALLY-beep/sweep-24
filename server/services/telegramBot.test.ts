@@ -479,7 +479,7 @@ describe("Telegram-бот: устройства и привязка пульта
     ]);
   });
 
-  it("pair_new создаёт одноразовый код, показывает его с TTL и ссылкой #pair=CODE и хранит только хеш", async () => {
+  it("pair_new создаёт одноразовый код, показывает его с TTL и адрес сервера без #pair= и хранит только хеш", async () => {
     const { calls, db } = await runUpdates([cb(1, "pair_new")]);
 
     const answer = calls.find((c) => c.method === "answerCallbackQuery");
@@ -492,7 +492,10 @@ describe("Telegram-бот: устройства и привязка пульта
     expect(match).not.toBeNull();
     const code = match![1];
     expect(text).toContain("10 минут");
-    expect(text).toContain(`https://example.test/#pair=${code}`);
+    expect(text).toContain("Адрес сервера синхронизации:\nhttps://example.test");
+    expect(text).not.toContain("#pair=");
+    expect(text).not.toContain(`https://example.test/`);
+    expect(text).toContain("введите код в поле «Код из бота»");
     expect(flatButtons(edit!.body.reply_markup).map((b) => b.callback_data)).toEqual([
       "pair_new",
       "devices",
@@ -515,7 +518,19 @@ describe("Telegram-бот: устройства и привязка пульта
     expect(listDevices(db, "42").map((d) => d.name)).toEqual(["ПК из кода"]);
   });
 
-  it("pair_new без Mini App показывает код и запасную инструкцию вместо ссылки", async () => {
+  it("pair_new показывает только origin сервера, даже если в miniAppUrl есть путь, параметры и хеш", async () => {
+    const { calls } = await runUpdates([cb(1, "pair_new")], {
+      setup: (db) => setMeta(db, K.mini, "https://sync.example.kz:8443/console?x=1#pair=OLD")
+    });
+
+    const text = String(calls.find((c) => c.method === "editMessageText")!.body.text);
+    expect(text).toContain("Адрес сервера синхронизации:\nhttps://sync.example.kz:8443");
+    expect(text).not.toContain("/console");
+    expect(text).not.toContain("?x=1");
+    expect(text).not.toContain("#pair=");
+  });
+
+  it("pair_new без Mini App показывает код и инструкцию без адреса и ссылки", async () => {
     const { calls, db } = await runUpdates([cb(1, "pair_new")], {
       setup: (db) => setMeta(db, K.mini, "")
     });
@@ -526,7 +541,9 @@ describe("Telegram-бот: устройства и привязка пульта
     expect(text).toMatch(/Код: [A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}/);
     expect(text).toContain("10 минут");
     expect(text).not.toContain("#pair=");
-    expect(text).toContain("Если бот показывает ссылку");
+    expect(text).not.toContain("https://");
+    expect(text).not.toContain("Адрес сервера синхронизации:\n");
+    expect(text).toContain("укажите адрес сервера синхронизации и введите код в поле «Код из бота»");
     expect(flatButtons(edit!.body.reply_markup).map((b) => b.callback_data)).toEqual([
       "pair_new",
       "devices",

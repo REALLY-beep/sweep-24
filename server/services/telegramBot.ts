@@ -2,7 +2,6 @@ import { setTimeout as wait } from "node:timers/promises";
 import {
   DEVICE_ID_RE,
   DEVICE_LINK_START_PREFIX,
-  DEVICE_PAIR_LINK_PARAM,
   DEVICE_REQUEST_ID_RE,
   devicePlatformLabel
 } from "../../shared/devices";
@@ -403,13 +402,11 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       "«Подключить устройство» создаёт код для пульта на ПК, «Отвязать» отзывает доступ устройства.";
   }
 
-  function pairLink(code: string): string | null {
+  function pairServerOrigin(): string | null {
     const base = miniAppUrl();
     if (!base) return null;
     try {
-      const url = new URL(base);
-      url.hash = `${DEVICE_PAIR_LINK_PARAM}=${code}`;
-      return url.toString();
+      return new URL(base).origin;
     } catch {
       return null;
     }
@@ -732,17 +729,17 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     if (action === "pair_new") {
       try {
         const created = createDevicePairCode(db, String(id), now());
-        const link = pairLink(created.code);
+        const serverOrigin = pairServerOrigin();
         answer("Код создан");
         edit(
           "➕ Подключить устройство\n\n" +
             `Код: ${created.code}\n` +
             `Действует до ${formatDeviceDate(created.expiresAt)} (10 минут). Код одноразовый.\n\n` +
-            "На компьютере откройте SWEEP → «Настройки» → «Telegram и очередь», укажите адрес сервера " +
-            "синхронизации и введите код в поле «Код из бота». " +
-            (link
-              ? `Либо вставьте на ПК ссылку:\n${link}`
-              : "Если бот показывает ссылку — её можно вставить целиком."),
+            "На компьютере откройте SWEEP → «Настройки» → «Telegram и очередь»" +
+            (serverOrigin
+              ? " и введите код в поле «Код из бота».\n" +
+                `Адрес сервера синхронизации:\n${serverOrigin}`
+              : ", укажите адрес сервера синхронизации и введите код в поле «Код из бота»."),
           {
             inline_keyboard: [
               [{ text: "🔄 Новый код", callback_data: "pair_new" }],

@@ -5,6 +5,17 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.3] — 2026-12-25
+
+### Fixed
+
+- **Bot pairing message without `#pair=`:** after «➕ Подключить устройство» (`pair_new`) the bot now shows the one-time `XXXX-XXXX` code separately and, when a Mini App URL is configured, the bare server origin (e.g. `https://sweep.example.kz`, with any path/query/hash stripped) under «Адрес сервера синхронизации:» so it can be copied straight into the «Адрес сервера синхронизации» field. The `https://…/#pair=CODE` link is no longer sent; without a Mini App URL the message keeps instructions without an address. Parsing of legacy `#pair=CODE` links in `POST /api/sync/pair` and the «Код из бота» field remains for compatibility.
+- **UI and docs:** `TelegramConnect.tsx` hints, `ManualView.tsx`, `README.md`, `README.ru.md` and comments in `shared/devices.ts` / `server/services/syncClient.ts` now describe the address and code as separate fields instead of pasting a link.
+
+### Changed
+
+- **Tests and version:** `server/services/telegramBot.test.ts` (23 tests) checks the bare origin, origin-only trimming of `miniAppUrl` and the no-Mini-App fallback; the suite is now **574 tests in 44 files**. Version bumped to 0.9.3 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release archive name updated to `SWEEP-24-0.9.3-win32-x64.zip`.
+
 ## [0.9.2] — 2026-12-25
 
 ### Added

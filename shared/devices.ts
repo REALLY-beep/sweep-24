@@ -35,13 +35,13 @@ export function formatDevicePairCode(code: string): string {
 
 export interface DevicePairInput {
   code: string;
-  /** Origin сервера, если пользователь вставил ссылку подключения вместо кода. */
+  /** Origin сервера, если в поле вставили старую ссылку подключения вместо кода (совместимость). */
   serverUrl: string | null;
 }
 
 /**
- * Разбирает поле «Код из бота»: сам код (ABCD-EFGH, abcd efgh) или ссылку
- * https://host/#pair=ABCD-EFGH, которую бот показывает при настроенном Mini App.
+ * Разбирает поле «Код из бота»: сам код (ABCD-EFGH, abcd efgh) или для совместимости
+ * старую ссылку https://host/#pair=ABCD-EFGH (бот её больше не показывает).
  */
 export function parseDevicePairInput(raw: unknown): DevicePairInput | null {
   if (typeof raw !== "string") return null;
