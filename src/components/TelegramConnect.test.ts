@@ -1,17 +1,15 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { SyncLocalStatusDTO } from "../../shared/sync";
 import type { TelegramConnectionDTO } from "../../shared/telegram";
-import { isTelegramMiniApp } from "../lib/telegram";
-import { useNow } from "../lib/useNow";
-import { connectTelegramToken, publicHttpsOrigin, TelegramConnect } from "./TelegramConnect";
+import { formatDateTime } from "../lib/format";
+import type { SyncConnectState } from "../lib/syncConnect";
+import { isTelegramMiniApp, openExternalUrl } from "../lib/telegram";
+import { TelegramConnect, TelegramConnectView, type TelegramConnectViewProps } from "./TelegramConnect";
 
 const apiMock = vi.hoisted(() => ({
-  telegramConfigure: vi.fn(),
-  telegramLink: vi.fn(),
-  telegramMiniApp: vi.fn(),
-  testNotification: vi.fn(),
-  telegramDisconnect: vi.fn(),
+  pairSync: vi.fn(),
   telegramRemoveConfiguration: vi.fn()
 }));
 
@@ -24,10 +22,12 @@ vi.mock("../lib/telegram", () => ({
   isTelegramMiniApp: vi.fn(),
   openExternalUrl: vi.fn()
 }));
-vi.mock("../lib/useNow", () => ({ useNow: vi.fn() }));
 
 const NOW = 1_800_000_000_000;
-const unconfigured: TelegramConnectionDTO = {
+const SERVER_URL = "https://sync.example.kz";
+const DEVICE_ID = `dev_${"A".repeat(22)}`;
+
+const BASE_CONNECTION: TelegramConnectionDTO = {
   provider: "disabled",
   configured: false,
   linked: false,
@@ -37,241 +37,340 @@ const unconfigured: TelegramConnectionDTO = {
   miniAppUrl: null,
   lastError: null
 };
-const connected: TelegramConnectionDTO = {
-  ...unconfigured,
+
+const PERSONAL_CONNECTION: TelegramConnectionDTO = {
+  ...BASE_CONNECTION,
   provider: "personal",
   configured: true,
   linked: true,
   username: "sweep_test_bot",
   linkedAt: NOW
 };
-const miniReady: TelegramConnectionDTO = {
-  ...connected,
-  miniAppUrl: "https://sweep.example.kz/"
+
+const UNLINKED: SyncLocalStatusDTO = {
+  serverUrl: null,
+  linked: false,
+  deviceId: null,
+  deviceName: null,
+  platform: null,
+  accountName: null,
+  accountUsername: null,
+  linkedAt: null,
+  lastSyncAt: null,
+  lastAttemptAt: null,
+  lastError: null,
+  revision: 0,
+  pending: null
 };
 
-function render(status: TelegramConnectionDTO) {
-  return renderToStaticMarkup(createElement(TelegramConnect, {
-    status, refresh: vi.fn()
-  }));
-}
+const LINKED: SyncLocalStatusDTO = {
+  ...UNLINKED,
+  serverUrl: SERVER_URL,
+  linked: true,
+  deviceId: DEVICE_ID,
+  deviceName: "Рабочий ПК",
+  platform: "windows",
+  accountName: "Алиса",
+  accountUsername: "alice_kz",
+  linkedAt: NOW,
+  lastSyncAt: NOW + 500,
+  lastAttemptAt: NOW + 500,
+  revision: 4
+};
 
-function stubPublicHttps(hostname: string, origin = `https://${hostname}`) {
-  vi.stubGlobal("window", { location: { hostname, protocol: "https:", origin } });
+const EMPTY_STATE: SyncConnectState = {
+  status: null,
+  loading: false,
+  loaded: false,
+  busy: null,
+  note: null,
+  linkUrl: null,
+  urlDraft: null,
+  nameDraft: null,
+  codeDraft: null
+};
+
+function renderView(
+  partial: Partial<SyncConnectState> = {},
+  props: Partial<TelegramConnectViewProps> = {}
+): string {
+  const state: SyncConnectState = { ...EMPTY_STATE, ...partial };
+  return renderToStaticMarkup(createElement(TelegramConnectView, {
+    state,
+    connection: BASE_CONNECTION,
+    platform: "windows",
+    onRefreshSync: vi.fn(),
+    onUrlChange: vi.fn(),
+    onCodeChange: vi.fn(),
+    onDeviceNameChange: vi.fn(),
+    onPair: vi.fn(),
+    onRunSync: vi.fn(),
+    onUnlink: vi.fn(),
+    onOpenBot: vi.fn(),
+    ...props
+  }));
 }
 
 beforeEach(() => {
   vi.resetAllMocks();
-  vi.stubGlobal("window", { location: { hostname: "localhost" } });
   vi.mocked(isTelegramMiniApp).mockReturnValue(false);
-  vi.mocked(useNow).mockReturnValue(NOW);
 });
 
 afterEach(() => vi.unstubAllGlobals());
 
-describe("TelegramConnect: подключение личного бота", () => {
-  it("предлагает создать личного бота через @BotFather и не рекламирует автономного бота", () => {
-    const html = render(unconfigured);
-    expect(html).toMatch(/<button\b[^>]*>Подключить бота<\/button>/);
-    expect(html).toContain("Личный бот в Telegram");
-    expect(html).toContain("@BotFather");
-    expect(html).toContain("отдельный сервер синхронизации не нужен");
-    expect(html).not.toContain("@sweep24_kz_bot");
-    expect(html).not.toContain("автономный");
-    expect(html).not.toMatch(/tg-token|tg-mini-url|Сохранить и зайти/);
-  });
-
-  it("показывает подсказку об одноразовой ссылке и точный обратный отсчёт", () => {
-    const html = render({ ...connected, linked: false, linkedAt: null, pairing: { expiresAt: NOW + 125_000 } });
-    expect(html).toContain("Ожидаем подтверждение в Telegram");
-    expect(html).toMatch(/«Запустить».*@sweep_test_bot.*02:05/);
-    expect(html).toContain("Ссылка одноразовая");
-    expect(html).toMatch(/<button\b[^>]*>Получить новую ссылку<\/button>/);
-    expect(html).not.toContain("Mini App на телефоне");
-  });
-
-  it("сообщает об истёкшей ссылке и предлагает получить новую", () => {
-    const html = render({ ...connected, linked: false, linkedAt: null, pairing: { expiresAt: NOW } });
-    expect(html).toContain("Срок действия ссылки истёк");
-    expect(html).toMatch(/<button\b[^>]*>Получить новую ссылку<\/button>/);
-  });
-
-  it("для настроенного, но ещё не привязанного бота предлагает «Зайти»", () => {
-    const html = render({ ...connected, linked: false, linkedAt: null });
-    expect(html).toContain("Бот уже настроен");
-    expect(html).toMatch(/<button\b[^>]*>Зайти<\/button>/);
-  });
-
-  it("после привязки показывает проверку связи, памятку и явный блок Mini App на телефоне", () => {
-    const html = render(connected);
-    expect(html).toContain("Подключено · @sweep_test_bot");
-    expect(html).toMatch(/<button\b[^>]*>Проверить связь<\/button>/);
-    expect(html).toMatch(/<button\b[^>]*>Открыть бота<\/button>/);
-    expect(html).toMatch(/<button\b[^>]*>Отключить<\/button>/);
-    expect(html).toContain("Как получать уведомления на телефоне");
-    expect(html).toContain("Разрешите уведомления Telegram");
-    expect(html).toContain('class="tg-connect__mini" aria-label="Mini App на телефоне"');
-    expect(html).toContain("<strong>Mini App на телефоне</strong>");
-    expect(html).toContain("«App»");
-    expect(html).toContain("общей базой ПК");
-    expect(html).toContain("отдельный сервер синхронизации не нужен");
-    expect(html).toContain('id="tg-mini-url"');
-    expect(html).toMatch(/<button\b[^>]*>Сохранить адрес<\/button>/);
-    expect(html).not.toMatch(/<button\b[^>]*>Удалить адрес<\/button>/);
-    expect(html).toContain("Обычный локальный адрес не подходит");
-    expect(html).toMatch(/<button\b[^>]*>Удалить бота с этого ПК<\/button>/);
-    expect(html).toContain("/help");
-    expect(html).not.toContain("Синхронизация с Telegram");
-    expect(html).not.toContain("@sweep24_kz_bot");
-  });
-
-  it("не ломается без привязки и показывает только первичное подключение", () => {
-    const html = render({ ...connected, linked: false, linkedAt: null, username: null });
-    expect(html).toMatch(/<button\b[^>]*>Зайти<\/button>/);
-    expect(html).not.toContain("Mini App на телефоне");
-    expect(html).not.toContain("Как получать уведомления на телефоне");
-  });
-});
-
-describe("TelegramConnect: Mini App на публичном HTTPS-адресе", () => {
-  it("показывает сохранённый адрес и кнопку удаления", () => {
-    const html = render(miniReady);
-    expect(html).toMatch(/id="tg-mini-url"[^>]*value="https:\/\/sweep\.example\.kz\/"/);
-    expect(html).toMatch(/<button\b[^>]*>Удалить адрес<\/button>/);
-    expect(html).toContain("Отправьте боту /app");
-    expect(html).toContain("закройте публичный доступ к пульту");
-  });
-
-  it("автоматически подставляет window.location.origin, если пульт открыт по публичному HTTPS", () => {
-    stubPublicHttps("sweep.example.kz");
-    const html = render(connected);
-    expect(html).toMatch(/id="tg-mini-url"[^>]*value="https:\/\/sweep\.example\.kz"/);
-    expect(html).toContain("Публичный HTTPS-адрес этого пульта подставлен автоматически.");
-    expect(html).not.toContain("Обычный локальный адрес не подходит");
-  });
-
-  it("сохранённый адрес имеет приоритет над origin этого пульта", () => {
-    stubPublicHttps("other.example.kz");
-    const html = render(miniReady);
-    expect(html).toMatch(/id="tg-mini-url"[^>]*value="https:\/\/sweep\.example\.kz\/"/);
-    expect(html).not.toContain('value="https://other.example.kz"');
-    expect(html).not.toContain("подставлен автоматически");
-  });
-
-  it("не скрывает настройку на удалённом веб-пульте и работает без локального адреса", () => {
-    stubPublicHttps("console.example.test");
-    const html = render(unconfigured);
-    expect(html).toMatch(/<button\b[^>]*>Подключить бота<\/button>/);
-    expect(html).not.toContain("локальном пульте на ПК");
-    expect(html).not.toMatch(/tg-token|tg-mini-url/);
-  });
-
-  it.each([
-    "localhost",
-    "app.localhost",
-    "printer.local",
-    "127.0.0.1",
-    "10.0.0.1",
-    "172.16.0.1",
-    "172.31.255.254",
-    "192.168.1.20",
-    "169.254.10.5",
-    "[::1]",
-    "0.0.0.0"
-  ])("не подставляет локальный или частный HTTPS-адрес %s", (hostname) => {
-    stubPublicHttps(hostname);
-    expect(publicHttpsOrigin()).toBe("");
-  });
-
-  it.each(["sweep.example.kz", "172.15.0.1", "172.32.0.1", "8.8.8.8"])(
-    "подставляет публичный HTTPS-origin %s",
-    (hostname) => {
-      stubPublicHttps(hostname);
-      expect(publicHttpsOrigin()).toBe(`https://${hostname}`);
-    }
-  );
-
-  it("не подставляет origin без HTTPS и вне браузера", () => {
-    vi.stubGlobal("window", { location: { hostname: "sweep.example.kz", protocol: "http:", origin: "http://sweep.example.kz" } });
-    expect(publicHttpsOrigin()).toBe("");
-    vi.stubGlobal("window", undefined);
-    expect(publicHttpsOrigin()).toBe("");
-  });
-});
-
-describe("TelegramConnect: ошибки токена", () => {
-  it("для 401 показывает понятную ошибку и действия «Заменить токен» / «Удалить бота с этого ПК»", () => {
-    const html = render({ ...connected, lastError: "401: токен отклонён" });
-    expect(html).toMatch(/class="tg-connect__alert" role="alert"/);
-    expect(html).toContain(
-      "Telegram отклонил токен. Получите новый токен в @BotFather и нажмите «Заменить токен» или удалите бота с этого ПК."
-    );
-    expect(html).toMatch(/<button\b[^>]*>Заменить токен<\/button>/);
-    expect((html.match(/>Удалить бота с этого ПК</g) ?? []).length).toBe(2);
-    expect(html).toContain("Подключено · @sweep_test_bot");
-  });
-
-  it("для нерасшифрованного токена показывает ошибку и те же действия", () => {
-    const html = render({ ...unconfigured, provider: "personal", lastError: "Не удалось расшифровать токен" });
-    expect(html).toContain("Не удалось прочитать сохранённый токен");
-    expect(html).toMatch(/<button\b[^>]*>Заменить токен<\/button>/);
-    expect((html.match(/>Удалить бота с этого ПК</g) ?? []).length).toBe(2);
-  });
-
-  it("для временной ошибки 429 показывает alert, но не предлагает замену токена", () => {
-    const html = render({ ...connected, lastError: "429: превышен лимит Telegram" });
-    expect(html).toContain('role="alert"');
-    expect(html).toContain("Telegram временно ограничил запросы");
-    expect(html).not.toMatch(/<button\b[^>]*>Заменить токен<\/button>/);
-    expect((html.match(/>Удалить бота с этого ПК</g) ?? []).length).toBe(1);
-  });
-
-  it("не показывает alert для режима совместимости", () => {
-    const html = render({ ...connected, provider: "legacy", lastError: "401: токен отклонён" });
-    expect(html).not.toContain('class="tg-connect__alert"');
-  });
-});
-
-describe("TelegramConnect: режим совместимости и Mini App", () => {
-  it("в режиме совместимости оставляет проверку связи и скрывает Mini App и удаление", () => {
-    const html = render({ ...connected, provider: "legacy", username: null });
-    expect(html).toContain("Подключено · режим совместимости");
-    expect(html).toContain("Подключён канал уведомлений");
-    expect(html).toMatch(/<button\b[^>]*>Проверить связь<\/button>/);
-    expect(html).not.toContain("Mini App на телефоне");
+describe("TelegramConnect: QR и переход в существующего бота", () => {
+  it("рисует локальный QR на @sweep24_kz_bot, кнопку открытия и шаги получения кода без мастера токена", () => {
+    const html = renderView();
+    expect(html).toContain('class="tg-connect__qr"');
+    expect(html).toMatch(/<svg[^>]*role="img"[^>]*aria-label="QR-код для открытия @sweep24_kz_bot"/s);
+    expect(html).toContain("<rect");
+    expect(html).toMatch(/<path[^>]*d="M[^"]+"[^>]*fill="#000"/s);
+    expect(html).toContain("Бот @sweep24_kz_bot");
+    expect(html).toMatch(/<button\b[^>]*>.*?Открыть бота в Telegram<\/button>/s);
+    expect(html).toContain("💻 Подключенные устройства");
+    expect(html).toContain("➕ Подключить устройство");
+    expect(html).not.toContain("@BotFather");
+    expect(html).not.toContain("tg-token");
     expect(html).not.toContain("tg-mini-url");
-    expect(html).not.toContain("Удалить бота с этого ПК");
+    expect(html).not.toContain("Mini App");
+    expect(html).not.toContain("Личный бот");
+    expect(html).not.toContain("Сохранить и зайти");
   });
 
-  it("скрывает управление ботом внутри Mini App даже на локальном адресе", () => {
-    vi.mocked(isTelegramMiniApp).mockReturnValue(true);
-    expect(render(unconfigured)).toBe("");
-    expect(render(connected)).toBe("");
+  it("обёртка TelegramConnect в SSR показывает тот же QR и кнопку бота, а не старую форму", () => {
+    const html = renderToStaticMarkup(createElement(TelegramConnect, {
+      status: BASE_CONNECTION,
+      refresh: vi.fn()
+    }));
+    expect(html).toContain('aria-label="QR-код для открытия @sweep24_kz_bot"');
+    expect(html).toContain("Открыть бота в Telegram");
+    expect(html).not.toContain("@BotFather");
+    expect(html).not.toContain("tg-token");
+    expect(html).not.toContain("tg-mini-url");
   });
 });
 
-describe("connectTelegramToken", () => {
-  it("после сохранения нового токена создаёт ссылку, если чат ещё не привязан", async () => {
-    apiMock.telegramConfigure.mockResolvedValueOnce({ ...connected, linked: false, linkedAt: null });
-    apiMock.telegramLink.mockResolvedValueOnce({ url: "https://t.me/sweep_test_bot?start=code", expiresAt: NOW + 600_000 });
-    await expect(connectTelegramToken("123:new-token")).resolves.toEqual({
-      linked: false,
-      link: { url: "https://t.me/sweep_test_bot?start=code", expiresAt: NOW + 600_000 }
+describe("TelegramConnectView (SSR)", () => {
+  it("показывает загрузку, обновление и кнопку повтора без статуса", () => {
+    const loading = renderView({ loading: true });
+    expect(loading).toContain("Загружаю состояние синхронизации…");
+    expect(loading).toContain("spinner");
+    expect(loading).not.toContain("<input");
+
+    const refreshing = renderView({ loading: true, loaded: true });
+    expect(refreshing).toContain("Обновляю состояние синхронизации…");
+
+    const failed = renderView({ loaded: true });
+    expect(failed).toMatch(/<button\b[^>]*>.*?ПОВТОРИТЬ<\/button>/s);
+    expect(failed).not.toContain("Загружаю состояние синхронизации…");
+  });
+
+  it("в несвязанном состоянии показывает поля адреса, кода и имени, черновики и кнопку «Подключить»", () => {
+    const html = renderView({
+      status: UNLINKED,
+      urlDraft: " https://sync.example.kz ",
+      codeDraft: "ABCD-EFGH",
+      nameDraft: "  Мой ПК "
     });
-    expect(apiMock.telegramConfigure).toHaveBeenCalledWith("123:new-token");
-    expect(apiMock.telegramLink).toHaveBeenCalledTimes(1);
+    expect(html).toContain('id="tg-sync-url"');
+    expect(html).toMatch(/<input[^>]*id="tg-sync-url"[^>]*value=" https:\/\/sync\.example\.kz "/);
+    expect(html).toContain('id="tg-pair-code"');
+    expect(html).toMatch(/<input[^>]*id="tg-pair-code"[^>]*value="ABCD-EFGH"/);
+    expect(html).toContain('id="tg-device-name"');
+    expect(html).toMatch(/<input[^>]*id="tg-device-name"[^>]*maxLength="64"[^>]*value="  Мой ПК "/i);
+    expect(html).toContain("АДРЕС СЕРВЕРА СИНХРОНИЗАЦИИ");
+    expect(html).toContain("КОД ИЗ БОТА");
+    expect(html).toContain("НАЗВАНИЕ УСТРОЙСТВА");
+    expect(html).toMatch(/<button\b[^>]*>.*?Подключить<\/button>/s);
+    expect(html).not.toContain(">Синхронизировать<");
+    expect(html).not.toContain(">Отвязать<");
+    expect(html).not.toContain("РЕВИЗИЯ");
   });
 
-  it("не создаёт новую ссылку, если тот же бот уже привязан к чату", async () => {
-    apiMock.telegramConfigure.mockResolvedValueOnce(connected);
-    await expect(connectTelegramToken("123:rotated-token")).resolves.toEqual({ linked: true, link: null });
-    expect(apiMock.telegramConfigure).toHaveBeenCalledWith("123:rotated-token");
-    expect(apiMock.telegramLink).not.toHaveBeenCalled();
+  it("в несвязанном состоянии блокирует кнопку во время подключения и показывает заметки", () => {
+    const busy = renderView({
+      status: UNLINKED,
+      urlDraft: SERVER_URL,
+      codeDraft: "ABCD-EFGH",
+      busy: "pair"
+    });
+    expect(busy).toMatch(/<button[^>]*disabled=""[^>]*>.*?Подключить<\/button>/s);
+    expect(busy).toContain("spinner--sm");
+
+    const ok = renderView({ status: UNLINKED, note: { type: "ok", text: "Готово" } });
+    expect(ok).toContain("notice notice--ok");
+    expect(ok).toContain('role="status"');
+    expect(ok).toContain("Готово");
+
+    const err = renderView({ status: UNLINKED, note: { type: "err", text: "Ошибка кода" } });
+    expect(err).toContain("notice notice--err");
+    expect(err).toContain('role="alert"');
+    expect(err).toContain("Ошибка кода");
   });
 
-  it("не создаёт ссылку, если Telegram не принял новый токен", async () => {
-    apiMock.telegramConfigure.mockRejectedValueOnce(new Error("Проверьте токен"));
-    await expect(connectTelegramToken("bad")).rejects.toThrow("Проверьте токен");
-    expect(apiMock.telegramLink).not.toHaveBeenCalled();
+  it("в связанном состоянии показывает устройство, аккаунт, сервер, ревизию, ошибку и кнопки синхронизации/отвязки", () => {
+    const html = renderView({
+      status: { ...LINKED, lastError: "Сеть недоступна" },
+      busy: "run"
+    });
+    expect(html).toContain("Рабочий ПК · Windows");
+    expect(html).toContain("@alice_kz");
+    expect(html).toContain(SERVER_URL);
+    expect(html).toContain("РЕВИЗИЯ 4");
+    expect(html).toContain(formatDateTime(NOW));
+    expect(html).toContain(formatDateTime(NOW + 500));
+    expect(html).toContain("Последняя ошибка: Сеть недоступна");
+    expect(html).toContain("Автосинхронизация каждые 30 с. Сервер — источник истины.");
+    expect(html).not.toContain("<input");
+    expect(html).not.toContain("Код из бота");
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>.*?Синхронизировать<\/button>/s);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>.*?Отвязать<\/button>/s);
+    expect(html).toContain("spinner--sm");
+
+    const ready = renderView({
+      status: { ...LINKED, lastError: null, lastSyncAt: null },
+      busy: null
+    });
+    expect(ready).toContain("ещё не было");
+    expect(ready).not.toContain("disabled");
+    expect(ready).toContain(">Синхронизировать<");
+    expect(ready).toContain(">Отвязать<");
+  });
+
+  it("показывает ошибку канала уведомлений и подтверждение удаления бота только для personal", () => {
+    const alert = renderView(
+      { status: UNLINKED },
+      {
+        connection: { ...PERSONAL_CONNECTION, lastError: "401: токен отклонён" },
+        onAskRemove: vi.fn()
+      }
+    );
+    expect(alert).toContain('class="tg-connect__alert" role="alert"');
+    expect(alert).toContain("Канал уведомлений на этом ПК: 401: токен отклонён");
+    expect(alert).toContain("Сохранённый на этом ПК токен не подходит. Подключение по коду из бота работает независимо.");
+    expect(alert).toMatch(/<button\b[^>]*>Удалить бота с этого ПК<\/button>/);
+    expect(alert).not.toContain("Заменить токен");
+    expect(alert).not.toContain("Mini App");
+
+    const rateLimit = renderView(
+      { status: UNLINKED },
+      {
+        connection: { ...PERSONAL_CONNECTION, lastError: "429: превышен лимит Telegram" },
+        onAskRemove: vi.fn()
+      }
+    );
+    expect(rateLimit).toContain('class="tg-connect__alert" role="alert"');
+    expect(rateLimit).not.toContain("не подходит");
+
+    const undecryptable = renderView(
+      { status: UNLINKED },
+      {
+        connection: { ...PERSONAL_CONNECTION, lastError: "Не удалось расшифровать токен" },
+        onAskRemove: vi.fn()
+      }
+    );
+    expect(undecryptable).toContain("Сохранённый на этом ПК токен не подходит");
+
+    const withoutRemove = renderView(
+      { status: UNLINKED },
+      { connection: { ...PERSONAL_CONNECTION, lastError: "401: токен отклонён" } }
+    );
+    expect(withoutRemove).toContain('class="tg-connect__alert" role="alert"');
+    expect(withoutRemove).not.toContain("Удалить бота с этого ПК");
+  });
+
+  it("показывает «Проверить связь» только для связанного personal-канала без ошибки и блокирует на время проверки", () => {
+    const ready = renderView(
+      { status: UNLINKED },
+      { connection: PERSONAL_CONNECTION, onAskRemove: vi.fn(), onTest: vi.fn() }
+    );
+    expect(ready).toMatch(/<button\b[^>]*>.*?Проверить связь<\/button>/s);
+    expect(ready).toContain("не чаще раза в 30 с");
+
+    const busy = renderView(
+      { status: UNLINKED },
+      { connection: PERSONAL_CONNECTION, onTest: vi.fn(), testing: true }
+    );
+    expect(busy).toMatch(/<button[^>]*disabled=""[^>]*>.*?Проверить связь<\/button>/s);
+
+    const withError = renderView(
+      { status: UNLINKED },
+      {
+        connection: { ...PERSONAL_CONNECTION, lastError: "401: токен отклонён" },
+        onTest: vi.fn()
+      }
+    );
+    expect(withError).not.toContain("Проверить связь");
+
+    for (const provider of ["legacy", "disabled"] as const) {
+      const html = renderView(
+        { status: UNLINKED },
+        { connection: { ...PERSONAL_CONNECTION, provider }, onTest: vi.fn() }
+      );
+      expect(html, provider).not.toContain("Проверить связь");
+    }
+  });
+
+  it("показывает подтверждение удаления канала и не выводит его для legacy/disabled", () => {
+    const confirm = renderView(
+      { status: UNLINKED },
+      {
+        connection: PERSONAL_CONNECTION,
+        onAskRemove: vi.fn(),
+        onConfirmRemove: vi.fn(),
+        onCancelRemove: vi.fn(),
+        confirmRemove: true,
+        channelNote: { text: "Не удалось удалить бота", error: true }
+      }
+    );
+    expect(confirm).toContain("Удалить бота с этого ПК?");
+    expect(confirm).toMatch(/<button\b[^>]*>Подтвердить<\/button>/);
+    expect(confirm).toMatch(/<button\b[^>]*>Отмена<\/button>/);
+    expect(confirm).toContain('role="alert"');
+    expect(confirm).toContain("Не удалось удалить бота");
+
+    const busy = renderView(
+      { status: UNLINKED },
+      {
+        connection: PERSONAL_CONNECTION,
+        onAskRemove: vi.fn(),
+        onConfirmRemove: vi.fn(),
+        onCancelRemove: vi.fn(),
+        confirmRemove: true,
+        channelBusy: true
+      }
+    );
+    expect(busy).toContain("Выполняется…");
+    expect(busy).toMatch(/<button[^>]*disabled=""[^>]*>Подтвердить<\/button>/s);
+    expect(busy).toMatch(/<button[^>]*disabled=""[^>]*>Отмена<\/button>/s);
+
+    for (const provider of ["legacy", "disabled"] as const) {
+      const html = renderView(
+        { status: UNLINKED },
+        {
+          connection: { ...PERSONAL_CONNECTION, provider, lastError: "401: токен отклонён" },
+          onAskRemove: vi.fn()
+        }
+      );
+      expect(html, provider).not.toContain('class="tg-connect__alert"');
+      expect(html, provider).not.toContain("Удалить бота с этого ПК");
+      if (provider === "legacy") {
+        expect(html).toContain("работает в режиме совместимости");
+      }
+    }
+  });
+
+  it("скрывает блок внутри Mini App даже на локальном адресе", () => {
+    vi.mocked(isTelegramMiniApp).mockReturnValue(true);
+    expect(renderToStaticMarkup(createElement(TelegramConnect, {
+      status: BASE_CONNECTION,
+      refresh: vi.fn()
+    }))).toBe("");
+    expect(renderToStaticMarkup(createElement(TelegramConnect, {
+      status: PERSONAL_CONNECTION,
+      refresh: vi.fn()
+    }))).toBe("");
+    expect(openExternalUrl).not.toHaveBeenCalled();
+    expect(apiMock.telegramRemoveConfiguration).not.toHaveBeenCalled();
   });
 });

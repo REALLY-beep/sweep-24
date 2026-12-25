@@ -152,12 +152,18 @@ describe("DataTransfer: отображение", () => {
   it("SettingsView показывает Telegram, «Перенос данных» и переключатель Fast-режима даже без загруженных уведомлений", () => {
     const html = renderToStaticMarkup(createElement(SettingsView));
     expect(html).toContain("Telegram и очередь");
-    expect(html).toContain("Личный бот в Telegram");
+    expect(html).toContain("Бот @sweep24_kz_bot");
+    expect(html).toContain("Открыть бота в Telegram");
+    expect(html).toContain('aria-label="QR-код для открытия @sweep24_kz_bot"');
     expect(html).toContain("Перенос данных");
     expect(html).toContain("Скачать файл");
     expect(html).toContain("Выбрать файл");
     expect(html).toContain("Fast-режим");
     expect(html).toContain('aria-label="Включить или выключить fast-режим"');
+    expect(html).not.toContain("Личный бот в Telegram");
+    expect(html).not.toContain("Mini App на телефоне");
+    expect(html).not.toContain("@BotFather");
+    expect(html).not.toContain("tg-token");
     expect(html).not.toContain("Синхронизация с Telegram");
     expect(html).not.toContain("Привязать устройство");
   });

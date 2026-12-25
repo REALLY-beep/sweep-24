@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { FastifyInstance, HTTPMethods, InjectOptions } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -6,6 +7,7 @@ import {
   DEVICE_REQUEST_ID_RE,
   DEVICE_TOKEN_RE,
   TELEGRAM_DEVICE_LINK_TTL_MS,
+  TELEGRAM_DEVICE_PAIR_TTL_MS,
   TELEGRAM_DEVICE_TOKEN_HEADER,
   type DevicePlatform
 } from "../shared/devices";
@@ -19,9 +21,10 @@ import {
 } from "../shared/sync";
 import { buildApp } from "./app";
 import { getMeta, openDb, setMeta } from "./db";
-import { confirmDeviceLink, denyDeviceLink, inspectDeviceLinkCode, revokeDevice } from "./services/deviceAuth";
+import { confirmDeviceLink, createDevicePairCode, denyDeviceLink, inspectDeviceLinkCode, revokeDevice } from "./services/deviceAuth";
 import { getNotificationSettings, patchNotificationSettings } from "./services/notifications";
 import { createWatchlist, getWatchlists } from "./services/queries";
+import { ensureUserProfile } from "./services/profiles";
 import { getSyncDeviceToken } from "./services/syncClient";
 import type { SecretCipher } from "./services/telegramConnection";
 
@@ -39,6 +42,10 @@ const cipher: SecretCipher = {
 };
 
 const cleanup: (() => Promise<void> | void)[] = [];
+
+function sha256(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
 
 beforeEach(() => {
   vi.stubGlobal("fetch", vi.fn(async () => {
@@ -437,6 +444,118 @@ describe("Публичные маршруты привязки устройст�
     expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_link_requests").get()).toEqual({ n: 0 });
     expect(remote.db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 1 });
   });
+
+  it("POST /api/device-pair доступен удалённо без device-заголовка, проверяет тела и обменивает код одноразово", async () => {
+    const remote = makeRemote({ owner: "42" });
+    const code = createDevicePairCode(remote.db, "42", NOW);
+    const stored = remote.db.prepare("SELECT * FROM device_pair_codes").get() as Record<string, unknown>;
+    expect(stored.code_hash).toBe(sha256(code.code.replace("-", "")));
+    expect(JSON.stringify(stored)).not.toContain(code.code.replace("-", ""));
+
+    const invalidBodies: { body?: unknown; raw?: string; status: number }[] = [
+      { body: [], status: 400 },
+      { body: { code: code.code, extra: true }, status: 400 },
+      { body: { code: 42, name: "ПК" }, status: 400 },
+      { body: { code: code.code, name: 42 }, status: 400 },
+      { body: { code: code.code, platform: 42 }, status: 400 },
+      { body: { code: "short", name: "ПК" }, status: 400 },
+      { body: { code: code.code, name: "   " }, status: 400 },
+      { body: { code: code.code, name: "x".repeat(65) }, status: 400 },
+      { body: { code: code.code, name: "ПК\nПК" }, status: 400 }
+    ];
+    for (const item of invalidBodies) {
+      const res = await injectRemote(remote.app, "POST", "/api/device-pair", { body: item.body, raw: item.raw });
+      expect(res.statusCode, JSON.stringify(item.body ?? item.raw)).toBe(item.status);
+      expect(res.json()).toEqual({ error: expect.any(String) });
+    }
+    // Неудачные попытки не сжигают код.
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 1 });
+
+    const unknown = await injectRemote(remote.app, "POST", "/api/device-pair", {
+      body: { code: "ZZZZ-ZZZZ", name: "ПК", platform: "windows" }
+    });
+    expect(unknown.statusCode).toBe(404);
+    expect(unknown.json()).toEqual({ error: expect.stringContaining("не найден") });
+
+    const ok = await injectRemote(remote.app, "POST", "/api/device-pair", {
+      body: { code: code.code.toLowerCase(), name: "  ПК по коду  ", platform: "win32" }
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.headers["cache-control"]).toBe("no-store");
+    const linked = ok.json() as {
+      status: string;
+      deviceToken: string;
+      device: Record<string, unknown>;
+      account: { name: string; username: string | null };
+    };
+    expect(linked.status).toBe("linked");
+    expect(linked.deviceToken).toMatch(DEVICE_TOKEN_RE);
+    expect(linked.device).toMatchObject({
+      id: expect.stringMatching(DEVICE_ID_RE),
+      name: "ПК по коду",
+      platform: "windows",
+      telegramUserId: "42",
+      createdAt: NOW,
+      lastSeenAt: NOW,
+      lastSyncAt: null
+    });
+    expect(linked.account).toEqual({ name: "Telegram", username: null });
+
+    const deviceRow = remote.db.prepare("SELECT * FROM devices").get() as Record<string, unknown>;
+    expect(deviceRow.token_hash).toBe(sha256(linked.deviceToken));
+    expect(JSON.stringify(deviceRow)).not.toContain(linked.deviceToken);
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 0 });
+
+    // Код одноразовый: повторный обмен — 404, устройство остаётся одно.
+    const again = await injectRemote(remote.app, "POST", "/api/device-pair", {
+      body: { code: code.code, name: "Второй ПК", platform: "windows" }
+    });
+    expect(again.statusCode).toBe(404);
+    expect(again.json()).toEqual({ error: expect.stringContaining("не найден") });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 1 });
+
+    // Истёкший код — 410, запись удаляется.
+    remote.setNow(NOW + 1_000);
+    const expiring = createDevicePairCode(remote.db, "42", NOW + 1_000);
+    expect(expiring.expiresAt).toBe(NOW + 1_000 + TELEGRAM_DEVICE_PAIR_TTL_MS);
+    remote.setNow(expiring.expiresAt);
+    const expired = await injectRemote(remote.app, "POST", "/api/device-pair", {
+      body: { code: expiring.code, name: "Поздний ПК", platform: "windows" }
+    });
+    expect(expired.statusCode).toBe(410);
+    expect(expired.json()).toEqual({ error: expect.stringContaining("истёк") });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 0 });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 1 });
+  });
+
+  it("POST /api/device-pair ограничивает перебор кода: 429 с Retry-After, окно сбрасывается через 10 минут", async () => {
+    const remote = makeRemote({ owner: "42" });
+    for (let i = 0; i < 30; i++) {
+      const res = await injectRemote(remote.app, "POST", "/api/device-pair", {
+        body: { code: "ZZZZ-ZZZZ", name: "ПК", platform: "windows" }
+      });
+      expect(res.statusCode, `attempt ${i + 1}`).toBe(404);
+    }
+    const code = createDevicePairCode(remote.db, "42", NOW);
+    const blocked = await injectRemote(remote.app, "POST", "/api/device-pair", {
+      body: { code: code.code, name: "ПК", platform: "windows" }
+    });
+    expect(blocked.statusCode).toBe(429);
+    expect(blocked.headers["retry-after"]).toMatch(/^\d+$/);
+    expect(Number(blocked.headers["retry-after"])).toBeGreaterThanOrEqual(1);
+    expect(blocked.json()).toEqual({ error: expect.stringContaining("Слишком много попыток") });
+    // Пока лимит не остыл, даже верный код не обменивается и устройство не создаётся.
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 0 });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 1 });
+
+    remote.setNow(NOW + 10 * 60_000);
+    const fresh = createDevicePairCode(remote.db, "42", NOW + 10 * 60_000);
+    const ok = await injectRemote(remote.app, "POST", "/api/device-pair", {
+      body: { code: fresh.code, name: "ПК", platform: "windows" }
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ status: "linked", deviceToken: expect.stringMatching(DEVICE_TOKEN_RE) });
+  });
 });
 
 describe("Защита маршрутов синхронизации и устройств", () => {
@@ -644,6 +763,7 @@ describe("Локальные маршруты пульта", () => {
   const localRoutes: [string, string][] = [
     ["GET", "/api/sync/status"],
     ["POST", "/api/sync/server"],
+    ["POST", "/api/sync/pair"],
     ["POST", "/api/sync/link/start"],
     ["POST", "/api/sync/link/poll"],
     ["DELETE", "/api/sync/link"],
@@ -686,6 +806,13 @@ describe("Локальные маршруты пульта", () => {
       ["POST", "/api/sync/link/start", { body: [] }],
       ["POST", "/api/sync/link/start", { raw: "[]", headers: { "content-type": "application/json" } }],
       ["POST", "/api/sync/link/poll", { body: { extra: true } }],
+      ["POST", "/api/sync/pair", { body: [] }],
+      ["POST", "/api/sync/pair", { body: {} }],
+      ["POST", "/api/sync/pair", { body: { code: 42 } }],
+      ["POST", "/api/sync/pair", { body: { code: "ABCD-EFGH", url: 42 } }],
+      ["POST", "/api/sync/pair", { body: { code: "ABCD-EFGH", deviceName: 42 } }],
+      ["POST", "/api/sync/pair", { body: { code: "ABCD-EFGH", platform: 42 } }],
+      ["POST", "/api/sync/pair", { body: { code: "ABCD-EFGH", extra: true } }],
       ["POST", "/api/sync/run", { body: { extra: true } }]
     ];
     for (const [method, url, opts] of invalidBodies) {
@@ -864,5 +991,169 @@ describe("Локальные маршруты пульта", () => {
     expect(expired.statusCode).toBe(200);
     expect(expired.json()).toMatchObject({ status: "expired", local: { linked: false, pending: null } });
     expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_link_requests").get()).toEqual({ n: 0 });
+  });
+
+  it("POST /api/sync/pair обменивает код из бота на привязку, сохраняет адрес и разрешает синк", async () => {
+    const remote = makeRemote({ owner: "42" });
+    const remoteFetch = injectFetch(remote.app);
+    const local = makeLocal(remoteFetch);
+    local.setNow(NOW);
+    remote.setNow(NOW);
+    ensureUserProfile(remote.db, "42", { username: "alice_kz", firstName: "Алиса" }, NOW);
+    const pair = createDevicePairCode(remote.db, "42", NOW);
+
+    const res = await injectLocal(local.app, "POST", "/api/sync/pair", {
+      body: { code: pair.code, url: REMOTE_URL, deviceName: "  ПК по коду  ", platform: "windows" }
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { status: string; local: Record<string, unknown> };
+    expect(body.status).toBe("linked");
+    expect(body.local).toMatchObject({
+      serverUrl: REMOTE_URL,
+      linked: true,
+      deviceId: expect.stringMatching(DEVICE_ID_RE),
+      deviceName: "ПК по коду",
+      platform: "windows",
+      accountName: "Алиса",
+      accountUsername: "alice_kz",
+      linkedAt: NOW,
+      lastSyncAt: null,
+      lastAttemptAt: null,
+      lastError: null,
+      revision: 0,
+      pending: null
+    });
+
+    const token = getSyncDeviceToken(local.db, cipher);
+    expect(token).toMatch(DEVICE_TOKEN_RE);
+    const metaDump = (local.db.prepare("SELECT value FROM meta").all() as { value: string }[])
+      .map((r) => r.value)
+      .join("\n");
+    expect(metaDump).not.toContain(token);
+    expect(getMeta(local.db, "sync.device_id")).toBe(body.local.deviceId);
+
+    const remoteDevice = remote.db.prepare(
+      "SELECT telegram_user_id, name, platform, token_hash, last_sync_at AS lastSyncAt FROM devices"
+    ).get() as { telegram_user_id: string; name: string; platform: string; token_hash: string; lastSyncAt: number | null };
+    expect(remoteDevice).toMatchObject({
+      telegram_user_id: "42",
+      name: "ПК по коду",
+      platform: "windows",
+      lastSyncAt: null
+    });
+    expect(remoteDevice.token_hash).toBe(sha256(token!));
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 0 });
+
+    // Привязка рабочая: ручной синк сразу проходит, а статус возвращает данные устройства.
+    const run = await injectLocal(local.app, "POST", "/api/sync/run");
+    expect(run.statusCode).toBe(200);
+    expect(run.json()).toMatchObject({
+      status: "ok",
+      report: { revision: 1, watchlistCount: 0, listingStateCount: 0, syncedAt: NOW }
+    });
+    const status = await injectLocal(local.app, "GET", "/api/sync/status");
+    expect(status.json()).toMatchObject({
+      serverUrl: REMOTE_URL,
+      linked: true,
+      deviceName: "ПК по коду",
+      accountName: "Алиса",
+      lastSyncAt: NOW,
+      lastError: null
+    });
+    expect(remote.db.prepare("SELECT last_sync_at AS lastSyncAt FROM devices").get()).toEqual({ lastSyncAt: NOW });
+  });
+
+  it("POST /api/sync/pair принимает ссылку #pair=CODE без поля url и берёт адрес сервера из неё", async () => {
+    const remote = makeRemote({ owner: "42" });
+    const remoteFetch = injectFetch(remote.app);
+    const local = makeLocal(remoteFetch);
+    local.setNow(NOW);
+    remote.setNow(NOW);
+    const pair = createDevicePairCode(remote.db, "42", NOW);
+    const link = `${REMOTE_URL}/#pair=${pair.code}`;
+
+    const res = await injectLocal(local.app, "POST", "/api/sync/pair", { body: { code: link } });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { status: string; local: Record<string, unknown> };
+    expect(body.status).toBe("linked");
+    expect(body.local).toMatchObject({
+      serverUrl: REMOTE_URL,
+      linked: true,
+      deviceName: "Устройство SWEEP",
+      platform: "other",
+      accountName: "Telegram",
+      accountUsername: null,
+      pending: null
+    });
+    expect(remote.db.prepare("SELECT name, platform, telegram_user_id AS userId FROM devices").get()).toEqual({
+      name: "Устройство SWEEP",
+      platform: "other",
+      userId: "42"
+    });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 0 });
+  });
+
+  it("POST /api/sync/pair: без адреса 400, повтор кода 404, истёкший код 410, уже привязано 409, сеть 502", async () => {
+    const remote = makeRemote({ owner: "42" });
+    const remoteFetch = injectFetch(remote.app);
+    remote.setNow(NOW);
+
+    // Без сохранённого адреса и без url код не может найти сервер — 400, код на сервере цел.
+    const local = makeLocal(remoteFetch);
+    local.setNow(NOW);
+    const pair = createDevicePairCode(remote.db, "42", NOW);
+    const noUrl = await injectLocal(local.app, "POST", "/api/sync/pair", { body: { code: pair.code } });
+    expect(noUrl.statusCode).toBe(400);
+    expect(noUrl.json()).toEqual({ error: expect.stringContaining("адрес сервера") });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 1 });
+
+    // Сеть недоступна — 502, код не тратится.
+    const offline = makeLocal();
+    const offlineRes = await injectLocal(offline.app, "POST", "/api/sync/pair", {
+      body: { code: pair.code, url: REMOTE_URL, deviceName: "ПК" }
+    });
+    expect(offlineRes.statusCode).toBe(502);
+    expect(offlineRes.json()).toEqual({ error: "Не удалось связаться с сервером синхронизации" });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 1 });
+
+    // С тем же кодом и адресом привязка проходит.
+    const ok = await injectLocal(local.app, "POST", "/api/sync/pair", {
+      body: { code: pair.code, url: REMOTE_URL, deviceName: "ПК", platform: "windows" }
+    });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ status: "linked", local: { linked: true, deviceName: "ПК" } });
+
+    // Уже привязанное устройство не перепривязывается другим кодом — 409, новый код не тратится.
+    const next = createDevicePairCode(remote.db, "42", NOW);
+    const linked = await injectLocal(local.app, "POST", "/api/sync/pair", {
+      body: { code: next.code, url: REMOTE_URL, deviceName: "Второй ПК" }
+    });
+    expect(linked.statusCode).toBe(409);
+    expect(linked.json()).toEqual({ error: "Устройство уже привязано. Сначала отвяжите его." });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes WHERE telegram_user_id = '42'").get())
+      .toEqual({ n: 1 });
+
+    // Повтор использованного кода на другом ПК — 404 от сервера.
+    const other = makeLocal(remoteFetch);
+    other.setNow(NOW);
+    const reused = await injectLocal(other.app, "POST", "/api/sync/pair", {
+      body: { code: pair.code, url: REMOTE_URL, deviceName: "Другой ПК" }
+    });
+    expect(reused.statusCode).toBe(404);
+    expect(reused.json()).toEqual({ error: expect.stringContaining("не найден") });
+    const otherStatus = await injectLocal(other.app, "GET", "/api/sync/status");
+    expect(otherStatus.json()).toMatchObject({ serverUrl: REMOTE_URL, linked: false, deviceId: null });
+
+    // Истёкший код — 410 от сервера.
+    remote.setNow(NOW + TELEGRAM_DEVICE_PAIR_TTL_MS + 1);
+    const late = makeLocal(remoteFetch);
+    late.setNow(NOW + TELEGRAM_DEVICE_PAIR_TTL_MS + 1);
+    const expired = await injectLocal(late.app, "POST", "/api/sync/pair", {
+      body: { code: next.code, url: REMOTE_URL, deviceName: "Поздний ПК" }
+    });
+    expect(expired.statusCode).toBe(410);
+    expect(expired.json()).toEqual({ error: expect.stringContaining("истёк") });
+    const lateStatus = await injectLocal(late.app, "GET", "/api/sync/status");
+    expect(lateStatus.json()).toMatchObject({ linked: false, deviceId: null });
   });
 });

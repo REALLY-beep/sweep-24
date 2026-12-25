@@ -20,6 +20,7 @@ import type {
   SyncLinkPollDTO,
   SyncLinkStartDTO,
   SyncLocalStatusDTO,
+  SyncPairResultDTO,
   SyncRunResponseDTO,
   SyncServerSettingsDTO
 } from "../../shared/sync";
@@ -167,6 +168,11 @@ export const api = {
     }),
   startSyncLink: (payload: { deviceName?: string; platform?: string }) =>
     request<SyncLinkStartDTO>("/sync/link/start", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  pairSync: (payload: { code: string; url?: string; deviceName?: string; platform?: string }) =>
+    request<SyncPairResultDTO>("/sync/pair", {
       method: "POST",
       body: JSON.stringify(payload)
     }),

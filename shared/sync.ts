@@ -108,6 +108,12 @@ export interface SyncServerSettingsDTO {
   local: SyncLocalStatusDTO;
 }
 
+/** Ответ локального пульта после обмена кода из бота на device-токен. */
+export interface SyncPairResultDTO {
+  status: "linked";
+  local: SyncLocalStatusDTO;
+}
+
 /** Канонический ключ поиска: регистр и лишние пробелы не создают дубликатов. */
 export function syncWatchlistKey(query: string): string {
   return query.replace(/\s+/g, " ").trim().toLowerCase();

@@ -1,7 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SyncLocalStatusDTO } from "../../shared/sync";
+import type { SyncLocalStatusDTO, SyncRunResponseDTO } from "../../shared/sync";
 import { formatDateTime } from "../lib/format";
 import {
   createSyncConnectController,
@@ -18,6 +18,7 @@ vi.mock("../lib/api", () => ({
     saveSyncServer: vi.fn(),
     startSyncLink: vi.fn(),
     pollSyncLink: vi.fn(),
+    pairSync: vi.fn(),
     unlinkSync: vi.fn(),
     runSync: vi.fn()
   }
@@ -386,6 +387,193 @@ describe("createSyncConnectController", () => {
     });
   });
 
+  it("pair обменивает код из бота, сохраняет адрес, очищает черновики и запускает синк", async () => {
+    vi.mocked(api.syncStatus).mockResolvedValue(UNLINKED);
+    const schedule = vi.fn((_fn: () => void, _ms: number) => 1);
+    const controller = createSyncConnectController({
+      platform: "windows",
+      schedule,
+      cancelSchedule: vi.fn()
+    });
+    controller.start();
+    await settle();
+
+    controller.setUrl("  https://sync.example.kz  ");
+    controller.setCode(" abcd-efgh ");
+    controller.setDeviceName("  Мой ПК  ");
+    const linkedNow: SyncLocalStatusDTO = {
+      ...LINKED,
+      serverUrl: "https://sync.example.kz",
+      deviceName: "Мой ПК",
+      linkedAt: NOW + 700
+    };
+    vi.mocked(api.pairSync).mockResolvedValueOnce({ status: "linked", local: linkedNow });
+    let resolveRun!: (value: SyncRunResponseDTO) => void;
+    vi.mocked(api.runSync).mockReturnValueOnce(
+      new Promise<SyncRunResponseDTO>((resolve) => {
+        resolveRun = resolve;
+      })
+    );
+    vi.mocked(api.syncStatus).mockResolvedValue(linkedNow);
+
+    await controller.pair();
+    expect(api.pairSync).toHaveBeenCalledWith({
+      code: "abcd-efgh",
+      url: "https://sync.example.kz",
+      deviceName: "Мой ПК",
+      platform: "windows"
+    });
+    expect(controller.getState()).toMatchObject({
+      status: linkedNow,
+      busy: "run",
+      linkUrl: null,
+      codeDraft: null,
+      urlDraft: null,
+      nameDraft: null,
+      note: null
+    });
+    expect(api.runSync).toHaveBeenCalledTimes(1);
+
+    resolveRun({
+      status: "ok",
+      report: { revision: 5, watchlistCount: 2, listingStateCount: 1, syncedAt: NOW + 900 }
+    });
+    await settle();
+    expect(api.syncStatus).toHaveBeenCalledTimes(2);
+    expect(controller.getState()).toMatchObject({
+      status: linkedNow,
+      busy: null,
+      note: { type: "ok", text: "Синхронизировано: поисков 2, отметок 1, ревизия 5." }
+    });
+    expect(schedule).not.toHaveBeenCalled();
+  });
+
+  it("pair по ссылке #pair=CODE берёт адрес сервера из ссылки и не требует поля URL", async () => {
+    vi.mocked(api.syncStatus).mockResolvedValue(UNLINKED);
+    const controller = createSyncConnectController({ platform: "macos" });
+    controller.start();
+    await settle();
+
+    const link = "https://sync.example.kz/#pair=ABCD-EFGH";
+    controller.setCode(link);
+    const linkedNow: SyncLocalStatusDTO = {
+      ...LINKED,
+      serverUrl: "https://sync.example.kz",
+      platform: "macos",
+      deviceName: "Компьютер macOS"
+    };
+    vi.mocked(api.pairSync).mockResolvedValueOnce({ status: "linked", local: linkedNow });
+    vi.mocked(api.runSync).mockResolvedValueOnce({
+      status: "ok",
+      report: { revision: 1, watchlistCount: 0, listingStateCount: 0, syncedAt: NOW + 800 }
+    });
+    vi.mocked(api.syncStatus).mockResolvedValue(linkedNow);
+
+    await controller.pair();
+    await settle();
+    expect(api.pairSync).toHaveBeenCalledWith({
+      code: link,
+      deviceName: "Компьютер macOS",
+      platform: "macos"
+    });
+    expect(vi.mocked(api.pairSync).mock.calls[0][0]).not.toHaveProperty("url");
+    expect(controller.getState()).toMatchObject({
+      status: linkedNow,
+      busy: null,
+      codeDraft: null,
+      urlDraft: null,
+      nameDraft: null,
+      linkUrl: null,
+      note: { type: "ok", text: "Синхронизировано: поисков 0, отметок 0, ревизия 1." }
+    });
+  });
+
+  it("pair проверяет код, адрес, имя и уже выполненную привязку, а при ошибке API сохраняет черновики", async () => {
+    vi.mocked(api.syncStatus).mockResolvedValue(UNLINKED);
+    const controller = createSyncConnectController({ platform: "windows" });
+    controller.start();
+    await settle();
+
+    await controller.pair();
+    expect(controller.getState().note).toEqual({
+      type: "err",
+      text: "Введите код из бота, например ABCD-EFGH."
+    });
+    expect(api.pairSync).not.toHaveBeenCalled();
+
+    controller.setCode("abcd-efgh");
+    await controller.pair();
+    expect(controller.getState().note).toEqual({
+      type: "err",
+      text: "Укажите адрес сервера синхронизации — HTTPS-адрес пульта на телефоне."
+    });
+    expect(api.pairSync).not.toHaveBeenCalled();
+
+    controller.setUrl("https://sync.example.kz");
+    controller.setDeviceName("   ");
+    await controller.pair();
+    expect(controller.getState().note).toEqual({ type: "err", text: "Укажите название устройства." });
+
+    controller.setDeviceName("x".repeat(65));
+    await controller.pair();
+    expect(controller.getState().note).toEqual({
+      type: "err",
+      text: "Название устройства длиннее 64 символов."
+    });
+    expect(api.pairSync).not.toHaveBeenCalled();
+
+    controller.setDeviceName("  Рабочий ПК ");
+    vi.mocked(api.pairSync).mockRejectedValueOnce(new Error("Код не найден или уже использован"));
+    const refreshed: SyncLocalStatusDTO = {
+      ...UNLINKED,
+      serverUrl: "https://sync.example.kz",
+      deviceName: "Рабочий ПК",
+      lastError: "Код не найден или уже использован"
+    };
+    vi.mocked(api.syncStatus).mockResolvedValueOnce(refreshed);
+    await controller.pair();
+    expect(api.pairSync).toHaveBeenLastCalledWith({
+      code: "abcd-efgh",
+      url: "https://sync.example.kz",
+      deviceName: "Рабочий ПК",
+      platform: "windows"
+    });
+    expect(controller.getState()).toMatchObject({
+      status: refreshed,
+      busy: null,
+      codeDraft: "abcd-efgh",
+      urlDraft: "https://sync.example.kz",
+      nameDraft: "  Рабочий ПК ",
+      note: { type: "err", text: "Код не найден или уже использован" }
+    });
+    expect(api.syncStatus).toHaveBeenCalledTimes(2);
+
+    // Сбой обновления статуса после ошибки API не должен терять черновики.
+    vi.mocked(api.pairSync).mockRejectedValueOnce(new Error("Сеть недоступна"));
+    vi.mocked(api.syncStatus).mockRejectedValueOnce(new Error("offline"));
+    await controller.pair();
+    expect(controller.getState()).toMatchObject({
+      status: refreshed,
+      busy: null,
+      codeDraft: "abcd-efgh",
+      urlDraft: "https://sync.example.kz",
+      nameDraft: "  Рабочий ПК ",
+      note: { type: "err", text: "Сеть недоступна" }
+    });
+
+    vi.mocked(api.syncStatus).mockResolvedValue(LINKED);
+    const linkedController = createSyncConnectController({ platform: "windows" });
+    linkedController.start();
+    await settle();
+    linkedController.setCode("abcd-efgh");
+    await linkedController.pair();
+    expect(linkedController.getState().note).toEqual({
+      type: "err",
+      text: "Устройство уже привязано. Сначала отвяжите его."
+    });
+    expect(api.pairSync).toHaveBeenCalledTimes(2);
+  });
+
   it("dispose отменяет таймер и прерванную загрузку, а повторный start возобновляет загрузку и опрос", async () => {
     let resolveFirst!: (value: SyncLocalStatusDTO) => void;
     const first = new Promise<SyncLocalStatusDTO>((resolve) => {
@@ -481,6 +669,7 @@ function renderView(
     linkUrl: null,
     urlDraft: null,
     nameDraft: null,
+    codeDraft: null,
     ...partial
   };
   return renderToStaticMarkup(createElement(SyncConnectView, {

@@ -1,12 +1,13 @@
+import { createHash } from "node:crypto";
 import type { FastifyInstance, HTTPMethods } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEVICE_TOKEN_RE, TELEGRAM_DEVICE_LINK_TTL_MS } from "../../shared/devices";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { buildApp } from "../app";
 import { getMeta, openDb, setMeta, type Db } from "../db";
-import { confirmDeviceLink, denyDeviceLink, inspectDeviceLinkCode, revokeDevice } from "./deviceAuth";
+import { confirmDeviceLink, createDevicePairCode, denyDeviceLink, inspectDeviceLinkCode, revokeDevice } from "./deviceAuth";
 import { getNotificationSettings, getNotificationSettingsUpdatedAt, patchNotificationSettings } from "./notifications";
-import { DEFAULT_PROFILE_ID } from "./profiles";
+import { DEFAULT_PROFILE_ID, ensureUserProfile } from "./profiles";
 import { createWatchlist, deleteWatchlist } from "./queries";
 import { getSyncRevision, exportSyncSnapshot } from "./sync";
 import {
@@ -15,6 +16,7 @@ import {
   getSyncDeviceToken,
   getSyncLocalStatus,
   normalizeSyncServerUrl,
+  pairSyncDevice,
   pollSyncLink,
   runSyncNow,
   saveSyncServerSettings,
@@ -516,6 +518,347 @@ describe("Привязка пульта к серверу синхронизац
     expect(polled.status).toBe("expired");
     expect(polled.local.pending).toBeNull();
     expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_link_requests").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("Подключение по коду из бота: pairSyncDevice", () => {
+  const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+
+  it("обменивает код на device-токен, сохраняет адрес и очищает следы ожидания", async () => {
+    const local = makeLocal();
+    const remote = useRemote({ owner: "42" });
+    remote.setNow(NOW);
+    ensureUserProfile(remote.db, "42", { username: "alice_kz", firstName: "Алиса" }, NOW);
+    const pair = createDevicePairCode(remote.db, "42", NOW);
+
+    const res = await pairSyncDevice(local, {
+      cipher,
+      fetchImpl: remote.fetch,
+      now: () => NOW + 500,
+      code: pair.code,
+      url: `  ${REMOTE_URL}  `,
+      deviceName: "  Рабочий   ПК ",
+      platform: "win32"
+    });
+    expect(res.status).toBe("linked");
+    expect(res.local).toMatchObject({
+      serverUrl: REMOTE_URL,
+      linked: true,
+      deviceId: expect.stringMatching(/^dev_[A-Za-z0-9_-]{22}$/),
+      deviceName: "Рабочий ПК",
+      platform: "windows",
+      accountName: "Алиса",
+      accountUsername: "alice_kz",
+      linkedAt: NOW + 500,
+      lastSyncAt: null,
+      lastAttemptAt: null,
+      lastError: null,
+      revision: 0,
+      pending: null
+    });
+
+    const token = getSyncDeviceToken(local, cipher);
+    expect(token).toMatch(DEVICE_TOKEN_RE);
+    const stored = getMeta(local, "sync.device_token_cipher")!;
+    expect(stored).not.toContain(token!);
+    expect(allMetaValues(local).join("\n")).not.toContain(token!);
+    expect(getMeta(local, "sync.device_id")).toBe(res.local.deviceId);
+
+    const deviceRow = remote.db.prepare(
+      "SELECT id, telegram_user_id, name, platform, token_hash FROM devices"
+    ).get() as { id: string; telegram_user_id: string; name: string; platform: string; token_hash: string };
+    expect(deviceRow).toMatchObject({
+      id: res.local.deviceId,
+      telegram_user_id: "42",
+      name: "Рабочий ПК",
+      platform: "windows"
+    });
+    expect(deviceRow.token_hash).toBe(sha256(token!));
+    expect(JSON.stringify(deviceRow)).not.toContain(token!);
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 0 });
+
+    // Локально уже есть привязка: повторный вызов отклоняется до сети (409), токен не меняется.
+    await expect(
+      pairSyncDevice(local, {
+        cipher,
+        fetchImpl: remote.fetch,
+        now: () => NOW + 600,
+        code: pair.code,
+        url: REMOTE_URL,
+        deviceName: "Второй ПК"
+      })
+    ).rejects.toMatchObject({ name: "SyncClientError", status: 409 });
+  });
+
+  it("принимает код в нижнем регистре и с пробелом, берёт сохранённый адрес без поля url", async () => {
+    const local = makeLocal();
+    const remote = useRemote({ owner: "42" });
+    remote.setNow(NOW);
+    const pair = createDevicePairCode(remote.db, "42", NOW);
+    saveSyncServerSettings(local, REMOTE_URL, { cipher, now: () => NOW });
+
+    const res = await pairSyncDevice(local, {
+      cipher,
+      fetchImpl: remote.fetch,
+      now: () => NOW + 10,
+      code: `  ${pair.code.toLowerCase().replace("-", " ")}  `,
+      deviceName: "ПК без URL",
+      platform: "linux"
+    });
+    expect(res.status).toBe("linked");
+    expect(res.local).toMatchObject({
+      serverUrl: REMOTE_URL,
+      linked: true,
+      deviceName: "ПК без URL",
+      platform: "linux",
+      accountName: "Telegram",
+      accountUsername: null
+    });
+    expect(remote.db.prepare("SELECT name, platform FROM devices").get()).toEqual({
+      name: "ПК без URL",
+      platform: "linux"
+    });
+  });
+
+  it("берёт адрес сервера из ссылки #pair=CODE и подставляет имя/платформу по умолчанию", async () => {
+    const local = makeLocal();
+    const remote = useRemote({ owner: "42" });
+    remote.setNow(NOW);
+    const pair = createDevicePairCode(remote.db, "42", NOW);
+
+    const res = await pairSyncDevice(local, {
+      cipher,
+      fetchImpl: remote.fetch,
+      now: () => NOW + 20,
+      code: `${REMOTE_URL}/#pair=${pair.code}`,
+      platform: "darwin"
+    });
+    expect(res.status).toBe("linked");
+    expect(res.local).toMatchObject({
+      serverUrl: REMOTE_URL,
+      linked: true,
+      deviceName: "Компьютер macOS",
+      platform: "macos",
+      accountName: "Telegram",
+      accountUsername: null
+    });
+    expect(remote.db.prepare("SELECT name, platform, telegram_user_id FROM devices").get()).toEqual({
+      name: "Компьютер macOS",
+      platform: "macos",
+      telegram_user_id: "42"
+    });
+    expect(getSyncDeviceToken(local, cipher)).toMatch(DEVICE_TOKEN_RE);
+  });
+
+  it("проверяет шифр, код, адрес и имя до сетевых запросов", async () => {
+    const calls = vi.fn<typeof fetch>();
+    const local = makeLocal();
+    const pair = "ABCD-EFGH";
+
+    await expect(
+      pairSyncDevice(local, { fetchImpl: calls, code: pair, url: REMOTE_URL })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 409,
+      message: "Защищённое хранилище недоступно: привязка устройства невозможна"
+    });
+
+    for (const badCode of ["", "   ", "short", "ABCD-EFG0", 42, null]) {
+      await expect(
+        pairSyncDevice(local, { cipher, fetchImpl: calls, code: badCode, url: REMOTE_URL, now: () => NOW })
+      ).rejects.toMatchObject({
+        name: "SyncClientError",
+        status: 400,
+        message: expect.stringContaining("Введите код из 8 букв и цифр")
+      });
+    }
+    await expect(
+      pairSyncDevice(local, { cipher, fetchImpl: calls, code: "ftp://sync.example.kz/#pair=ABCD-EFGH", now: () => NOW })
+    ).rejects.toMatchObject({ status: 400 });
+
+    await expect(
+      pairSyncDevice(local, { cipher, fetchImpl: calls, code: pair, now: () => NOW })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 400,
+      message: "Укажите адрес сервера синхронизации — HTTPS-адрес пульта на телефоне"
+    });
+
+    for (const badName of ["x".repeat(65), "ПК\nПК", "[object Object]", 42]) {
+      await expect(
+        pairSyncDevice(local, {
+          cipher,
+          fetchImpl: calls,
+          code: pair,
+          url: "https://sync.example.kz",
+          deviceName: badName,
+          now: () => NOW
+        })
+      ).rejects.toMatchObject({ status: 400 });
+    }
+    await expect(
+      pairSyncDevice(local, {
+        cipher,
+        fetchImpl: calls,
+        code: pair,
+        url: "ftp://sync.example.kz",
+        deviceName: "ПК",
+        now: () => NOW
+      })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 400,
+      message: "Адрес сервера синхронизации должен начинаться с https://"
+    });
+    await expect(
+      pairSyncDevice(local, {
+        cipher,
+        fetchImpl: calls,
+        code: pair,
+        url: REMOTE_URL,
+        deviceName: "a".repeat(65),
+        now: () => NOW
+      })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 400,
+      message: "Название устройства длиннее 64 символов"
+    });
+    await expect(
+      pairSyncDevice(local, {
+        cipher,
+        fetchImpl: calls,
+        code: pair,
+        url: REMOTE_URL,
+        deviceName: "ПК\nПК",
+        now: () => NOW
+      })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 400,
+      message: "Название устройства содержит недопустимые символы"
+    });
+    await expect(
+      pairSyncDevice(local, {
+        cipher,
+        fetchImpl: calls,
+        code: pair,
+        url: REMOTE_URL,
+        deviceName: "[object Object]",
+        now: () => NOW
+      })
+    ).rejects.toMatchObject({ status: 400, message: "Некорректное название устройства" });
+
+    expect(calls).not.toHaveBeenCalled();
+    expect(getMeta(local, "sync.device_id")).toBeNull();
+    expect(getSyncLocalStatus(local, cipher, NOW)).toMatchObject({ linked: false, pending: null });
+  });
+
+  it("не перепривязывает уже связанное устройство, не тратя новый код", async () => {
+    const local = makeLocal();
+    const remote = useRemote({ owner: "42" });
+    remote.setNow(NOW);
+    const first = createDevicePairCode(remote.db, "42", NOW);
+    await pairSyncDevice(local, {
+      cipher,
+      fetchImpl: remote.fetch,
+      now: () => NOW,
+      code: first.code,
+      url: REMOTE_URL,
+      deviceName: "Первый ПК"
+    });
+
+    const second = createDevicePairCode(remote.db, "42", NOW + 1);
+    await expect(
+      pairSyncDevice(local, {
+        cipher,
+        fetchImpl: remote.fetch,
+        now: () => NOW + 2,
+        code: second.code,
+        url: REMOTE_URL,
+        deviceName: "Второй ПК"
+      })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 409,
+      message: "Устройство уже привязано. Сначала отвяжите его."
+    });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 1 });
+    expect(remote.db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 1 });
+  });
+
+  it("пробрасывает 400/404/410 сервера, а 5xx, мусор и сеть превращает в 502", async () => {
+    const local = makeLocal();
+    const remote = useRemote({ owner: "42" });
+    remote.setNow(NOW);
+
+    const unknown = await pairSyncDevice(local, {
+      cipher,
+      fetchImpl: remote.fetch,
+      now: () => NOW,
+      code: "ZZZZ-ZZZZ",
+      url: REMOTE_URL,
+      deviceName: "ПК"
+    }).catch((err: unknown) => err as SyncClientError);
+    expect(unknown).toBeInstanceOf(SyncClientError);
+    expect((unknown as SyncClientError).status).toBe(404);
+    expect((unknown as SyncClientError).message).toContain("не найден");
+
+    // Истёкший код — 410.
+    const expiring = createDevicePairCode(remote.db, "42", NOW);
+    remote.setNow(expiring.expiresAt);
+    const expired = await pairSyncDevice(local, {
+      cipher,
+      fetchImpl: remote.fetch,
+      now: () => NOW + 1,
+      code: expiring.code,
+      url: REMOTE_URL,
+      deviceName: "ПК"
+    }).catch((err: unknown) => err as SyncClientError);
+    expect(expired).toMatchObject({ name: "SyncClientError", status: 410 });
+    expect((expired as SyncClientError).message).toContain("истёк");
+    remote.setNow(NOW);
+
+    const badRequestFetch = vi.fn(async () => Response.json({ error: "Код отклонён сервером" }, { status: 400 }));
+    await expect(
+      pairSyncDevice(local, { cipher, fetchImpl: badRequestFetch, now: () => NOW, code: "ABCD-EFGH", url: REMOTE_URL, deviceName: "ПК" })
+    ).rejects.toMatchObject({ name: "SyncClientError", status: 400, message: "Код отклонён сервером" });
+
+    const serverErrorFetch = vi.fn(async () => new Response("oops", { status: 503 }));
+    await expect(
+      pairSyncDevice(local, { cipher, fetchImpl: serverErrorFetch, now: () => NOW, code: "ABCD-EFGH", url: REMOTE_URL, deviceName: "ПК" })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 502,
+      message: expect.stringContaining("Сервер синхронизации отклонил код (HTTP 503)")
+    });
+
+    const invalidShapeFetch = vi.fn(async () => Response.json({ status: "pending" }, { status: 200 }));
+    await expect(
+      pairSyncDevice(local, { cipher, fetchImpl: invalidShapeFetch, now: () => NOW, code: "ABCD-EFGH", url: REMOTE_URL, deviceName: "ПК" })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 502,
+      message: "Сервер синхронизации вернул некорректный ответ привязки"
+    });
+
+    const badJsonFetch = vi.fn(async () => new Response("<html>bad gateway</html>", { status: 200 }));
+    await expect(
+      pairSyncDevice(local, { cipher, fetchImpl: badJsonFetch, now: () => NOW, code: "ABCD-EFGH", url: REMOTE_URL, deviceName: "ПК" })
+    ).rejects.toMatchObject({ name: "SyncClientError", status: 502 });
+
+    const networkFetch = vi.fn<typeof fetch>(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    await expect(
+      pairSyncDevice(local, { cipher, fetchImpl: networkFetch, now: () => NOW, code: "ABCD-EFGH", url: REMOTE_URL, deviceName: "ПК" })
+    ).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 502,
+      message: "Не удалось связаться с сервером синхронизации"
+    });
+    expect(getSyncDeviceToken(local, cipher)).toBeNull();
+    expect(getSyncLocalStatus(local, cipher, NOW)).toMatchObject({ serverUrl: REMOTE_URL, linked: false, pending: null });
   });
 });
 

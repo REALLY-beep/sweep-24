@@ -3,16 +3,23 @@ import {
   DEVICE_ID_RE,
   DEVICE_LINK_CODE_RE,
   DEVICE_LINK_START_PREFIX,
+  DEVICE_PAIR_CODE_ALPHABET,
+  DEVICE_PAIR_CODE_LENGTH,
   DEVICE_REQUEST_ID_RE,
   DEVICE_TOKEN_RE,
   TELEGRAM_DEVICE_LINK_TTL_MS,
+  TELEGRAM_DEVICE_PAIR_TTL_MS,
   cleanStoredDeviceName,
   defaultDeviceName,
+  formatDevicePairCode,
+  normalizeDevicePairCode,
   normalizeDevicePlatform,
   validateDeviceName,
   type DeviceDTO,
   type DeviceLinkPollResult,
   type DeviceLinkStartDTO,
+  type DevicePairCodeDTO,
+  type DevicePairLinkedDTO,
   type DevicePlatform
 } from "../../shared/devices";
 import { TELEGRAM_META as K } from "../../shared/telegram";
@@ -313,6 +320,104 @@ export function pollDeviceLink(
       account: { name: accountName, username }
     };
   });
+}
+
+/**
+ * Генерирует одноразовый код подключения устройства в боте (действует 10 минут).
+ * Новый код пользователя заменяет прежний; в базе хранится только SHA-256 кода.
+ */
+export function createDevicePairCode(
+  db: Db,
+  telegramUserId: unknown,
+  now: number = Date.now()
+): DevicePairCodeDTO {
+  const userId = String(telegramUserId ?? "");
+  if (!TELEGRAM_USER_RE.test(userId)) throw new DeviceAuthError(400, "Некорректный пользователь Telegram");
+  const at = normalizeTimestamp(now);
+  const bytes = randomBytes(DEVICE_PAIR_CODE_LENGTH);
+  let code = "";
+  for (let i = 0; i < bytes.length; i++) {
+    code += DEVICE_PAIR_CODE_ALPHABET[bytes[i] % DEVICE_PAIR_CODE_ALPHABET.length];
+  }
+  const expiresAt = at + TELEGRAM_DEVICE_PAIR_TTL_MS;
+  withTransaction(db, () => {
+    db.prepare("DELETE FROM device_pair_codes WHERE expires_at <= ?").run(at);
+    db.prepare("DELETE FROM device_pair_codes WHERE telegram_user_id = ?").run(userId);
+    db.prepare(
+      "INSERT INTO device_pair_codes(id, code_hash, telegram_user_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
+    ).run(randomBytes(16).toString("base64url"), sha256(code), userId, at, expiresAt);
+  });
+  return { code: formatDevicePairCode(code), expiresAt };
+}
+
+/**
+ * Обменивает одноразовый код из бота на device-токен для пульта на ПК.
+ * Код действует 10 минут и сгорает после успешного обмена; в базе создаётся устройство.
+ */
+export function exchangeDevicePairCode(
+  db: Db,
+  rawCode: unknown,
+  rawName: unknown,
+  rawPlatform: unknown,
+  now: number = Date.now()
+): DevicePairLinkedDTO {
+  const code = normalizeDevicePairCode(rawCode);
+  if (!code) throw new DeviceAuthError(400, "Введите код из 8 букв и цифр, например ABCD-EFGH");
+  const platform = normalizeDevicePlatform(rawPlatform);
+  const nameInput = rawName === undefined || rawName === null ? defaultDeviceName(platform) : rawName;
+  const validated = validateDeviceName(nameInput);
+  if (!validated.ok) throw new DeviceAuthError(400, validated.error);
+  const at = normalizeTimestamp(now);
+  const outcome = withTransaction(db, ():
+    | { kind: "missing" }
+    | { kind: "expired" }
+    | { kind: "linked"; value: DevicePairLinkedDTO } => {
+    const row = db.prepare("SELECT id, telegram_user_id, expires_at FROM device_pair_codes WHERE code_hash = ?")
+      .get(sha256(code)) as { id: string; telegram_user_id: string; expires_at: number } | undefined;
+    if (!row) return { kind: "missing" };
+    if (Number(row.expires_at) <= at) {
+      db.prepare("DELETE FROM device_pair_codes WHERE id = ?").run(row.id);
+      return { kind: "expired" };
+    }
+    const userId = String(row.telegram_user_id);
+    if (!TELEGRAM_USER_RE.test(userId)) {
+      db.prepare("DELETE FROM device_pair_codes WHERE id = ?").run(row.id);
+      return { kind: "missing" };
+    }
+    const deviceName = cleanStoredDeviceName(validated.clean, platform) || defaultDeviceName(platform);
+    const deviceId = `dev_${randomBytes(16).toString("base64url")}`;
+    const deviceToken = randomBytes(32).toString("base64url");
+    db.prepare(
+      `INSERT INTO devices(
+         id, telegram_user_id, name, platform, token_hash, created_at, last_seen_at, last_sync_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`
+    ).run(deviceId, userId, deviceName, platform, sha256(deviceToken), at, at);
+    // Код одноразовый: после успешного обмена ожидающие коды пользователя удаляются.
+    db.prepare("DELETE FROM device_pair_codes WHERE telegram_user_id = ?").run(userId);
+    const profile = getUserProfile(db, userId);
+    const username = profile?.username ?? null;
+    const accountName = profile?.firstName?.trim() || (username ? `@${username}` : "Telegram");
+    const device = rowToDevice({
+      id: deviceId,
+      telegram_user_id: userId,
+      name: deviceName,
+      platform,
+      created_at: at,
+      last_seen_at: at,
+      last_sync_at: null
+    });
+    return {
+      kind: "linked",
+      value: { status: "linked", deviceToken, device, account: { name: accountName, username } }
+    };
+  });
+  if (outcome.kind === "expired") {
+    throw new DeviceAuthError(410, "Срок действия кода истёк. Получите новый код в боте");
+  }
+  if (outcome.kind === "missing") {
+    throw new DeviceAuthError(404, "Код не найден или уже использован. Получите новый код в боте");
+  }
+  return outcome.value;
 }
 
 /** Ищет активное устройство по device-токену из заголовка X-Sweep-Device. */

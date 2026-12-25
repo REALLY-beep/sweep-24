@@ -34,7 +34,7 @@ export function isDirectLocalRequest(req: FastifyRequest): boolean {
 }
 
 /** Публичные маршруты привязки устройства (одноразовый код и опрос заявки). */
-const PUBLIC_DEVICE_LINK_PATHS = new Set(["/api/device-links", "/api/device-links/poll"]);
+const PUBLIC_DEVICE_LINK_PATHS = new Set(["/api/device-links", "/api/device-links/poll", "/api/device-pair"]);
 
 /** Маршруты, доступные только с этого компьютера (управление привязкой и ручной синк). */
 const LOCAL_ONLY_SYNC_PATHS = new Set([
@@ -43,7 +43,8 @@ const LOCAL_ONLY_SYNC_PATHS = new Set([
   "/api/sync/link/start",
   "/api/sync/link/poll",
   "/api/sync/link",
-  "/api/sync/run"
+  "/api/sync/run",
+  "/api/sync/pair"
 ]);
 
 /** Маршруты, доступные по device-токену (заголовок X-Sweep-Device). */

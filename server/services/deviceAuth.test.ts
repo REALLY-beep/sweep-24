@@ -4,9 +4,11 @@ import {
   DEVICE_ID_RE,
   DEVICE_LINK_CODE_RE,
   DEVICE_LINK_START_PREFIX,
+  DEVICE_PAIR_CODE_RE,
   DEVICE_REQUEST_ID_RE,
   DEVICE_TOKEN_RE,
-  TELEGRAM_DEVICE_LINK_TTL_MS
+  TELEGRAM_DEVICE_LINK_TTL_MS,
+  TELEGRAM_DEVICE_PAIR_TTL_MS
 } from "../../shared/devices";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { getMeta, openDb, setMeta, type Db } from "../db";
@@ -14,7 +16,9 @@ import {
   DeviceAuthError,
   confirmDeviceLink,
   createDeviceLinkRequest,
+  createDevicePairCode,
   denyDeviceLink,
+  exchangeDevicePairCode,
   inspectDeviceLinkCode,
   listDevices,
   pollDeviceLink,
@@ -22,6 +26,7 @@ import {
   revokeDevice,
   touchDeviceSync
 } from "./deviceAuth";
+import { ensureUserProfile } from "./profiles";
 import type { SecretCipher } from "./telegramConnection";
 
 const NOW = 1_800_000_000_000;
@@ -344,5 +349,186 @@ describe("Привязка устройства: список, изоляция 
     const linked = linkDevice(db, { userId: 77, username: "carol", name: "Пульт Кэрол" });
     expect(linked.account).toEqual({ name: "Алиса", username: "carol" });
     expect(getMeta(db, K.owner)).toBeNull();
+  });
+});
+
+describe("Подключение по коду из бота: device_pair_codes", () => {
+  function pairCodes(db: Db) {
+    return db.prepare("SELECT * FROM device_pair_codes").all() as {
+      id: string;
+      code_hash: string;
+      telegram_user_id: string;
+      created_at: number;
+      expires_at: number;
+    }[];
+  }
+
+  it("создаёт код формата XXXX-XXXX, хранит только его SHA-256 и выдаёт TTL 10 минут", () => {
+    const db = setup();
+    const created = createDevicePairCode(db, "42", NOW);
+    expect(created.code).toMatch(/^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/);
+    expect(created.code.replace("-", "")).toMatch(DEVICE_PAIR_CODE_RE);
+    expect(created.expiresAt).toBe(NOW + TELEGRAM_DEVICE_PAIR_TTL_MS);
+
+    const rows = pairCodes(db);
+    expect(rows).toHaveLength(1);
+    expect(rows[0].code_hash).toBe(sha256(created.code.replace("-", "")));
+    expect(rows[0].telegram_user_id).toBe("42");
+    expect(rows[0].created_at).toBe(NOW);
+    expect(rows[0].expires_at).toBe(created.expiresAt);
+    expect(JSON.stringify(rows)).not.toContain(created.code.replace("-", ""));
+    expect(JSON.stringify(rows)).not.toContain(created.code);
+  });
+
+  it("отклоняет некорректного пользователя и убирает истёкшие коды при создании нового", () => {
+    const db = setup();
+    for (const bad of ["", "0", "abc", "1".repeat(17), "-1", null, undefined]) {
+      expect(() => createDevicePairCode(db, bad, NOW)).toThrowError(DeviceAuthError);
+      try {
+        createDevicePairCode(db, bad, NOW);
+      } catch (err) {
+        expect((err as DeviceAuthError).status).toBe(400);
+      }
+    }
+    expect(pairCodes(db)).toHaveLength(0);
+
+    const first = createDevicePairCode(db, "42", NOW);
+    createDevicePairCode(db, "43", NOW + 1);
+    expect(pairCodes(db)).toHaveLength(2);
+
+    // В момент NOW + TTL код пользователя 42 уже истёк (expires_at <= now) и удаляется.
+    const at = NOW + TELEGRAM_DEVICE_PAIR_TTL_MS;
+    createDevicePairCode(db, "44", at);
+    const rows = pairCodes(db);
+    expect(rows.map((r) => r.telegram_user_id).sort()).toEqual(["43", "44"]);
+    expect(rows.find((r) => r.telegram_user_id === "44")?.expires_at).toBe(at + TELEGRAM_DEVICE_PAIR_TTL_MS);
+    expect(JSON.stringify(rows)).not.toContain(sha256(first.code.replace("-", "")));
+  });
+
+  it("новый код пользователя заменяет прежний и сжигает его", () => {
+    const db = setup();
+    const old = createDevicePairCode(db, "42", NOW);
+    const fresh = createDevicePairCode(db, "42", NOW + 1000);
+    expect(fresh.code).not.toBe(old.code);
+    expect(pairCodes(db)).toHaveLength(1);
+
+    expect(() => exchangeDevicePairCode(db, old.code, "ПК", "windows", NOW + 2000)).toThrowError(
+      /Код не найден или уже использован/
+    );
+    const linked = exchangeDevicePairCode(db, fresh.code, "ПК", "windows", NOW + 2000);
+    expect(linked.status).toBe("linked");
+    expect(pairCodes(db)).toHaveLength(0);
+  });
+
+  it("обменивает код на device-токен, принимает нижний регистр и пробелы, хранит только хеш токена", () => {
+    const db = setup();
+    ensureUserProfile(db, "42", { username: "alice_kz", firstName: "Алиса" }, NOW);
+    const created = createDevicePairCode(db, "42", NOW);
+    const raw = created.code.replace("-", " ");
+    const linked = exchangeDevicePairCode(db, `  ${raw.toLowerCase()}  `, "  Домашний   ПК ", "win32", NOW + 500);
+
+    expect(linked.status).toBe("linked");
+    expect(linked.deviceToken).toMatch(DEVICE_TOKEN_RE);
+    expect(linked.device.id).toMatch(DEVICE_ID_RE);
+    expect(linked.device).toMatchObject({
+      name: "Домашний ПК",
+      platform: "windows",
+      telegramUserId: "42",
+      createdAt: NOW + 500,
+      lastSeenAt: NOW + 500,
+      lastSyncAt: null
+    });
+    expect(linked.account).toEqual({ name: "Алиса", username: "alice_kz" });
+
+    const deviceRow = db.prepare("SELECT * FROM devices WHERE id = ?").get(linked.device.id) as Record<string, unknown>;
+    expect(deviceRow.token_hash).toBe(sha256(linked.deviceToken));
+    expect(JSON.stringify(deviceRow)).not.toContain(linked.deviceToken);
+    expect(pairCodes(db)).toHaveLength(0);
+
+    // Код одноразовый, токен рабочий.
+    expect(() => exchangeDevicePairCode(db, created.code, "Ещё ПК", "windows", NOW + 600)).toThrowError(
+      /Код не найден или уже использован/
+    );
+    expect(resolveDeviceByToken(db, linked.deviceToken, NOW + 600)?.id).toBe(linked.device.id);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 1 });
+  });
+
+  it("берёт имя и платформу по умолчанию, а аккаунт — из профиля или подставляет Telegram", () => {
+    const db = setup();
+    const first = createDevicePairCode(db, "42", NOW);
+    const anonymous = exchangeDevicePairCode(db, first.code, undefined, undefined, NOW);
+    expect(anonymous.device).toMatchObject({ name: "Устройство SWEEP", platform: "other", telegramUserId: "42" });
+    expect(anonymous.account).toEqual({ name: "Telegram", username: null });
+
+    ensureUserProfile(db, "43", { username: "bob_kz" }, NOW);
+    const second = createDevicePairCode(db, "43", NOW);
+    const byPlatform = exchangeDevicePairCode(db, second.code, undefined, "darwin", NOW);
+    expect(byPlatform.device).toMatchObject({ name: "Компьютер macOS", platform: "macos", telegramUserId: "43" });
+    expect(byPlatform.account).toEqual({ name: "@bob_kz", username: "bob_kz" });
+    expect(resolveDeviceByToken(db, anonymous.deviceToken, NOW)?.id).toBe(anonymous.device.id);
+  });
+
+  it("возвращает 400 на неверный код/имя, 404 на неизвестный код и 410 на истёкший", () => {
+    const db = setup();
+    const created = createDevicePairCode(db, "42", NOW);
+
+    for (const badCode of ["", "short", "ABCD-EFG0", "ABCD-EFG", "ABCD-EFGHI", 42, null]) {
+      expect(() => exchangeDevicePairCode(db, badCode, "ПК", "windows", NOW)).toThrowError(DeviceAuthError);
+      try {
+        exchangeDevicePairCode(db, badCode, "ПК", "windows", NOW);
+      } catch (err) {
+        expect((err as DeviceAuthError).status).toBe(400);
+      }
+    }
+    for (const badName of ["", "   ", 42, "a".repeat(65), "строка\nс переводом", "[object Object]"]) {
+      expect(() => exchangeDevicePairCode(db, created.code, badName, "windows", NOW)).toThrowError(DeviceAuthError);
+      try {
+        exchangeDevicePairCode(db, created.code, badName, "windows", NOW);
+      } catch (err) {
+        expect((err as DeviceAuthError).status).toBe(400);
+      }
+    }
+    // Ошибочные попытки не сжигают код.
+    expect(pairCodes(db)).toHaveLength(1);
+
+    const unknown = "ZZZZ-ZZZZ";
+    expect(() => exchangeDevicePairCode(db, unknown, "ПК", "windows", NOW)).toThrowError(DeviceAuthError);
+    try {
+      exchangeDevicePairCode(db, unknown, "ПК", "windows", NOW);
+    } catch (err) {
+      expect((err as DeviceAuthError).status).toBe(404);
+    }
+
+    const expiresAt = NOW + TELEGRAM_DEVICE_PAIR_TTL_MS;
+    let expiredError: unknown;
+    try {
+      exchangeDevicePairCode(db, created.code, "ПК", "windows", expiresAt);
+    } catch (err) {
+      expiredError = err;
+    }
+    expect(expiredError).toBeInstanceOf(DeviceAuthError);
+    expect((expiredError as DeviceAuthError).status).toBe(410);
+    expect((expiredError as DeviceAuthError).message).toMatch(/истёк/);
+    expect(pairCodes(db)).toHaveLength(0);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 0 });
+    // Повторный обмен истёкшего кода уже не 410, а 404.
+    try {
+      exchangeDevicePairCode(db, created.code, "ПК", "windows", expiresAt + 1);
+    } catch (err) {
+      expect((err as DeviceAuthError).status).toBe(404);
+    }
+  });
+
+  it("сжигает все коды после успешного обмена и не зависит от привязки владельца", () => {
+    const db = setup({ owner: "42" });
+    const stale = createDevicePairCode(db, "42", NOW);
+    const fresh = createDevicePairCode(db, "42", NOW + 10);
+    expect(stale.code).not.toBe(fresh.code);
+    const linked = exchangeDevicePairCode(db, fresh.code, "ПК владельца", "windows", NOW + 100);
+
+    expect(linked.device.telegramUserId).toBe("42");
+    expect(listDevices(db).map((d) => d.id)).toEqual([linked.device.id]);
+    expect(pairCodes(db)).toHaveLength(0);
+    expect(() => exchangeDevicePairCode(db, stale.code, "ПК", "windows", NOW + 200)).toThrowError(/не найден/);
   });
 });

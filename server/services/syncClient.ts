@@ -5,6 +5,7 @@ import {
   cleanStoredDeviceName,
   defaultDeviceName,
   normalizeDevicePlatform,
+  parseDevicePairInput,
   validateDeviceName,
   type DeviceDTO,
   type DeviceLinkAccountDTO,
@@ -19,6 +20,7 @@ import {
   type SyncLocalLinkState,
   type SyncLocalStatusDTO,
   type SyncLinkStartDTO,
+  type SyncPairResultDTO,
   type SyncRunResponseDTO,
   type SyncServerSettingsDTO,
   type SyncSnapshot
@@ -506,6 +508,73 @@ export async function pollSyncLink(db: Db, opts: SyncClientOptions = {}): Promis
     throw new SyncClientError(409, "Защищённое хранилище недоступно: привязка устройства невозможна");
   }
   const local = commitLinkedDevice(db, cipher, result, at);
+  return { status: "linked", local };
+}
+
+export interface SyncPairOptions extends SyncClientOptions {
+  /** Код из бота (ABCD-EFGH) или ссылка подключения https://host/#pair=ABCD-EFGH. */
+  code?: unknown;
+  /** Адрес сервера синхронизации из формы ПК; если пусто — берётся из ссылки или сохранённый. */
+  url?: unknown;
+  deviceName?: unknown;
+  platform?: unknown;
+}
+
+/**
+ * Обменивает одноразовый код, выданный ботом в «Подключенных устройствах», на device-токен.
+ * Адрес сервера синхронизации сохраняется (если передан), затем выполняется первичный синк.
+ */
+export async function pairSyncDevice(
+  db: Db,
+  opts: SyncPairOptions = {}
+): Promise<SyncPairResultDTO> {
+  const cipher = opts.cipher;
+  if (!cipher) {
+    throw new SyncClientError(409, "Защищённое хранилище недоступно: привязка устройства невозможна");
+  }
+  const parsed = parseDevicePairInput(opts.code);
+  if (!parsed) {
+    throw new SyncClientError(400, "Введите код из 8 букв и цифр, например ABCD-EFGH, или ссылку для подключения");
+  }
+  if (hasLinkedDevice(db, cipher)) {
+    throw new SyncClientError(409, "Устройство уже привязано. Сначала отвяжите его.");
+  }
+  const rawUrl = typeof opts.url === "string" && opts.url.trim()
+    ? opts.url
+    : parsed.serverUrl;
+  if (rawUrl) {
+    saveSyncServerSettings(db, rawUrl, { cipher, now: opts.now });
+  }
+  const serverUrlRaw = getMeta(db, M.serverUrl);
+  if (!serverUrlRaw) {
+    throw new SyncClientError(400, "Укажите адрес сервера синхронизации — HTTPS-адрес пульта на телефоне");
+  }
+  const serverUrl = normalizeSyncServerUrl(serverUrlRaw);
+  const platform: DevicePlatform = normalizeDevicePlatform(opts.platform);
+  const nameInput = opts.deviceName === undefined || opts.deviceName === null ||
+    (typeof opts.deviceName === "string" && !opts.deviceName.trim())
+    ? defaultDeviceName(platform)
+    : opts.deviceName;
+  const validatedName = validateDeviceName(nameInput);
+  if (!validatedName.ok) throw new SyncClientError(400, validatedName.error);
+
+  const ctx = linkContext(opts.fetchImpl, opts.timeoutMs ?? REMOTE_TIMEOUT_MS, opts.signal);
+  const res = await remoteFetch(ctx, `${serverUrl}/api/device-pair`, {
+    method: "POST",
+    headers: { accept: "application/json", "content-type": "application/json" },
+    body: JSON.stringify({ code: parsed.code, name: validatedName.clean, platform })
+  });
+  const body = await readJsonBody(res);
+  if (!res.ok) {
+    const message = remoteErrorText(body, `Сервер синхронизации отклонил код (HTTP ${res.status})`);
+    if (res.status >= 400 && res.status < 500) throw new SyncClientError(res.status, message);
+    throw new SyncClientError(502, message);
+  }
+  const result = parseRemoteDeviceLinkPoll(body);
+  if (result.status !== "linked") {
+    throw new SyncClientError(502, "Сервер синхронизации вернул некорректный ответ привязки");
+  }
+  const local = commitLinkedDevice(db, cipher, result, opts.now?.() ?? Date.now());
   return { status: "linked", local };
 }
 

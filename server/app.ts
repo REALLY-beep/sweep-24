@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { getMeta, type Db } from "./db";
 import { installApiAuth, isDirectLocalRequest, requestUserId } from "./apiAuth";
 import { DEFAULT_PROFILE_ID, getUserProfile } from "./services/profiles";
@@ -7,6 +7,7 @@ import { SYNC_MAX_BYTES } from "../shared/sync";
 import {
   DeviceAuthError,
   createDeviceLinkRequest,
+  exchangeDevicePairCode,
   listDevices,
   pollDeviceLink,
   revokeDevice,
@@ -22,6 +23,7 @@ import {
 import {
   SyncClientError,
   getSyncLocalStatus,
+  pairSyncDevice,
   pollSyncLink,
   runSyncNow,
   saveSyncServerSettings,
@@ -236,6 +238,47 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     return reply.code(status).send({ error: status >= 500 ? "Внутренняя ошибка сервера" : "Некорректный запрос" });
   });
   const now = () => opts.now?.() ?? Date.now();
+  // Защита публичного обмена кода из бота от перебора: код из 8 символов даёт 40 бит,
+  // поэтому число попыток ограничено на клиента и суммарно за 10 минут (локальные запросы не считаются).
+  const PAIR_LIMIT_WINDOW_MS = 10 * 60_000;
+  const PAIR_LIMIT_PER_CLIENT = 30;
+  const PAIR_LIMIT_GLOBAL = 300;
+  const pairAttempts: { at: number; client: string }[] = [];
+  const pairClientKey = (req: FastifyRequest): string => {
+    const header = req.headers["x-forwarded-for"];
+    const raw = Array.isArray(header) ? header.join(",") : header;
+    if (typeof raw === "string") {
+      const parts = raw.split(",").map((part) => part.trim()).filter(Boolean);
+      if (parts.length) return parts[parts.length - 1].slice(0, 64);
+    }
+    return String(req.socket?.remoteAddress ?? "unknown").slice(0, 64);
+  };
+  /** Возвращает Retry-After в секундах, если лимит попыток исчерпан, иначе null. */
+  const checkPairRateLimit = (req: FastifyRequest): number | null => {
+    if (isDirectLocalRequest(req)) return null;
+    const at = now();
+    const cutoff = at - PAIR_LIMIT_WINDOW_MS;
+    const active = pairAttempts.filter((attempt) => attempt.at > cutoff);
+    pairAttempts.length = 0;
+    pairAttempts.push(...active);
+    const client = pairClientKey(req);
+    let mine = 0;
+    let oldestMine: number | null = null;
+    for (const attempt of pairAttempts) {
+      if (attempt.client !== client) continue;
+      mine++;
+      if (oldestMine === null || attempt.at < oldestMine) oldestMine = attempt.at;
+    }
+    const retrySeconds = (oldest: number) =>
+      Math.max(1, Math.ceil((oldest + PAIR_LIMIT_WINDOW_MS - at) / 1000));
+    if (mine >= PAIR_LIMIT_PER_CLIENT) return retrySeconds(oldestMine ?? at);
+    if (pairAttempts.length >= PAIR_LIMIT_GLOBAL) {
+      const oldest = pairAttempts.reduce((min, attempt) => Math.min(min, attempt.at), at);
+      return retrySeconds(oldest);
+    }
+    pairAttempts.push({ at, client });
+    return null;
+  };
   const sendLocalSyncError = (reply: FastifyReply, err: unknown) => {
     if (err instanceof SyncClientError) return reply.code(err.status).send({ error: err.message });
     if (err instanceof SyncValidationError) return reply.code(400).send({ error: err.message });
@@ -746,6 +789,40 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     }
   });
 
+  // Публичный обмен кода из бота («Подключенные устройства») на device-токен пульта на ПК.
+  app.post("/api/device-pair", async (req, reply) => {
+    const retryAfter = checkPairRateLimit(req);
+    if (retryAfter !== null) {
+      return reply
+        .code(429)
+        .header("Retry-After", String(retryAfter))
+        .send({ error: "Слишком много попыток подключения. Подождите несколько минут и получите новый код в боте." });
+    }
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = req.body;
+    for (const key of Object.keys(body)) {
+      if (key !== "code" && key !== "name" && key !== "platform") {
+        return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
+      }
+    }
+    if (typeof body.code !== "string") {
+      return reply.code(400).send({ error: "Поле code должно быть строкой" });
+    }
+    if (body.name !== undefined && typeof body.name !== "string") {
+      return reply.code(400).send({ error: "Поле name должно быть строкой" });
+    }
+    if (body.platform !== undefined && typeof body.platform !== "string") {
+      return reply.code(400).send({ error: "Поле platform должно быть строкой" });
+    }
+    try {
+      return exchangeDevicePairCode(db, body.code, body.name, body.platform, now());
+    } catch (err) {
+      return sendDeviceError(reply, err);
+    }
+  });
+
   app.post("/api/device-links/poll", async (req, reply) => {
     if (!isRecord(req.body)) {
       return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
@@ -825,6 +902,44 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     }
     try {
       return saveSyncServerSettings(db, req.body.url, { cipher: opts.secretCipher, now });
+    } catch (err) {
+      return sendLocalSyncError(reply, err);
+    }
+  });
+
+  app.post("/api/sync/pair", async (req, reply) => {
+    if (!isDirectLocalRequest(req)) return reply.code(403).send({ error: "Только с локального компьютера" });
+    if (!isRecord(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть JSON-объектом" });
+    }
+    const body = req.body;
+    for (const key of Object.keys(body)) {
+      if (key !== "code" && key !== "url" && key !== "deviceName" && key !== "platform") {
+        return reply.code(400).send({ error: `Неподдерживаемое поле: ${key}` });
+      }
+    }
+    if (typeof body.code !== "string") {
+      return reply.code(400).send({ error: "Поле code должно быть строкой" });
+    }
+    if (body.url !== undefined && typeof body.url !== "string") {
+      return reply.code(400).send({ error: "Поле url должно быть строкой" });
+    }
+    if (body.deviceName !== undefined && typeof body.deviceName !== "string") {
+      return reply.code(400).send({ error: "Поле deviceName должно быть строкой" });
+    }
+    if (body.platform !== undefined && typeof body.platform !== "string") {
+      return reply.code(400).send({ error: "Поле platform должно быть строкой" });
+    }
+    try {
+      return await pairSyncDevice(db, {
+        cipher: opts.secretCipher,
+        fetchImpl: opts.syncFetchImpl,
+        now,
+        code: body.code,
+        url: body.url,
+        deviceName: body.deviceName,
+        platform: body.platform
+      });
     } catch (err) {
       return sendLocalSyncError(reply, err);
     }

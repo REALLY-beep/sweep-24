@@ -118,6 +118,16 @@ CREATE TABLE IF NOT EXISTS device_link_requests (
 );
 CREATE INDEX IF NOT EXISTS idx_device_link_requests_expires ON device_link_requests(expires_at);
 
+CREATE TABLE IF NOT EXISTS device_pair_codes (
+  id TEXT PRIMARY KEY,
+  code_hash TEXT NOT NULL UNIQUE,
+  telegram_user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_device_pair_codes_user ON device_pair_codes(telegram_user_id, expires_at);
+CREATE INDEX IF NOT EXISTS idx_device_pair_codes_expires ON device_pair_codes(expires_at);
+
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   listing_id TEXT NOT NULL,

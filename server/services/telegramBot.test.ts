@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { getMeta, openDb, recordListingPriceChange, setMeta, type Db } from "../db";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../../shared/notifications";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { TELEGRAM_DEVICE_LINK_TTL_MS, type DeviceLinkStartDTO } from "../../shared/devices";
-import { confirmDeviceLink, createDeviceLinkRequest, pollDeviceLink } from "./deviceAuth";
+import { confirmDeviceLink, createDeviceLinkRequest, exchangeDevicePairCode, listDevices, pollDeviceLink } from "./deviceAuth";
 import { getFastModeState } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
 import { getUserProfile } from "./profiles";
@@ -121,7 +122,7 @@ const flatButtons = (markup: unknown): Button[] =>
   (markup as Markup).inline_keyboard.flat();
 
 describe("Telegram-бот: меню и настройки", () => {
-  it("/start присылает главное меню ровно из трёх кнопок, а «Статус» открывает поиски и пульт", async () => {
+  it("/start присылает главное меню ровно из четырёх кнопок, а «Статус» открывает поиски и пульт", async () => {
     const { calls } = await runUpdates([msg(1, "/start"), cb(2, "status")]);
 
     // Опрос через long polling: Telegram держит запрос, пока не придёт сообщение.
@@ -139,7 +140,8 @@ describe("Telegram-бот: меню и настройки", () => {
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(sent).toBeDefined();
     const mainButtons = flatButtons(sent!.body.reply_markup);
-    expect(mainButtons.map((b) => b.callback_data)).toEqual(["status", "alerts", "settings"]);
+    expect(mainButtons.map((b) => b.callback_data)).toEqual(["status", "alerts", "settings", "devices"]);
+    expect(mainButtons[3].text).toBe("💻 Подключенные устройства");
     expect(mainButtons.every((b) => !b.web_app)).toBe(true);
 
     const editedCall = calls.find((c) => c.method === "editMessageText");
@@ -160,7 +162,7 @@ describe("Telegram-бот: меню и настройки", () => {
     expect(sent).toHaveLength(2);
     for (const message of sent) {
       expect(String(message.body.text)).toContain("/start");
-      expect(flatButtons(message.body.reply_markup)).toHaveLength(3);
+      expect(flatButtons(message.body.reply_markup)).toHaveLength(4);
     }
   });
 
@@ -175,7 +177,7 @@ describe("Telegram-бот: меню и настройки", () => {
       }
     });
     const friend = calls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 43);
-    expect(flatButtons(friend[0].body.reply_markup)).toHaveLength(3);
+    expect(flatButtons(friend[0].body.reply_markup)).toHaveLength(4);
     expect(String(friend[1].body.text)).toContain("playstation 5");
     expect(String(friend[1].body.text)).not.toContain("ноутбук");
     expect(getUserProfile(db, "43")).toMatchObject({ chatId: "43", username: "friend", firstName: "Друг" });
@@ -447,33 +449,90 @@ describe("Telegram-бот: устройства и привязка пульта
     return new URL(url).searchParams.get("start") ?? "";
   }
 
-  it("показывает «Устройства» в настройках, команду /devices и пустой список", async () => {
+  it("показывает «Подключенные устройства» в настройках, команду /devices, кнопку подключения и пустой список", async () => {
     const { calls } = await runUpdates([msg(1, "/settings"), cb(2, "devices"), msg(3, "/devices")]);
 
     const settingsMessage = calls.find((c) => c.method === "sendMessage" && String(c.body.text).includes("Уведомления:"));
     expect(settingsMessage).toBeDefined();
     const settingsButtons = flatButtons(settingsMessage!.body.reply_markup);
-    expect(settingsButtons.find((b) => b.callback_data === "devices")?.text).toBe("💻 Устройства");
+    expect(settingsButtons.find((b) => b.callback_data === "devices")?.text).toBe("💻 Подключенные устройства");
 
     const deviceEdit = calls.find((c) => c.method === "editMessageText");
     expect(deviceEdit).toBeDefined();
+    expect(String(deviceEdit!.body.text)).toContain("💻 Подключенные устройства");
     expect(String(deviceEdit!.body.text)).toContain("Пока нет привязанных устройств.");
-    expect(flatButtons(deviceEdit!.body.reply_markup).map((b) => b.callback_data)).toEqual([
-      "devices",
-      "settings",
-      "menu"
-    ]);
+    const editButtons = flatButtons(deviceEdit!.body.reply_markup);
+    expect(editButtons.map((b) => b.callback_data)).toEqual(["devices", "settings", "pair_new", "menu"]);
+    expect(editButtons.find((b) => b.callback_data === "pair_new")?.text).toBe("➕ Подключить устройство");
 
     const devicesReply = calls.find(
-      (c) => c.method === "sendMessage" && String(c.body.text).includes("Устройства синхронизации")
+      (c) => c.method === "sendMessage" && String(c.body.text).includes("Подключенные устройства")
     );
     expect(devicesReply).toBeDefined();
     expect(String(devicesReply!.body.text)).toContain("Пока нет привязанных устройств.");
+    expect(String(devicesReply!.body.text)).toContain("➕ Подключить устройство");
     expect(flatButtons(devicesReply!.body.reply_markup).map((b) => b.callback_data)).toEqual([
       "devices",
       "settings",
+      "pair_new",
       "menu"
     ]);
+  });
+
+  it("pair_new создаёт одноразовый код, показывает его с TTL и ссылкой #pair=CODE и хранит только хеш", async () => {
+    const { calls, db } = await runUpdates([cb(1, "pair_new")]);
+
+    const answer = calls.find((c) => c.method === "answerCallbackQuery");
+    expect(String(answer?.body.text)).toBe("Код создан");
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(edit).toBeDefined();
+    const text = String(edit!.body.text);
+    expect(text).toContain("➕ Подключить устройство");
+    const match = text.match(/Код: ([A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4})/);
+    expect(match).not.toBeNull();
+    const code = match![1];
+    expect(text).toContain("10 минут");
+    expect(text).toContain(`https://example.test/#pair=${code}`);
+    expect(flatButtons(edit!.body.reply_markup).map((b) => b.callback_data)).toEqual([
+      "pair_new",
+      "devices",
+      "menu"
+    ]);
+    expect(flatButtons(edit!.body.reply_markup)[0].text).toBe("🔄 Новый код");
+
+    const rows = db.prepare("SELECT * FROM device_pair_codes").all() as Record<string, unknown>[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0].telegram_user_id).toBe("42");
+    expect(rows[0].code_hash).toBe(createHash("sha256").update(code.replace("-", "")).digest("hex"));
+    expect(JSON.stringify(rows)).not.toContain(code);
+    expect(JSON.stringify(rows)).not.toContain(code.replace("-", ""));
+
+    const linked = exchangeDevicePairCode(db, code, "ПК из кода", "windows", Date.now());
+    expect(linked.status).toBe("linked");
+    expect(linked.device).toMatchObject({ name: "ПК из кода", platform: "windows", telegramUserId: "42" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM devices").get()).toEqual({ n: 1 });
+    expect(listDevices(db, "42").map((d) => d.name)).toEqual(["ПК из кода"]);
+  });
+
+  it("pair_new без Mini App показывает код и запасную инструкцию вместо ссылки", async () => {
+    const { calls, db } = await runUpdates([cb(1, "pair_new")], {
+      setup: (db) => setMeta(db, K.mini, "")
+    });
+
+    expect(String(calls.find((c) => c.method === "answerCallbackQuery")?.body.text)).toBe("Код создан");
+    const edit = calls.find((c) => c.method === "editMessageText");
+    const text = String(edit!.body.text);
+    expect(text).toMatch(/Код: [A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}/);
+    expect(text).toContain("10 минут");
+    expect(text).not.toContain("#pair=");
+    expect(text).toContain("Если бот показывает ссылку");
+    expect(flatButtons(edit!.body.reply_markup).map((b) => b.callback_data)).toEqual([
+      "pair_new",
+      "devices",
+      "menu"
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM device_pair_codes").get()).toEqual({ n: 1 });
   });
 
   it("/start dl_<код> показывает подтверждение, а кнопка «Подтвердить» привязывает устройство", async () => {

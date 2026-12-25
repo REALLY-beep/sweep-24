@@ -12,7 +12,7 @@ export interface SyncNote {
   text: string;
 }
 
-export type SyncBusy = "start" | "unlink" | "run" | null;
+export type SyncBusy = "start" | "pair" | "unlink" | "run" | null;
 
 export interface SyncConnectState {
   status: SyncLocalStatusDTO | null;
@@ -24,6 +24,8 @@ export interface SyncConnectState {
   linkUrl: string | null;
   urlDraft: string | null;
   nameDraft: string | null;
+  /** Черновик поля «Код из бота» (код ABCD-EFGH или ссылка подключения). */
+  codeDraft: string | null;
 }
 
 export interface SyncConnectControllerOptions {
@@ -44,6 +46,8 @@ export interface SyncConnectController {
   refresh(): void;
   setUrl(value: string): void;
   setDeviceName(value: string): void;
+  setCode(value: string): void;
+  pair(): Promise<void>;
   startLink(): Promise<void>;
   pollLink(): Promise<void>;
   unlink(): Promise<void>;
@@ -87,7 +91,8 @@ export function createSyncConnectController(options: SyncConnectControllerOption
     note: null,
     linkUrl: null,
     urlDraft: null,
-    nameDraft: null
+    nameDraft: null,
+    codeDraft: null
   };
   const listeners = new Set<() => void>();
   let started = false;
@@ -161,6 +166,10 @@ export function createSyncConnectController(options: SyncConnectControllerOption
     update({ nameDraft: value, note: null });
   };
 
+  const setCode = (value: string): void => {
+    update({ codeDraft: value, note: null });
+  };
+
   const pollLink = async (): Promise<void> => {
     if (disposed || pollInFlight) return;
     const status = state.status;
@@ -220,6 +229,67 @@ export function createSyncConnectController(options: SyncConnectControllerOption
     } finally {
       pollInFlight = false;
       if (!disposed && state.status?.pending && !state.status.linked) schedulePoll();
+    }
+  };
+
+  const pair = async (): Promise<void> => {
+    if (state.busy) return;
+    const status = state.status;
+    if (status?.linked) {
+      update({ note: { type: "err", text: "Устройство уже привязано. Сначала отвяжите его." } });
+      return;
+    }
+    const rawCode = (state.codeDraft ?? "").trim();
+    if (!rawCode) {
+      update({ note: { type: "err", text: "Введите код из бота, например ABCD-EFGH." } });
+      return;
+    }
+    const isLink = /^https?:\/\//i.test(rawCode);
+    const rawUrl = isLink ? "" : (state.urlDraft ?? status?.serverUrl ?? "").trim();
+    if (!isLink && !rawUrl) {
+      update({
+        note: { type: "err", text: "Укажите адрес сервера синхронизации — HTTPS-адрес пульта на телефоне." }
+      });
+      return;
+    }
+    const rawName = (state.nameDraft ?? status?.deviceName ?? defaultDeviceName(platform)).trim();
+    if (!rawName) {
+      update({ note: { type: "err", text: "Укажите название устройства." } });
+      return;
+    }
+    if (rawName.length > DEVICE_NAME_MAX) {
+      update({ note: { type: "err", text: `Название устройства длиннее ${DEVICE_NAME_MAX} символов.` } });
+      return;
+    }
+    update({ busy: "pair", note: null });
+    try {
+      const res = await api.pairSync({
+        code: rawCode,
+        ...(rawUrl ? { url: rawUrl } : {}),
+        deviceName: rawName,
+        platform
+      });
+      if (disposed) return;
+      clearPollTimer();
+      update({
+        status: res.local,
+        busy: null,
+        linkUrl: null,
+        codeDraft: null,
+        urlDraft: null,
+        nameDraft: null,
+        note: { type: "ok", text: "Устройство привязано. Синхронизируем данные…" }
+      });
+      void runSync();
+    } catch (err) {
+      if (disposed) return;
+      update({ busy: null, note: { type: "err", text: errorText(err, "Не удалось подключить устройство по коду") } });
+      try {
+        const fresh = await api.syncStatus();
+        if (!disposed) update({ status: fresh });
+      } catch {
+        // Черновики остаются, чтобы можно было исправить код и повторить.
+      }
     }
   };
 
@@ -387,6 +457,8 @@ export function createSyncConnectController(options: SyncConnectControllerOption
     refresh,
     setUrl,
     setDeviceName,
+    setCode,
+    pair,
     startLink,
     pollLink,
     unlink,

@@ -2,6 +2,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import {
   DEVICE_ID_RE,
   DEVICE_LINK_START_PREFIX,
+  DEVICE_PAIR_LINK_PARAM,
   DEVICE_REQUEST_ID_RE,
   devicePlatformLabel
 } from "../../shared/devices";
@@ -10,6 +11,7 @@ import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../sh
 import { getMeta, setMeta, withTransaction, type Db } from "../db";
 import {
   confirmDeviceLink,
+  createDevicePairCode,
   denyDeviceLink,
   inspectDeviceLinkCode,
   listDevices,
@@ -74,7 +76,7 @@ const COMMANDS = [
   { command: "status", description: "Статус и поиски" },
   { command: "alerts", description: "Сигналы и избранное" },
   { command: "settings", description: "Настройки" },
-  { command: "devices", description: "Устройства и синхронизация" },
+  { command: "devices", description: "Подключенные устройства" },
   { command: "fast", description: "Fast-режим" },
   { command: "help", description: "Меню и команды" }
 ];
@@ -244,7 +246,8 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return {
       inline_keyboard: [
         [{ text: "📊 Статус", callback_data: "status" }, { text: "🔔 Сигналы", callback_data: "alerts" }],
-        [{ text: "⚙️ Настройки", callback_data: "settings" }]
+        [{ text: "⚙️ Настройки", callback_data: "settings" }],
+        [{ text: "💻 Подключенные устройства", callback_data: "devices" }]
       ]
     };
   }
@@ -279,10 +282,11 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
           ? { text: "⏸ Пауза", callback_data: "pause" }
           : { text: "▶️ Включить", callback_data: "resume" }
       ]);
-      rows.push([{ text: "💻 Устройства", callback_data: "devices" }]);
+      rows.push([{ text: "💻 Подключенные устройства", callback_data: "devices" }]);
       rows.push([{ text: "📤 Экспорт", callback_data: "export" }, { text: "📥 Импорт", callback_data: "import" }]);
     }
     if (section === "devices") {
+      rows.push([{ text: "➕ Подключить устройство", callback_data: "pair_new" }]);
       for (const device of listDevices(db, scope).slice(0, 10)) {
         const shortName = device.name.length > 28 ? `${device.name.slice(0, 27)}…` : device.name;
         rows.push([{ text: `🗑 Отвязать: ${shortName}`, callback_data: `dl_rev:${device.id}` }]);
@@ -384,8 +388,8 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
   function devicesText(scope: string): string {
     const items = listDevices(db, scope);
     if (!items.length) {
-      return "💻 Устройства синхронизации\nПока нет привязанных устройств.\n\n" +
-        "Mini App и пульт на ПК используют общую базу SQLite, поэтому отдельный сервер синхронизации не нужен. " +
+      return "💻 Подключенные устройства\nПока нет привязанных устройств.\n\n" +
+        "Нажмите «➕ Подключить устройство», чтобы получить одноразовый код для входа в пульт на ПК. " +
         "Устройства, привязанные в прежних версиях, остаются в этом списке.";
     }
     const lines = items.map((device) => {
@@ -394,9 +398,21 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         : "ещё не синхронизировалось";
       return `• ${device.name} (${devicePlatformLabel(device.platform)}) — ${synced}`;
     });
-    return `💻 Устройства синхронизации\n${lines.join("\n")}\n\n` +
-      "Синхронизируются поиски, настройки уведомлений и отметки объявлений (избранное и статусы). " +
-      "«Отвязать» отзывает доступ устройства.";
+    return `💻 Подключенные устройства\n${lines.join("\n")}\n\n` +
+      "Синхронизируются поиски, настройки уведомлений и отметки объявлений (избранное и статусы) в обе стороны. " +
+      "«Подключить устройство» создаёт код для пульта на ПК, «Отвязать» отзывает доступ устройства.";
+  }
+
+  function pairLink(code: string): string | null {
+    const base = miniAppUrl();
+    if (!base) return null;
+    try {
+      const url = new URL(base);
+      url.hash = `${DEVICE_PAIR_LINK_PARAM}=${code}`;
+      return url.toString();
+    } catch {
+      return null;
+    }
   }
 
   function screen(section: string, scope: string): { text: string; reply_markup: unknown } {
@@ -592,7 +608,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       }
       case "/app": {
         const url = miniAppUrl();
-        if (!url) return reply("Мини-приложение ещё не настроено. Укажите публичный HTTPS-адрес пульта в «Настройках» → «Telegram и очередь» → «Mini App на телефоне».");
+        if (!url) return reply("Мини-приложение ещё не настроено. Укажите публичный HTTPS-адрес сервера синхронизации.");
         return reply("SWEEP (24)", { inline_keyboard: [[{ text: "🚀 Открыть пульт", web_app: { url } }]] });
       }
       case "/export":
@@ -674,7 +690,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
               "или автоматически в течение 30 секунд.",
             {
               inline_keyboard: [
-                [{ text: "💻 Устройства", callback_data: "devices" }],
+                [{ text: "💻 Подключенные устройства", callback_data: "devices" }],
                 [{ text: "⬅️ В меню", callback_data: "menu" }]
               ]
             }
@@ -711,6 +727,36 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         `${revoked ? "🗑 Устройство отвязано, доступ пульта отозван." : "Устройство не найдено."}\n\n${view.text}`,
         view.reply_markup
       );
+      return;
+    }
+    if (action === "pair_new") {
+      try {
+        const created = createDevicePairCode(db, String(id), now());
+        const link = pairLink(created.code);
+        answer("Код создан");
+        edit(
+          "➕ Подключить устройство\n\n" +
+            `Код: ${created.code}\n` +
+            `Действует до ${formatDeviceDate(created.expiresAt)} (10 минут). Код одноразовый.\n\n` +
+            "На компьютере откройте SWEEP → «Настройки» → «Telegram и очередь», укажите адрес сервера " +
+            "синхронизации и введите код в поле «Код из бота». " +
+            (link
+              ? `Либо вставьте на ПК ссылку:\n${link}`
+              : "Если бот показывает ссылку — её можно вставить целиком."),
+          {
+            inline_keyboard: [
+              [{ text: "🔄 Новый код", callback_data: "pair_new" }],
+              [{ text: "💻 Подключенные устройства", callback_data: "devices" }],
+              [{ text: "⬅️ В меню", callback_data: "menu" }]
+            ]
+          }
+        );
+      } catch {
+        answer("Не удалось создать код");
+        edit("⚠️ Не удалось создать код подключения. Попробуйте ещё раз.", {
+          inline_keyboard: [[{ text: "⬅️ В меню", callback_data: "menu" }]]
+        });
+      }
       return;
     }
     if (action === "price:min" || action === "price:max") {

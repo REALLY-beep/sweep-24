@@ -4,6 +4,7 @@
  */
 
 export const TELEGRAM_DEVICE_LINK_TTL_MS = 10 * 60_000;
+export const TELEGRAM_DEVICE_PAIR_TTL_MS = 10 * 60_000;
 export const TELEGRAM_DEVICE_TOKEN_HEADER = "x-sweep-device";
 export const DEVICE_LINK_START_PREFIX = "dl_";
 export const DEVICE_NAME_MAX = 64;
@@ -12,6 +13,56 @@ export const DEVICE_LINK_CODE_RE = /^[A-Za-z0-9_-]{32}$/;
 export const DEVICE_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/;
 export const DEVICE_REQUEST_ID_RE = /^[A-Za-z0-9_-]{22}$/;
 export const DEVICE_ID_RE = /^dev_[A-Za-z0-9_-]{22}$/;
+
+/** Одноразовый код подключения, который бот показывает пользователю для ввода на ПК. */
+export const DEVICE_PAIR_CODE_LENGTH = 8;
+/** Алфавит без похожих символов (0/O, 1/I): 32 знака, код из 8 знаков — 40 бит. */
+export const DEVICE_PAIR_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+export const DEVICE_PAIR_CODE_RE = /^[A-HJ-NP-Z2-9]{8}$/;
+export const DEVICE_PAIR_LINK_PARAM = "pair";
+
+/** Приводит введённый пользователем код к каноническому виду (без дефисов и пробелов). */
+export function normalizeDevicePairCode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.toUpperCase().replace(/[\s\u00a0\u2010-\u2015-]+/g, "");
+  return DEVICE_PAIR_CODE_RE.test(clean) ? clean : null;
+}
+
+/** Код для показа человеку: XXXX-XXXX. */
+export function formatDevicePairCode(code: string): string {
+  return `${code.slice(0, 4)}-${code.slice(4)}`;
+}
+
+export interface DevicePairInput {
+  code: string;
+  /** Origin сервера, если пользователь вставил ссылку подключения вместо кода. */
+  serverUrl: string | null;
+}
+
+/**
+ * Разбирает поле «Код из бота»: сам код (ABCD-EFGH, abcd efgh) или ссылку
+ * https://host/#pair=ABCD-EFGH, которую бот показывает при настроенном Mini App.
+ */
+export function parseDevicePairInput(raw: unknown): DevicePairInput | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.trim();
+  if (!text) return null;
+  if (/^https?:\/\//i.test(text)) {
+    let url: URL;
+    try {
+      url = new URL(text);
+    } catch {
+      return null;
+    }
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
+    const fromHash = new URLSearchParams(url.hash.replace(/^#/, "")).get(DEVICE_PAIR_LINK_PARAM);
+    const fromQuery = url.searchParams.get(DEVICE_PAIR_LINK_PARAM);
+    const code = normalizeDevicePairCode(fromHash ?? fromQuery);
+    return code ? { code, serverUrl: url.origin } : null;
+  }
+  const code = normalizeDevicePairCode(text);
+  return code ? { code, serverUrl: null } : null;
+}
 
 export type DevicePlatform = "windows" | "macos" | "linux" | "android" | "ios" | "other";
 
@@ -118,6 +169,13 @@ export interface DeviceLinkStartDTO {
   url: string;
   expiresAt: number;
 }
+
+export interface DevicePairCodeDTO {
+  code: string;
+  expiresAt: number;
+}
+
+export type DevicePairLinkedDTO = Extract<DeviceLinkPollResult, { status: "linked" }>;
 
 export interface DeviceLinkAccountDTO {
   name: string;
