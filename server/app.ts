@@ -110,6 +110,8 @@ export interface AppOptions {
   dbPath?: string;
   /** Сетевой стек для проверки релизов GitHub (в тестах — подмена; в Electron можно net.fetch). */
   updateFetchImpl?: UpdateFetchLike;
+  /** Журнал ядра для безопасного аудита изменений поисков (без токенов и тел запросов). */
+  log?: (message: string) => void;
   /** Часы для диагностики и кэша обновлений (для тестов). */
   now?: () => number;
 }
@@ -238,6 +240,32 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     return reply.code(status).send({ error: status >= 500 ? "Внутренняя ошибка сервера" : "Некорректный запрос" });
   });
   const now = () => opts.now?.() ?? Date.now();
+  const auditLog = opts.log ?? (() => undefined);
+  /** Безопасное значение для журнала: без управляющих символов, с ограничением длины. */
+  const logField = (value: unknown, max = 160): string => {
+    const raw = Array.isArray(value) ? value.join(",") : typeof value === "string" ? value : "";
+    return raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+  };
+  /** Кто инициировал запрос: IP (с X-Forwarded-For при туннеле), Origin, User-Agent. Без токенов. */
+  const requestActor = (req: FastifyRequest): string => {
+    const remote = logField(req.ip ?? req.socket?.remoteAddress, 64) || "—";
+    const forwarded = logField(req.headers["x-forwarded-for"], 96);
+    const origin = logField(req.headers.origin, 120);
+    const referer = logField(req.headers.referer, 160);
+    const userAgent = logField(req.headers["user-agent"], 160);
+    return [
+      `ip=${remote}`,
+      forwarded ? `xff=${forwarded}` : "",
+      origin ? `origin=${origin}` : "",
+      referer ? `referer=${referer}` : "",
+      `ua=${userAgent || "—"}`
+    ].filter(Boolean).join("; ");
+  };
+  const watchlistLabel = (name: unknown, query: unknown): string => {
+    const q = logField(query, 120);
+    const label = logField(name, 80) || q;
+    return `«${label}»${q && label !== q ? ` (запрос «${q}»)` : ""}`;
+  };
   // Защита публичного обмена кода из бота от перебора: код из 8 символов даёт 40 бит,
   // поэтому число попыток ограничено на клиента и суммарно за 10 минут (локальные запросы не считаются).
   const PAIR_LIMIT_WINDOW_MS = 10 * 60_000;
@@ -613,6 +641,10 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       minDiscountPct: req.body.minDiscountPct as number | null | undefined
     }, scope);
     if (!res.ok) return reply.code(400).send({ error: res.error });
+    auditLog(
+      `[api] поиск создан: id=${res.data.watchlist.id} ` +
+        `${watchlistLabel(res.data.watchlist.name, res.data.watchlist.query)}; ${requestActor(req)}`
+    );
     let matched = 0;
     let watchlist = res.data.watchlist;
     if (opts.checkQueryWatchlists && Array.isArray(watchlist.parsed.models) && watchlist.parsed.models.length <= 1) {
@@ -721,7 +753,14 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   app.delete("/api/watchlists/:id", async (req, reply) => {
     const id = parseId((req.params as { id?: unknown }).id);
     if (id === null) return reply.code(400).send({ error: "Некорректный id" });
-    if (!deleteWatchlist(db, id, requestUserId(req, db))) return reply.code(404).send({ error: "Поиск не найден" });
+    const scope = requestUserId(req, db);
+    const existing = db
+      .prepare("SELECT name, query FROM watchlists WHERE id = ? AND user_id = ?")
+      .get(id, scope) as { name: string | null; query: string } | undefined;
+    if (!deleteWatchlist(db, id, scope)) return reply.code(404).send({ error: "Поиск не найден" });
+    auditLog(
+      `[api] поиск удалён: id=${id} ${existing ? watchlistLabel(existing.name, existing.query) : "—"}; ${requestActor(req)}`
+    );
     return { ok: true };
   });
 

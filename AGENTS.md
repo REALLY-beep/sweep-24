@@ -4,7 +4,7 @@
 
 ## Что это
 
-- **SWEEP (24) 0.9.3** — монитор объявлений OLX.kz: веб-пульт (Fastify + SQLite) и Windows-приложение (Electron). Оба используют общее ядро `startRadar()` из `server/runtime.ts`.
+- **SWEEP (24) 0.9.4** — монитор объявлений OLX.kz: веб-пульт (Fastify + SQLite) и Windows-приложение (Electron). Оба используют общее ядро `startRadar()` из `server/runtime.ts`.
 - Стек: Node.js **24+** (встроенный `node:sqlite`, без ORM), TypeScript strict, Fastify 5, React 19 + Vite 8, Electron 45, Vitest 4, Zod.
 - UI, пользовательские тексты и большинство комментариев — на русском; идентификаторы — латиницей. Следуй стилю редактируемого файла.
 - `server/`, `shared/`, `src/` — основной код; `desktop/*.cjs` — Electron; `dist/`, `desktop/build/`, `desktop/dist/`, `build/`, `release/` — генерируемые (git-ignored).
@@ -14,7 +14,7 @@
 ```bash
 npm ci
 npm run typecheck     # tsc --noEmit, strict + noUnused*
-npm test              # Vitest, офлайн; сейчас ориентир 44 файла / 574 теста
+npm test              # Vitest, офлайн; сейчас ориентир 46 файлов / 590 тестов
 npm run build         # typecheck + Vite → dist/
 npm run desktop:start # build + desktop:build + Electron
 npm run desktop:build # dist/ + esbuild server → desktop/build/server.cjs + desktop/dist/
@@ -49,7 +49,7 @@ npm run seed / inspect
 | `server/services/telegramConnection.ts` | Токен бота (шифрование), привязка владельца, отвязка, Mini App URL, статус подключения. |
 | `server/services/telegramTransfer.ts` | Валидация и импорт/экспорт `sweep-transfer-v1.json` по профилю. |
 | `server/services/capabilities.ts`, `diagnostics.ts`, `updates.ts`, `secretCipher.ts` | Нейтральный access-контракт, самодиагностика, проверка релизов GitHub, AES-256-GCM ключ сервера. |
-| `shared/` | Контракты/DTO и чистая логика для сервера и UI: `types.ts`, `notifications.ts`, `telegram.ts`, `capabilities.ts`. **Без Node-only импортов.** |
+| `shared/` | Контракты/DTO и чистая логика для сервера и UI: `types.ts`, `cities.ts` (справочник 20 городов, алиасы и `normalizeNotificationCity`), `notifications.ts`, `telegram.ts`, `sync.ts`, `capabilities.ts`. **Без Node-only импортов.** |
 | `src/` | React-пульт: `pages/console/*`, компоненты, `lib/api.ts` (все запросы), `lib/telegram.ts` (initData/сессия), стили. |
 | `desktop/` | Electron: `main.cjs` (окно, трей/фон, `net.fetch`, `safeStorage`, запуск ядра), `preload.cjs`, `updater.cjs`, `apply-update.ps1`. |
 | `scripts/` | `build-desktop.mjs`, `package-desktop.mjs`, `make-icon.py`. |
@@ -102,7 +102,7 @@ npm run seed / inspect
 
 ### Уведомления
 
-- `shared/notifications.ts` — единственный источник валидации/правил: фильтр `all`/`deals` (`deals` пропускает `deal` и `suspicious`), включительный диапазон цены, порог скидки (`suspicious` обходит порог, `null`-скидка при пороге не проходит), тихие часы с переходом через полночь, приоритеты 1–3.
+- `shared/notifications.ts` — единственный источник валидации/правил: фильтр `all`/`deals` (`deals` пропускает `deal` и `suspicious`), включительный диапазон цены, порог скидки (`suspicious` обходит порог, `null`-скидка при пороге не проходит), тихие часы с переходом через полночь, приоритеты 1–3. `city: string | null` (`null` — все города) валидируется справочником `shared/cities.ts` (алиасы/слаги приводятся к каноническому имени) и проверяется `passesCity` в `qualifyListingNotification` для `alert` и `price_drop`; персональная настройка хранится как остальные (`:${scope}` у друзей). В боте выбор города — кнопка `🏙 Город` и экран `city` (`city:all`, `city:<slug>`); в UI — селект `#set-city`. Старые снимки синхронизации и файлы переноса без `city` читаются как `null`, лишние поля по-прежнему отклоняются.
 - Очередь: дедуп по `dedupe_key` (pending-уведомление объединяет `watchlist_ids` и повышает приоритет), до 5 попыток с паузами 1/5/15/60/180 мин и `Retry-After`, TTL для статусов, дайджест до 10 сигналов, мгновенный режим до 3 сообщений за тик. Демо-отправка выключена, пока явно не задан `TELEGRAM_ALLOW_DEMO=1`.
 - `matchAndAlert(..., { queue: true })` ставит в очередь только после in-app алертов; ретро-проверка, добор и создание поиска идут с `queue: false`.
 - История цены: `listing_price_history(listing_id, price, old_price, observed_at, kind)` только с `initial`/`drop`/`rise`; `insertListing` пишет `initial`, удаление лота чистит историю триггером, старые БД добиваются идемпотентно. Изменение существующего лота идёт через `applyListingPrice` (`server/services/priceHistory.ts`): пересчёт оценки, запись истории и `price_drop` в очередь только при снижении и активном алерте на этот лот; ключ дедупа включает лот, время и обе цены (с префиксом пользователя), рост только пишется в историю. Старую цену и процент снижения показывают лента и карточка в Mini App, журнал совпадений (`AlertRow` в `WatchlistsView.tsx`, хелпер `formatPriceDropPct` в `src/lib/format.ts`) и ответы бота `/alerts` и `/favorites` (`formatListingLine` в `telegramBot.ts`).

@@ -5,6 +5,22 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.4] — 2026-12-25
+
+### Fixed
+
+- **Accidental deletion of searches:** a saved search disappeared after the trash icon next to the «СЛЕДИТ» toggle was clicked twice within 3.2 s — the inline «УДАЛИТЬ?» state acted as an immediate second click target, with no dialog, no protection against a double click and no way to undo. `WatchlistsView.tsx` no longer deletes from the list row: the trash button opens a modal confirmation (`ConfirmDeleteDialog`, `role="alertdialog"`, `aria-modal`) with the search name, the keywords when they differ from the name, and separate «ОТМЕНА» / «УДАЛИТЬ ПОИСК» buttons. The confirm button stays disabled for 350 ms after the dialog opens (protects against a double/ghost click), both buttons are locked while the request is in flight («УДАЛЯЕМ…»), and Esc or a backdrop click closes the dialog.
+- **Undo after deletion:** after a successful delete a 15-second banner shows «Поиск «…» удалён.» with an «ОТМЕНИТЬ» button that recreates the search through `POST /api/watchlists` with the previous name, query, `notify` and `minDiscountPct` (and pauses it with `PATCH /api/watchlists/:id` if it was paused). Errors are shown in a separate notice instead of failing silently; the old `confirmDel`/`is-confirm` flow and the `.delbtn.is-confirm` style are removed.
+
+### Added
+
+- **Safe audit trail for searches in the core log:** `POST /api/watchlists` and `DELETE /api/watchlists/:id` now write `[api] поиск создан` / `[api] поиск удалён` with the search id, name, query and request actor (IP, `X-Forwarded-For`, Origin, Referer, User-Agent); `AppOptions.log` is passed through from `runtime.ts` (desktop `logs\main.log`, Termux stdout). Header values are stripped of control characters and length-limited; tokens, cookies and `initData` are never logged. Failed deletes (`404`) leave no audit line.
+- **Notification city filter:** notification settings gained `city: string | null` (`null` — all cities). The directory of 20 cities, aliases and slugs lives in `shared/cities.ts` (`CITIES`, `cityByName`, `cityBySlug`, `cityFactor`, `canonicalCityName`, `normalizeNotificationCity`), re-exported from `server/domain/ontology.ts`; `passesCity` compares with aliases («Алма-Ата» → «Алматы») and unknown/empty cities never pass a selected city while still passing all-cities mode. `qualifyListingNotification` applies the filter to both `new` and `price_drop` Telegram notifications only — in-app signals, searches and the feed stay untouched; each user has their own city. In the bot, `/settings` has a «🏙 Город: …» button (`city`) opening a screen with «Все города» (`city:all`) and the 20 cities (`city:<slug>`, marked with `✓`); an unknown slug answers «Город не найден» without changing settings. The console has a `#set-city` select («Все города» or a city). `PATCH /api/notifications/settings` accepts `city?` (name/alias/slug normalized or `null`; invalid values → `400`), and old sync snapshots and `sweep-transfer-v1.json` exports without `city` are accepted as all cities while extra keys are still rejected.
+
+### Changed
+
+- **Tests and version:** added `server/app.watchlists.test.ts` (1 test: create/delete audit lines, forwarding IP/Origin/Referer/UA, control-character cleanup, no secrets from `Authorization`/`Cookie`/`x-telegram-init-data`, no log entry on `404`), `server/services/telegramTransfer.test.ts` (2 tests: old export without `city`, alias normalization and unknown-city rejection) and `shared/cities.ts`; `src/pages/console/WatchlistsView.test.ts` grew from 2 to 6 tests (dialog title/keywords/buttons, 350 ms ready lock, busy state, no duplicate keywords line), and `shared/notifications.test.ts` (12), `server/services/notifications.test.ts` (27), `server/app.notifications.test.ts` (5), `shared/sync.test.ts` (14), `server/services/telegramBot.test.ts` (25) and `src/pages/console/SettingsView.test.ts` (8) now cover the notification city filter. The suite is now **590 tests in 46 files**. Version bumped to 0.9.4 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release archive name updated to `SWEEP-24-0.9.4-win32-x64.zip`. `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx`, `AGENTS.md`, `CONTRIBUTING.md` and `COMPARISON*.md` updated.
+
 ## [0.9.3] — 2026-12-25
 
 ### Fixed

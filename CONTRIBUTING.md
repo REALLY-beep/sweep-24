@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # offline Vitest suite (574 tests in 44 files on Windows); report the totals from your run
+npm test           # offline Vitest suite (590 tests in 46 files on Windows); report the totals from your run
 npm run typecheck
 npm run build
 ```
@@ -32,7 +32,7 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
 4. Add or update tests:
    - domain logic → `server/domain/*.test.ts` or `server/services/queries.test.ts`;
    - OLX adapter parsing/polling (category feed and arbitrary text-query mode) → `server/ingest/olx.test.ts`;
-   - HTTP API (including `watchlistId` feed filtering, listing `category` and immediate query-search check) → `server/app.test.ts`, `server/app.query.test.ts` using Fastify `inject` with an in-memory database;
+   - HTTP API (including `watchlistId` feed filtering, listing `category`, immediate query-search check and the safe create/delete audit log) → `server/app.test.ts`, `server/app.query.test.ts`, `server/app.watchlists.test.ts` using Fastify `inject` with an in-memory database;
    - arbitrary query-search checks, backfill/queue isolation and loop → `server/services/queryWatch.test.ts` and `server/app.query.test.ts`;
    - server lifecycle/static/CSP and ingest start/stop → `server/runtime.test.ts`;
    - capability contract and access state → `shared/capabilities.ts`, `server/services/capabilities.test.ts`;

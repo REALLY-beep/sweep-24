@@ -2152,11 +2152,73 @@
   border-color: var(--red);
   color: var(--red);
 }
-.delbtn.is-confirm {
-  padding: 0 8px;
-  border-color: var(--red-fill);
-  background: var(--red-fill);
-  color: #fff;
+.notice--undo {
+  align-items: center;
+}
+.notice--undo > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.confirm-delete__panel {
+  width: min(470px, 100%);
+}
+.confirm-delete__head {
+  padding: 24px 28px 12px;
+}
+.confirm-delete__title {
+  margin: 8px 0 0;
+  font-family: var(--font-display);
+  font-weight: 800;
+  font-size: clamp(20px, 2.4vw, 25px);
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.confirm-delete__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 28px 20px;
+}
+.confirm-delete__body p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+}
+.confirm-delete__query {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.confirm-delete__query code {
+  color: var(--ink);
+  font-family: inherit;
+}
+.confirm-delete__actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 16px 28px 24px;
+  border-top: 1px solid var(--line-soft);
+}
+@media (max-width: 520px) {
+  .confirm-delete__head {
+    padding: 20px 20px 10px;
+  }
+  .confirm-delete__body {
+    padding: 0 20px 16px;
+  }
+  .confirm-delete__actions {
+    flex-direction: column-reverse;
+    padding: 14px 20px 20px;
+  }
+  .confirm-delete__actions .btn {
+    width: 100%;
+  }
 }
 .task__query {
   font-family: var(--font-display);

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useOutletContext } from "react-router-dom";
 import {
   ArrowRight,
@@ -115,7 +115,16 @@ export function WatchlistsView() {
   const [submitting, setSubmitting] = useState(false);
   const [notice, setNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   const [created, setCreated] = useState<CreatedSearch | null>(null);
-  const [confirmDel, setConfirmDel] = useState<number | null>(null);
+  // Удаление — только через отдельный диалог: случайный двойной клик по корзине
+  // не должен подтверждать операцию. Первые 350 мс кнопка подтверждения заблокирована
+  // (защита от «двойного» клика/ghost click в mini-app webview).
+  const [pendingDelete, setPendingDelete] = useState<WatchlistDTO | null>(null);
+  const [deleteReady, setDeleteReady] = useState(false);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const deleteBusyRef = useRef(false);
+  const [undoDelete, setUndoDelete] = useState<{ item: WatchlistDTO } | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [deleteNotice, setDeleteNotice] = useState<{ type: "ok" | "err"; text: string } | null>(null);
   // Правила внешних уведомлений нового поиска (необязательный блок)
   const [notifyNew, setNotifyNew] = useState(true);
   const [minDiscountNew, setMinDiscountNew] = useState("");
@@ -314,20 +323,92 @@ export function WatchlistsView() {
     }
   };
 
-  const remove = async (id: number) => {
-    if (confirmDel !== id) {
-      setConfirmDel(id);
-      window.setTimeout(() => setConfirmDel((cur) => (cur === id ? null : cur)), 3200);
-      return;
-    }
-    setConfirmDel(null);
+  // Открытый диалог: подтверждение становится активным с задержкой, чтобы двойной
+  // клик по корзине не попал сразу в кнопку «УДАЛИТЬ ПОИСК».
+  useEffect(() => {
+    if (!pendingDelete) return;
+    setDeleteReady(false);
+    const timer = window.setTimeout(() => setDeleteReady(true), 350);
+    return () => window.clearTimeout(timer);
+  }, [pendingDelete]);
+
+  // Баннер «Отменить» живёт 15 секунд после удаления.
+  useEffect(() => {
+    if (!undoDelete) return;
+    const timer = window.setTimeout(() => setUndoDelete(null), 15_000);
+    return () => window.clearTimeout(timer);
+  }, [undoDelete]);
+
+  const askDelete = (w: WatchlistDTO) => {
+    if (deletingId !== null) return;
+    setDeleteNotice(null);
+    setPendingDelete(w);
+  };
+
+  const closeDeleteDialog = () => {
+    if (deletingId !== null) return;
+    setPendingDelete(null);
+    setDeleteReady(false);
+  };
+
+  const confirmDelete = async () => {
+    if (!pendingDelete || !deleteReady || deleteBusyRef.current) return;
+    const target = pendingDelete;
+    deleteBusyRef.current = true;
+    setDeletingId(target.id);
     try {
-      await api.deleteWatchlist(id);
-      watchlists.setData((prev) => (prev ? { items: prev.items.filter((it) => it.id !== id) } : prev));
-      if (created?.watchlistId === id) setCreated(null);
+      await api.deleteWatchlist(target.id);
+      watchlists.setData((prev) => (prev ? { items: prev.items.filter((it) => it.id !== target.id) } : prev));
+      if (created?.watchlistId === target.id) setCreated(null);
+      setPendingDelete(null);
+      setDeleteNotice(null);
+      setUndoDelete({ item: target });
       alerts.refresh();
-    } catch {
+    } catch (err) {
+      setPendingDelete(null);
+      setDeleteNotice({
+        type: "err",
+        text: err instanceof Error ? err.message : "Не удалось удалить поиск"
+      });
       watchlists.refresh();
+    } finally {
+      deleteBusyRef.current = false;
+      setDeletingId(null);
+      setDeleteReady(false);
+    }
+  };
+
+  const undoLastDelete = async () => {
+    if (!undoDelete || undoBusy) return;
+    const item = undoDelete.item;
+    setUndoBusy(true);
+    setDeleteNotice(null);
+    try {
+      const res = await api.createWatchlist(item.query, {
+        name: item.name,
+        notify: item.notify,
+        minDiscountPct: item.minDiscountPct
+      });
+      if (!item.active) {
+        try {
+          await api.patchWatchlist(res.watchlist.id, { active: false });
+        } catch {
+          // Поиск уже восстановлен; если пауза не применилась, он просто останется активным.
+        }
+      }
+      setUndoDelete(null);
+      setDeleteNotice({ type: "ok", text: `Поиск «${item.name}» восстановлен.` });
+      watchlists.refresh();
+      alerts.refresh();
+    } catch (err) {
+      // Не теряем кнопку «ОТМЕНИТЬ» при сбое сети: перезапускаем её 15-секундный таймер.
+      setUndoDelete({ item });
+      setDeleteNotice({
+        type: "err",
+        text: err instanceof Error ? err.message : "Не удалось восстановить поиск"
+      });
+    } finally {
+      setUndoBusy(false);
     }
   };
 
@@ -716,6 +797,30 @@ export function WatchlistsView() {
               <span>{bulkNotice.text}</span>
             </div>
           )}
+          {deleteNotice && (
+            <div className={cx("notice", deleteNotice.type === "ok" ? "notice--ok" : "notice--err")} role="status">
+              {deleteNotice.type === "ok" ? (
+                <Check size={15} aria-hidden="true" />
+              ) : (
+                <TriangleAlert size={15} aria-hidden="true" />
+              )}
+              <span>{deleteNotice.text}</span>
+            </div>
+          )}
+          {undoDelete && (
+            <div className="notice notice--ok notice--undo" role="status">
+              <Check size={15} aria-hidden="true" />
+              <span>Поиск «{undoDelete.item.name}» удалён.</span>
+              <button
+                type="button"
+                className="btn btn--sm btn--outline"
+                onClick={() => void undoLastDelete()}
+                disabled={undoBusy}
+              >
+                {undoBusy ? "ВОССТАНАВЛИВАЕМ…" : "ОТМЕНИТЬ"}
+              </button>
+            </div>
+          )}
           <div className="tasks">
             {tasks.map((w) => {
               const isCreated = created?.watchlistId === w.id;
@@ -744,11 +849,12 @@ export function WatchlistsView() {
                       </button>
                       <button
                         type="button"
-                        className={cx("delbtn", confirmDel === w.id && "is-confirm")}
-                        onClick={() => void remove(w.id)}
-                        aria-label={confirmDel === w.id ? "Подтвердить удаление поиска" : "Удалить поиск"}
+                        className="delbtn"
+                        onClick={() => askDelete(w)}
+                        aria-label={`Удалить поиск «${w.name}»`}
+                        title="Удалить поиск"
                       >
-                        {confirmDel === w.id ? "УДАЛИТЬ?" : <Trash2 size={14} aria-hidden="true" />}
+                        <Trash2 size={14} aria-hidden="true" />
                       </button>
                     </div>
                   </div>
@@ -905,6 +1011,103 @@ export function WatchlistsView() {
           </p>
         ) : null}
       </section>
+
+      {pendingDelete && (
+        <ConfirmDeleteDialog
+          watchlist={pendingDelete}
+          ready={deleteReady}
+          busy={deletingId === pendingDelete.id}
+          onCancel={closeDeleteDialog}
+          onConfirm={() => void confirmDelete()}
+        />
+      )}
+    </div>
+  );
+}
+
+/**
+ * Модальное подтверждение удаления поиска. Отдельная кнопка подтверждения и
+ * задержка готовности защищают от случайного двойного клика по корзине.
+ */
+export function ConfirmDeleteDialog({
+  watchlist,
+  ready,
+  busy,
+  onCancel,
+  onConfirm
+}: {
+  watchlist: Pick<WatchlistDTO, "name" | "query">;
+  ready: boolean;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    cancelRef.current?.focus();
+  }, []);
+  return (
+    <div
+      className="onboarding confirm-delete"
+      role="presentation"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !busy) {
+          e.stopPropagation();
+          onCancel();
+        }
+      }}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !busy) onCancel();
+      }}
+    >
+      <div
+        className="panel onboarding__panel confirm-delete__panel"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="confirm-delete-title"
+        aria-describedby="confirm-delete-desc"
+      >
+        <Screw className="panel__screw panel__screw--tl" />
+        <Screw className="panel__screw panel__screw--tr" />
+        <Screw className="panel__screw panel__screw--bl" />
+        <Screw className="panel__screw panel__screw--br" />
+        <header className="confirm-delete__head">
+          <span className="mono-label">УДАЛЕНИЕ ПОИСКА</span>
+          <h2 id="confirm-delete-title" className="confirm-delete__title">
+            Удалить поиск «{watchlist.name}»?
+          </h2>
+        </header>
+        <div className="confirm-delete__body">
+          <p id="confirm-delete-desc">
+            Поиск и его совпадения исчезнут на всех устройствах. Если удалите случайно, сразу после этого можно нажать
+            «Отменить».
+          </p>
+          {watchlist.name !== watchlist.query && (
+            <p className="confirm-delete__query">
+              Ключевые слова: <code>{watchlist.query}</code>
+            </p>
+          )}
+        </div>
+        <div className="confirm-delete__actions">
+          <button
+            ref={cancelRef}
+            type="button"
+            className="btn btn--ink"
+            onClick={onCancel}
+            disabled={busy}
+          >
+            ОТМЕНА
+          </button>
+          <button
+            type="button"
+            className="btn btn--primary"
+            onClick={onConfirm}
+            disabled={!ready || busy}
+          >
+            {busy ? "УДАЛЯЕМ…" : "УДАЛИТЬ ПОИСК"}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

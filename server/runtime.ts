@@ -469,6 +469,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     startedAt,
     dbPath,
     updateFetchImpl: opts.updateFetchImpl,
+    log,
     checkQueryWatchlists: olxAdapter
       ? async ({ watchlistId }) => {
           // Немедленная проверка при создании поиска ограничена по времени:

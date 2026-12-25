@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { AlertDTO } from "../../../shared/types";
-import { AlertRow } from "./WatchlistsView";
+import { AlertRow, ConfirmDeleteDialog } from "./WatchlistsView";
 
 const NOW = 1_800_000_000_000;
 
@@ -54,5 +54,57 @@ describe("WatchlistsView: журнал совпадений", () => {
     const noPrevious = render(alert({ previousPrice: null }));
     expect(noPrevious).toContain("150 000 ₸");
     expect(noPrevious).not.toContain("<s>");
+  });
+});
+
+describe("WatchlistsView: подтверждение удаления", () => {
+  function renderDialog(ready: boolean, busy = false): string {
+    return renderToStaticMarkup(
+      createElement(ConfirmDeleteDialog, {
+        watchlist: { name: "тест", query: "test" },
+        ready,
+        busy,
+        onCancel: () => undefined,
+        onConfirm: () => undefined
+      })
+    ).replace(/\u00a0/g, " ");
+  }
+
+  it("показывает отдельный диалог с названием поиска и кнопками отмены/удаления", () => {
+    const html = renderDialog(true);
+    expect(html).toContain('role="alertdialog"');
+    expect(html).toContain('aria-modal="true"');
+    expect(html).toContain("Удалить поиск «тест»?");
+    expect(html).toContain("Ключевые слова: <code>test</code>");
+    expect(html).toContain("ОТМЕНА");
+    expect(html).toContain("УДАЛИТЬ ПОИСК");
+    expect(html).not.toContain("disabled");
+  });
+
+  it("блокирует подтверждение первые 350 мс после открытия — двойной клик не удаляет", () => {
+    const html = renderDialog(false);
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>УДАЛИТЬ ПОИСК<\/button>/);
+    // кнопка отмены при этом доступна
+    expect(html).toMatch(/<button[^>]*>ОТМЕНА<\/button>/);
+  });
+
+  it("во время удаления блокирует обе кнопки и показывает прогресс", () => {
+    const html = renderDialog(true, true);
+    expect(html).toContain("УДАЛЯЕМ…");
+    expect(html).not.toContain(">УДАЛИТЬ ПОИСК<");
+    expect(html).toMatch(/<button[^>]*disabled=""[^>]*>УДАЛЯЕМ…<\/button>/);
+  });
+
+  it("не дублирует строку ключевых слов, если название совпадает с запросом", () => {
+    const html = renderToStaticMarkup(
+      createElement(ConfirmDeleteDialog, {
+        watchlist: { name: "test", query: "test" },
+        ready: true,
+        busy: false,
+        onCancel: () => undefined,
+        onConfirm: () => undefined
+      })
+    );
+    expect(html).not.toContain("Ключевые слова");
   });
 });
