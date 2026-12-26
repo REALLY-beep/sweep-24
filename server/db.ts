@@ -10,6 +10,25 @@ export const NO_PERSONAL_LISTING_MARKS = `NOT EXISTS (
   SELECT 1 FROM user_listing_states s WHERE s.listing_id = listings.id AND (s.favorite = 1 OR s.status != 'new')
 )`;
 
+const LISTING_REPORTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS listing_reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  listing_id TEXT NOT NULL,
+  user_id TEXT NOT NULL DEFAULT 'default',
+  reason TEXT NOT NULL CHECK (reason IN ('scam', 'spam', 'irrelevant', 'duplicate', 'other')),
+  comment TEXT,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'resolved', 'dismissed')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  reviewed_at INTEGER,
+  reviewed_by TEXT,
+  UNIQUE(listing_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_listing_reports_status_created ON listing_reports(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_listing_reports_listing ON listing_reports(listing_id);
+CREATE INDEX IF NOT EXISTS idx_listing_reports_user ON listing_reports(user_id, created_at DESC);
+`;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS listings (
   id TEXT PRIMARY KEY,
@@ -303,6 +322,8 @@ CREATE TABLE IF NOT EXISTS admin_audit (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit(created_at DESC);
+
+${LISTING_REPORTS_SCHEMA}
 `;
 
 /**
@@ -364,6 +385,8 @@ function migrateSchema(db: Db): void {
      SELECT l.id, l.price, NULL, l.caught_at, 'initial' FROM listings l
      WHERE NOT EXISTS (SELECT 1 FROM listing_price_history h WHERE h.listing_id = l.id)`
   );
+  // Жалобы на объявления: таблица могла отсутствовать в старых базах до 1.1.
+  db.exec(LISTING_REPORTS_SCHEMA);
 }
 
 const PREPARED_CACHE_LIMIT = 256;

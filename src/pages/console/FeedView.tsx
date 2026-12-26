@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useOutletContext, useSearchParams } from "react-router-dom";
-import { Bell, MapPin, Plus, RefreshCw, Search, Star, TriangleAlert, X } from "lucide-react";
+import { Bell, Flag, MapPin, Plus, RefreshCw, Search, Star, TriangleAlert, X } from "lucide-react";
 import type { ListingDTO, ListingDetailDTO, Verdict } from "../../../shared/types";
 import { api, type ListingSearch } from "../../lib/api";
 import {
@@ -24,6 +24,7 @@ import { openOlxListing } from "../../lib/olx";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import { Led, RadarGlyph, Screw, VerdictBadge } from "../../components/ui";
 import { Inspector } from "../../components/Inspector";
+import { ListingReportDialog, type ListingReportTarget } from "../../components/ListingReportDialog";
 import type { ConsoleOutletContext } from "./ConsoleLayout";
 
 type SortKey = NonNullable<ListingSearch["sort"]>;
@@ -360,6 +361,8 @@ export function FeedView() {
   };
 
   const [ticking, setTicking] = useState(false);
+  const [reportTarget, setReportTarget] = useState<ListingReportTarget | null>(null);
+  const [reportedIds, setReportedIds] = useState<Set<string>>(() => new Set());
   const tick = async () => {
     setTicking(true);
     try {
@@ -687,20 +690,40 @@ export function FeedView() {
                   {l.score != null && <span className="signal__score">СКОР {l.score}</span>}
                 </span>
               </button>
-              <button
-                type="button"
-                className={cx("signal__fav", l.favorite && "is-on")}
-                aria-label={l.favorite ? "Убрать из избранного" : "В избранное"}
-                aria-pressed={l.favorite}
-                title={l.favorite ? "Убрать из избранного" : "В избранное"}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void toggleFavorite(l);
-                }}
-                onDoubleClick={(e) => e.stopPropagation()}
-              >
-                <Star size={14} fill={l.favorite ? "currentColor" : "none"} aria-hidden="true" />
-              </button>
+              <div className="signal__side">
+                <button
+                  type="button"
+                  className={cx("signal__fav", l.favorite && "is-on")}
+                  aria-label={l.favorite ? "Убрать из избранного" : "В избранное"}
+                  aria-pressed={l.favorite}
+                  title={l.favorite ? "Убрать из избранного" : "В избранное"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void toggleFavorite(l);
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Star size={14} fill={l.favorite ? "currentColor" : "none"} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className={cx("signal__report", reportedIds.has(l.id) && "is-on")}
+                  aria-label={
+                    reportedIds.has(l.id)
+                      ? "Жалоба на объявление отправлена — изменить"
+                      : "Пожаловаться на объявление"
+                  }
+                  aria-haspopup="dialog"
+                  title={reportedIds.has(l.id) ? "Жалоба отправлена — изменить" : "Пожаловаться"}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setReportTarget({ id: l.id, title: l.title });
+                  }}
+                  onDoubleClick={(e) => e.stopPropagation()}
+                >
+                  <Flag size={13} fill={reportedIds.has(l.id) ? "currentColor" : "none"} aria-hidden="true" />
+                </button>
+              </div>
               {isFresh && <span className="signal__fresh-mark mono-label">НОВЫЙ СИГНАЛ</span>}
             </article>
           );
@@ -730,7 +753,14 @@ export function FeedView() {
         <Screw className="panel__screw panel__screw--tr" />
         <Screw className="panel__screw panel__screw--bl" />
         <Screw className="panel__screw panel__screw--br" />
-        <Inspector detail={detail} now={now} onBack={!isDesktop ? clearSelection : undefined} onPatched={handlePatched} />
+        <Inspector
+          detail={detail}
+          now={now}
+          onBack={!isDesktop ? clearSelection : undefined}
+          onPatched={handlePatched}
+          onReport={() => setReportTarget({ id: detail.id, title: detail.title })}
+          reported={reportedIds.has(detail.id)}
+        />
       </div>
     ) : detailError ? (
       <div className="inspector panel inspector--empty">
@@ -764,6 +794,20 @@ export function FeedView() {
 
   return (
     <div className="feed">
+      {reportTarget && (
+        <ListingReportDialog
+          key={reportTarget.id}
+          listing={reportTarget}
+          onClose={() => setReportTarget(null)}
+          onSubmitted={(report) => {
+            setReportedIds((prev) => {
+              const next = new Set(prev);
+              next.add(report.listingId);
+              return next;
+            });
+          }}
+        />
+      )}
       {showToolbar && (
         <div className="toolbar">
           <div className="toolbar__row toolbar__row--tabs">

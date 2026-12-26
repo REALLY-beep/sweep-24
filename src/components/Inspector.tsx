@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeft, Bell, Check, Clock, ExternalLink, MapPin, ShieldAlert, Star, TriangleAlert } from "lucide-react";
+import { ArrowLeft, Bell, Check, Clock, ExternalLink, Flag, MapPin, ShieldAlert, Star, TriangleAlert } from "lucide-react";
 import type { ListingDetailDTO, ListingStatus } from "../../shared/types";
 import { api } from "../lib/api";
 import {
@@ -25,9 +25,11 @@ interface InspectorProps {
   now: number;
   onBack?: () => void;
   onPatched: (updated: ListingDetailDTO) => void;
+  onReport?: () => void;
+  reported?: boolean;
 }
 
-export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
+export function Inspector({ detail, now, onBack, onPatched, onReport, reported = false }: InspectorProps) {
   const [patching, setPatching] = useState(false);
   const [patchError, setPatchError] = useState<string | null>(null);
   const l = detail;
@@ -469,6 +471,17 @@ export function Inspector({ detail, now, onBack, onPatched }: InspectorProps) {
             </button>
           ))}
         </div>
+        {onReport && (
+          <button
+            type="button"
+            className={cx("btn btn--sm", reported ? "btn--ink" : "btn--outline")}
+            onClick={onReport}
+            aria-label={reported ? "Жалоба на объявление отправлена — изменить" : "Пожаловаться на объявление"}
+          >
+            <Flag size={13} aria-hidden="true" />
+            {reported ? "ЖАЛОБА ОТПРАВЛЕНА" : "ПОЖАЛОВАТЬСЯ"}
+          </button>
+        )}
       </div>
       {patchError && <div className="notice notice--err">{patchError}</div>}
     </div>

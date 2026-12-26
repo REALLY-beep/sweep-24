@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDb } from "./db";
 
@@ -61,5 +64,67 @@ describe("openDb: настройки SQLite и кэш prepared statements", () =
     expect(again).toBe(stmt);
     expect(again.all()).toEqual([{ a: 7 }]);
     db.close();
+  });
+
+  it("мигрирует старую базу без listing_reports, создаёт индексы и ограничения", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "sweep-db-reports-"));
+    const file = path.join(dir, "sweep.db");
+    try {
+      const old = openDb(file);
+      // Имитируем базу предыдущей версии, где таблицы жалоб ещё не было.
+      old.exec("DROP TABLE listing_reports");
+      old.close();
+
+      const db = openDb(file);
+      const table = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'listing_reports'")
+        .get() as { name: string } | undefined;
+      expect(table).toEqual({ name: "listing_reports" });
+      const columns = (
+        db.prepare("PRAGMA table_info(listing_reports)").all() as unknown as { name: string }[]
+      ).map((column) => column.name);
+      expect(columns).toEqual([
+        "id",
+        "listing_id",
+        "user_id",
+        "reason",
+        "comment",
+        "status",
+        "created_at",
+        "updated_at",
+        "reviewed_at",
+        "reviewed_by"
+      ]);
+      const indexes = (
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'listing_reports'").all() as unknown as {
+          name: string;
+        }[]
+      ).map((row) => row.name);
+      expect(indexes).toEqual(
+        expect.arrayContaining([
+          "idx_listing_reports_status_created",
+          "idx_listing_reports_listing",
+          "idx_listing_reports_user"
+        ])
+      );
+
+      const insert = db.prepare(
+        `INSERT INTO listing_reports(listing_id, user_id, reason, comment, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      );
+      insert.run("lot-1", "202", "spam", null, "open", 1000, 1000);
+      expect(() => insert.run("lot-1", "202", "other", null, "open", 1001, 1001)).toThrow();
+      expect(() => insert.run("lot-1", "303", "bogus", null, "open", 1001, 1001)).toThrow();
+      expect(() => insert.run("lot-1", "303", "spam", null, "bogus", 1001, 1001)).toThrow();
+      insert.run("lot-1", "303", "spam", null, "open", 1001, 1001);
+
+      // Повторное открытие идемпотентно и сохраняет жалобы.
+      db.close();
+      const reopened = openDb(file);
+      expect(reopened.prepare("SELECT COUNT(*) AS n FROM listing_reports").get()).toEqual({ n: 2 });
+      reopened.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

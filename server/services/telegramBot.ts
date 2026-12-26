@@ -7,9 +7,22 @@ import {
 } from "../../shared/devices";
 import { CITIES, cityBySlug } from "../../shared/cities";
 import { NOTIFICATION_LIMITS } from "../../shared/notifications";
+import {
+  LISTING_REPORT_REASONS,
+  LISTING_REPORT_REASON_LABELS,
+  LISTING_REPORT_REASON_SHORT_LABELS,
+  isListingReportReason,
+  type ListingReportDTO
+} from "../../shared/reports";
 import type { KaspiReceiptInput } from "../../shared/subscription";
 import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../shared/telegram";
-import { getMeta, setMeta, withTransaction, type Db } from "../db";
+import { getListingRow, getMeta, setMeta, withTransaction, type Db } from "../db";
+import {
+  listingReportCommentCallback,
+  listingReportSubmitCallback,
+  notifyOwnerListingReport,
+  parseListingReportCallback
+} from "../domain/telegram";
 import {
   confirmDeviceLink,
   createDevicePairCode,
@@ -28,6 +41,7 @@ import {
 } from "./payments";
 import { DEFAULT_PROFILE_ID, ensureUserProfile, resolveUserId } from "./profiles";
 import { getAlerts, getStats, getWatchlists, searchListings } from "./queries";
+import { createOrUpdateListingReport, getListingReportForUser } from "./reports";
 import {
   getOwnerUserId,
   getSubscriptionState,
@@ -974,6 +988,105 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return reply(`${label}: ${parsed.value}.\n\n${view.text}`, view.reply_markup);
   }
 
+  function menuOnlyKeyboard() {
+    return { inline_keyboard: [[{ text: "🏠 В меню", callback_data: "menu" }]] };
+  }
+
+  function reportReasonKeyboard(listingId: string) {
+    const rows: unknown[][] = [];
+    let pair: unknown[] = [];
+    for (const reason of LISTING_REPORT_REASONS) {
+      const callback = listingReportSubmitCallback(listingId, reason);
+      if (!callback) continue;
+      pair.push({ text: LISTING_REPORT_REASON_SHORT_LABELS[reason], callback_data: callback });
+      if (pair.length === 2) {
+        rows.push(pair);
+        pair = [];
+      }
+    }
+    if (pair.length) rows.push(pair);
+    rows.push([{ text: "⬅️ Отмена", callback_data: "menu" }]);
+    return { inline_keyboard: rows };
+  }
+
+  function reportResultText(report: ListingReportDTO, created: boolean): string {
+    const lines = [created ? "✅ Жалоба отправлена" : "✅ Жалоба обновлена"];
+    const listing = report.listing;
+    if (listing) {
+      lines.push(`Лот: ${listing.title} · ${formatPrice(listing.price)} ₸ · ${listing.city}`);
+    } else {
+      lines.push(`Лот: ${report.listingId}`);
+    }
+    lines.push(`Причина: ${LISTING_REPORT_REASON_LABELS[report.reason]}`);
+    if (report.comment) lines.push(`Комментарий: ${report.comment}`);
+    lines.push("Администратор проверит жалобу.");
+    return lines.join("\n");
+  }
+
+  function reportResultKeyboard(report: ListingReportDTO) {
+    const rows: unknown[][] = [];
+    const commentCallback = listingReportCommentCallback(report.listingId, report.reason);
+    if (commentCallback) {
+      rows.push([{
+        text: report.comment ? "✏️ Изменить комментарий" : "✏️ Добавить комментарий",
+        callback_data: commentCallback
+      }]);
+    }
+    rows.push([{ text: "🏠 В меню", callback_data: "menu" }]);
+    return { inline_keyboard: rows };
+  }
+
+  async function notifyOwnerReport(report: ListingReportDTO, created: boolean): Promise<void> {
+    try {
+      await notifyOwnerListingReport(db, report, {
+        created,
+        secretCipher: opts.secretCipher,
+        fetchImpl: opts.fetchImpl
+      });
+    } catch {
+      // Сбой уведомления владельца не должен ломать ответ пользователю.
+    }
+  }
+
+  async function handleReportCommentInput(
+    scope: string,
+    telegramId: number,
+    rawState: string,
+    text: string,
+    reply: ReplyFn
+  ) {
+    const sep = rawState.indexOf(":");
+    const reason = sep >= 0 ? rawState.slice(0, sep) : "";
+    const listingId = sep >= 0 ? rawState.slice(sep + 1) : "";
+    const trimmed = text.trim();
+    if (["отмена", "отменить", "назад"].includes(trimmed.toLowerCase())) {
+      clearInput(scope);
+      return reply("Ввод комментария отменён.", menuKeyboard(scope));
+    }
+    if (!reason || !listingId || !isListingReportReason(reason)) {
+      clearInput(scope);
+      return reply("⚠️ Не удалось определить жалобу. Начните заново из уведомления.", menuKeyboard(scope));
+    }
+    const skip = ["-", "без комментария", "пропустить"].includes(trimmed.toLowerCase());
+    const res = createOrUpdateListingReport(db, {
+      listingId,
+      userId: telegramId,
+      reason,
+      comment: skip ? null : trimmed,
+      now: now()
+    });
+    if (!res.ok) {
+      if (res.status === 400) {
+        return reply(`⚠️ ${res.error}\nОтправьте другой комментарий или «отмена».`);
+      }
+      clearInput(scope);
+      return reply(`⚠️ ${res.error}`, menuKeyboard(scope));
+    }
+    clearInput(scope);
+    await notifyOwnerReport(res.report, res.created);
+    return reply(reportResultText(res.report, res.created), reportResultKeyboard(res.report));
+  }
+
   async function exportToChat(chatId: number): Promise<boolean> {
     try {
       const json = JSON.stringify(exportTelegramTransfer(db, mode, now(), String(chatId)));
@@ -1144,6 +1257,9 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       if (pending === "quiet:start" || pending === "quiet:end") {
         return handleQuietInput(scope, pending, m.text ?? "", reply);
       }
+      if (pending?.startsWith("report_comment:")) {
+        return handleReportCommentInput(scope, id, pending.slice("report_comment:".length), m.text ?? "", reply);
+      }
       // На любое обычное сообщение отвечаем подсказкой, чтобы бот не выглядел молчащим.
       return reply("Чтобы продолжить, напишите /start — открою меню.", menuKeyboard(scope));
     }
@@ -1286,6 +1402,65 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     };
     clearInput(scope);
     const action = q.data ?? "";
+    const reportCallback = parseListingReportCallback(action);
+    if (reportCallback || action.startsWith("rpt:") || action.startsWith("rptc:")) {
+      if (!reportCallback) {
+        answer("Жалоба не найдена");
+        edit("⚠️ Некорректная команда жалобы.", menuOnlyKeyboard());
+        return;
+      }
+      if (!reportCallback.listingId || reportCallback.listingId.length > 200) {
+        answer("Объявление не найдено");
+        edit("⚠️ Объявление не найдено", menuOnlyKeyboard());
+        return;
+      }
+      if (reportCallback.kind === "menu") {
+        const row = getListingRow(db, reportCallback.listingId);
+        if (!row) {
+          answer("Объявление не найдено");
+          edit("⚠️ Объявление не найдено или уже удалено.", menuOnlyKeyboard());
+          return;
+        }
+        const title = row.title.length > 200 ? `${row.title.slice(0, 199)}…` : row.title;
+        answer("Выберите причину");
+        edit(
+          `🚩 Пожаловаться на объявление\n${title}\n${formatPrice(row.price)} ₸ · ${row.city}\n\nВыберите причину:`,
+          reportReasonKeyboard(reportCallback.listingId)
+        );
+        return;
+      }
+      if (reportCallback.kind === "comment") {
+        if (!isListingReportReason(reportCallback.reason)) {
+          answer("Неизвестная причина жалобы");
+          edit("⚠️ Укажите причину жалобы из списка", menuOnlyKeyboard());
+          return;
+        }
+        setMeta(db, profileKey(K.input, scope), `report_comment:${reportCallback.reason}:${reportCallback.listingId}`);
+        answer("Жду комментарий");
+        edit(
+          "✏️ Комментарий к жалобе\nНапишите, что не так с объявлением (до 500 символов), или «отмена».",
+          { inline_keyboard: [[{ text: "⬅️ Назад", callback_data: "menu" }]] }
+        );
+        return;
+      }
+      const existing = getListingReportForUser(db, reportCallback.listingId, scope);
+      const res = createOrUpdateListingReport(db, {
+        listingId: reportCallback.listingId,
+        userId: id,
+        reason: reportCallback.reason,
+        comment: existing?.comment ?? undefined,
+        now: now()
+      });
+      if (!res.ok) {
+        answer(res.error);
+        edit(`⚠️ ${res.error}`, menuOnlyKeyboard());
+        return;
+      }
+      answer(res.created ? "Жалоба отправлена" : "Жалоба обновлена");
+      await notifyOwnerReport(res.report, res.created);
+      edit(reportResultText(res.report, res.created), reportResultKeyboard(res.report));
+      return;
+    }
     if (action.startsWith("dl_yes:") || action.startsWith("dl_no:")) {
       const approve = action.startsWith("dl_yes:");
       const requestId = action.slice(action.indexOf(":") + 1);

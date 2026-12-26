@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   Activity,
   ArrowLeft,
   CreditCard,
   ExternalLink,
+  Flag,
   RefreshCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -20,6 +21,7 @@ import { openExternalUrl } from "../lib/telegram";
 import { usePolling } from "../lib/usePolling";
 import { AdminOverview } from "./admin/AdminOverview";
 import { AdminPayments } from "./admin/AdminPayments";
+import { AdminReports } from "./admin/AdminReports";
 import { AdminSettings } from "./admin/AdminSettings";
 import { AdminUsers } from "./admin/AdminUsers";
 import { AdminError, AdminLoading } from "./admin/shared";
@@ -27,12 +29,20 @@ import { AdminError, AdminLoading } from "./admin/shared";
 export { buildTariffPatch, toTariffForm, parseTariffNumber } from "../lib/adminForm";
 export type { TariffFormState } from "../lib/adminForm";
 
-export type AdminTab = "overview" | "users" | "payments" | "settings";
+export type AdminTab = "overview" | "users" | "payments" | "reports" | "settings";
+
+/** Начальная вкладка из адреса (`/admin?tab=reports`), например из кнопки уведомления в Telegram. */
+export function adminTabFromQuery(raw: string | null | undefined): AdminTab {
+  return raw === "users" || raw === "payments" || raw === "reports" || raw === "settings"
+    ? raw
+    : "overview";
+}
 
 const TABS: readonly { id: AdminTab; label: string; Icon: typeof Activity }[] = [
   { id: "overview", label: "Обзор", Icon: Activity },
   { id: "users", label: "Пользователи", Icon: Users },
   { id: "payments", label: "Платежи и чеки", Icon: CreditCard },
+  { id: "reports", label: "Жалобы", Icon: Flag },
   { id: "settings", label: "Тариф", Icon: SlidersHorizontal }
 ];
 
@@ -83,8 +93,8 @@ export function AdminDashboard({ initialTab = "overview" }: { initialTab?: Admin
           <span className="mono-label">ВЛАДЕЛЕЦ · @{TELEGRAM_OFFICIAL_BOT_USERNAME}</span>
           <h1>Админ-панель</h1>
           <p>
-            Пользователи и подписки, платежи и чеки, тариф и статистика SWEEP (24). Вход подтверждён через Telegram
-            владельца бота.
+            Пользователи и подписки, платежи и чеки, жалобы на объявления, тариф и статистика SWEEP (24). Вход подтверждён
+            через Telegram владельца бота.
           </p>
         </div>
       </header>
@@ -121,6 +131,7 @@ export function AdminDashboard({ initialTab = "overview" }: { initialTab?: Admin
         {tab === "overview" && <AdminOverview />}
         {tab === "users" && <AdminUsers />}
         {tab === "payments" && <AdminPayments />}
+        {tab === "reports" && <AdminReports />}
         {tab === "settings" && <AdminSettings />}
       </div>
     </div>
@@ -129,6 +140,8 @@ export function AdminDashboard({ initialTab = "overview" }: { initialTab?: Admin
 
 /** Страница `/admin`: проверка Telegram-личности владельца, затем дашборд. */
 export function AdminPage() {
+  const [searchParams] = useSearchParams();
+  const initialTab = adminTabFromQuery(searchParams.get("tab"));
   const access = usePolling(api.subscription, 15000, []);
   const info = access.data;
 
@@ -169,7 +182,7 @@ export function AdminPage() {
                 <span>Не удалось обновить статус доступа: {access.error}</span>
               </div>
             )}
-            <AdminDashboard />
+            <AdminDashboard initialTab={initialTab} />
           </>
         )}
       </main>

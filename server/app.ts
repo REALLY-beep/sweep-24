@@ -53,6 +53,7 @@ import { getFastModeState, setFastModeEnabled } from "./services/fastMode";
 import { isPaidActive } from "./services/subscriptions";
 import { registerSubscriptionRoutes } from "./routes/subscriptionRoutes";
 import { registerAdminRoutes } from "./routes/adminRoutes";
+import { registerReportRoutes } from "./routes/reportRoutes";
 import {
   MAX_WATCHLIST_QUERY_LENGTH,
   WatchlistLimitError,
@@ -1098,6 +1099,12 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     db,
     now,
     onSubscriptionChanged: opts.onSubscriptionChanged
+  });
+  registerReportRoutes(app, {
+    db,
+    now,
+    secretCipher: opts.secretCipher,
+    telegramFetchImpl: opts.telegramFetchImpl
   });
 
   return app;

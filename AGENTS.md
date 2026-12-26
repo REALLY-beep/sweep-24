@@ -4,7 +4,7 @@
 
 ## Что это
 
-- **SWEEP (24) 1.0.0** — монитор объявлений OLX.kz: веб-пульт (Fastify + SQLite) и Windows-приложение (Electron). Оба используют общее ядро `startRadar()` из `server/runtime.ts`. Релиз 1.0 работает на тарифах: бесплатный (лента, оценка, риск-флаги, поиски с одним активным, сигналы в пульте) и платная подписка SWEEP (24) (по умолчанию 600 Telegram Stars или 4 500 ₸ / 30 дней; безлимит активных поисков, синхронизация ПК ↔ сервер, Telegram-уведомления, дайджест, fast-режим), продление только ручное, админка `/admin` — только владельцу `@sweep24_kz_bot`.
+- **SWEEP (24) 1.0.1** — монитор объявлений OLX.kz: веб-пульт (Fastify + SQLite) и Windows-приложение (Electron). Оба используют общее ядро `startRadar()` из `server/runtime.ts`. Релиз 1.0 работает на тарифах: бесплатный (лента, оценка, риск-флаги, поиски с одним активным, сигналы в пульте) и платная подписка SWEEP (24) (по умолчанию 600 Telegram Stars или 4 500 ₸ / 30 дней; безлимит активных поисков, синхронизация ПК ↔ сервер, Telegram-уведомления, дайджест, fast-режим), продление только ручное, админка `/admin` — только владельцу `@sweep24_kz_bot`.
 - Стек: Node.js **24+** (встроенный `node:sqlite`, без ORM), TypeScript strict, Fastify 5, React 19 + Vite 8, Electron 45, Vitest 4, Zod.
 - UI, пользовательские тексты и большинство комментариев — на русском; идентификаторы — латиницей. Следуй стилю редактируемого файла.
 - `server/`, `shared/`, `src/` — основной код; `desktop/*.cjs` — Electron; `dist/`, `desktop/build/`, `desktop/dist/`, `build/`, `release/` — генерируемые (git-ignored).
@@ -14,16 +14,18 @@
 ```bash
 npm ci
 npm run typecheck     # tsc --noEmit, strict + noUnused*
-npm test              # Vitest, офлайн; сейчас ориентир 59 файлов / 785 тестов
+npm test              # Vitest, офлайн; сейчас ориентир 63 файла / 817 тестов
 npm run build         # typecheck + Vite → dist/
 npm run desktop:start # build + desktop:build + Electron
 npm run desktop:build # dist/ + esbuild server → desktop/build/server.cjs + desktop/dist/
+npm run desktop:package   # portable ZIP + SHA-256 (Windows, @electron/packager)
+npm run desktop:installer # desktop:package + per-user Inno Setup installer + SHA-256 (Windows, ISCC.exe)
 npm run dev           # API/симулятор :8790 + Vite :5173
 npm run start         # production-сервер (демо по умолчанию, INGEST_MODE=olx для боевого)
 npm run seed / inspect
 ```
 
-- CI (`.github/workflows/ci.yml`): `typecheck` → `test` → `build` на Ubuntu и Windows, Node 24. `.github/workflows/release.yml` дополнительно сверяет версии `package.json`, `desktop/package.json`, `package-lock.json`, тег `v<version>` и состав ZIP.
+- CI (`.github/workflows/ci.yml`): `typecheck` → `test` → `build` на Ubuntu и Windows, Node 24. `.github/workflows/release.yml` дополнительно сверяет версии `package.json`, `desktop/package.json`, `package-lock.json`, тег `v<version>`, состав ZIP и установщика: ставит Inno Setup через Chocolatey (если `ISCC.exe` не найден), выполняет `npm run desktop:installer`, независимо проверяет Setup EXE (имя, размер, `MZ`, ресурсы версии, `.sha256`) и публикует в GitHub Release portable ZIP и Setup EXE с обоими `.sha256`.
 - Тесты **никогда не ходят в сеть**: mock `fetch`, временные/`in-memory` БД, очистка env (`SWEEP_DB`, `SWEEP_DEMO_DB`, `TELEGRAM_*` и т. п.). Не используй живые OLX/Telegram и реальные токены.
 - В репозитории нет `build-server.mjs`; серверный бандл для desktop собирает `scripts/build-desktop.mjs`. Не смешивай временные локальные скрипты с проектными.
 
@@ -35,7 +37,8 @@ npm run seed / inspect
 | `server/runtime.ts` | Ядро: выбор режима/БД, `startRadar()`, циклы OLX (`createOlxLoop`, `createQueryWatchLoop`), диспетчер уведомлений, раздельный lifecycle `startIngest` / `stopIngest` / `close`. |
 | `server/app.ts` | Fastify-маршруты `/api/*`, валидация запросов, DTO, security-заголовки/CSP, Telegram-роуты, гейты подписки (`402` sync/notifications/fast-mode, `409` `watchlist_limit`), подключение `subscriptionRoutes` и `adminRoutes`. |
 | `server/routes/subscriptionRoutes.ts` | `GET /api/subscription`, `GET /api/subscription/payments`, `POST /api/subscription/kaspi` (строгая валидация тела, `403` забаненному, ошибки `{ error, banned?, payment? }`). |
-| `server/routes/adminRoutes.ts` | 13 маршрутов `/api/admin/*` (me, stats, settings GET/PATCH, users, subscription POST/DELETE, ban, unban, payments, approve/reject): только владельцу по `req.telegramUserId`, иначе `401`/`403`; после grant/revoke/ban/unban/approve — `onSubscriptionChanged`. |
+| `server/routes/reportRoutes.ts` | `GET/POST /api/listings/:id/report` (жалобы на объявления, доступны на любом тарифе, личность из `requestUserId`), вызов `notifyOwnerListingReport` после сохранения; сбой Telegram не отменяет жалобу. |
+| `server/routes/adminRoutes.ts` | 16 маршрутов `/api/admin/*` (me, stats, settings GET/PATCH, users, subscription POST/DELETE, ban, unban, payments, approve/reject, reports GET, reports resolve/dismiss): только владельцу по `req.telegramUserId`, иначе `401`/`403`; после grant/revoke/ban/unban/approve — `onSubscriptionChanged`. |
 | `server/apiAuth.ts` | Доступ к `/api`: валидные `x-telegram-init-data` / `X-Sweep-Session` ставят `req.telegramUserId` (в том числе локально), локально невалидные заголовки не блокируют (`default`); удалённо при Mini App/личном боте без авторизации → `401` «Откройте пульт заново через Telegram»; продление сессии из `X-Sweep-Session`. Админка требует Telegram-личность даже локально. |
 | `server/db.ts` | SQLite-схема, идемпотентные миграции (`migrateSchema`), `openDb`, `withTransaction` (вложенные SAVEPOINT), низкоуровневые запросы, `ru_lower`. |
 | `server/domain/` | Логика без HTTP: `normalize.ts` (разбор фраз), `matcher.ts`, `valuation.ts`, `alerts.ts`, `genericModel.ts` (модели вне каталога `g:*`), `telegram.ts` (формат/отправка, `resolveTelegramTarget`, `safeTelegramUrl`), `telegramAuth.ts`, `ontology.ts`, `text.ts`, `seed.ts`, `demo.ts`. |
@@ -51,15 +54,16 @@ npm run seed / inspect
 | `server/services/payments.ts` | Telegram Stars (`createStarsInvoice` XTR + отмена прежних pending, `verifyStarsPreCheckout`, `completeStarsPayment` идемпотентно по `telegram_payment_charge_id`, `stars_mismatch`), Kaspi-платежи (разбор, дубли/баны, публичная страница, ручные чеки → `pending` + `manual_review`), `listUserPayments`, `PaymentDTO`. |
 | `server/services/kaspiReceipt.ts` | Разбор Kaspi-чека (номер операции только с подписью, сумма, дата, ссылки), официальные хосты только `kaspi.kz`/`*.kaspi.kz`, `computeReceiptFingerprint`, `analyzeKaspiPublicPage`/`checkKaspiPublicPage` (redirect только на официальный домен, ошибки/сеть → `unverified`), `KASPI_RECEIPT_MAX_AGE_DAYS=30`. |
 | `server/services/admin.ts` | `listAdminUsers`, `listAdminPayments`, `AdminStatsDTO`, `adminGrantSubscription`/`adminRevokeSubscription`, `banUser`/`unbanUser`, `adminReviewPayment` (approve/reject), `adminUpdateSettings`, `admin_audit`, подписи статусов/провайдеров. |
+| `server/services/reports.ts` | Жалобы на объявления (`listing_reports`): создание/обновление и повторное открытие, своя жалоба, админ-список с фильтрами/поиском/пагинацией, `resolveListingReport`/`dismissListingReport` с записью в `admin_audit`. |
 | `server/services/syncRevision.ts` | Монотонная ревизия синхронизации профиля (`meta.sync_server_revision`). |
-| `server/services/telegramBot.ts` | Long-polling бота, команды/кнопки, состояния ввода, импорт/экспорт, общая кнопка `App`, экран «💳 Подписка» (`/subscription`, `sub:stars` → `sendInvoice`, `pre_checkout_query`, `successful_payment`, `sub:kaspi` → приём текста/ссылки/фото/PDF), кнопка «🛠 Админка» только владельцу, free-ответы по fast-режиму/`/searches`. |
+| `server/services/telegramBot.ts` | Long-polling бота, команды/кнопки, состояния ввода, импорт/экспорт, общая кнопка `App`, экран «💳 Подписка» (`/subscription`, `sub:stars` → `sendInvoice`, `pre_checkout_query`, `successful_payment`, `sub:kaspi` → приём текста/ссылки/фото/PDF), кнопка «🛠 Админка» только владельцу, сценарий жалобы (`rpt:`/`rptc:`: пять причин, комментарий до 500 символов, уведомление владельца), free-ответы по fast-режиму/`/searches`. |
 | `server/services/telegramConnection.ts` | Токен бота (шифрование), привязка владельца, отвязка, Mini App URL, статус подключения. |
 | `server/services/telegramTransfer.ts` | Валидация и импорт/экспорт `sweep-transfer-v1.json` по профилю. |
 | `server/services/capabilities.ts`, `diagnostics.ts`, `updates.ts`, `secretCipher.ts` | Нейтральный access-контракт, самодиагностика, проверка релизов GitHub, AES-256-GCM ключ сервера. |
-| `shared/` | Контракты/DTO и чистая логика для сервера и UI: `types.ts`, `cities.ts` (справочник 20 городов, алиасы и `normalizeNotificationCity`), `notifications.ts`, `subscription.ts` (тариф по умолчанию 600 Stars / 4 500 ₸ / 30 дней / напоминание за 3 дня, `SUBSCRIPTION_LIMITS`, DTO подписки/платежей/админки, `normalizeTariffSettings`/`mergeTariffSettings`, подписи), `telegram.ts`, `sync.ts`, `capabilities.ts` (ключ `beta` = «РЕЛИЗ» / «Релиз 1.0»). **Без Node-only импортов.** |
-| `src/` | React-пульт: `pages/console/*` (`SettingsView` первым блоком показывает `SubscriptionPanel`), `pages/AdminPage.tsx` + `pages/admin/*` (`/admin`, вкладки overview/users/payments/settings), `components/VersionBadge.tsx` (`v1.0.0`, вместо удалённого `BetaBadge`), `components/SubscriptionPanel.tsx`, `lib/api.ts` (все запросы, включая `/api/subscription*` и `/api/admin/*`), `lib/telegram.ts` (initData/сессия), `lib/adminForm.ts`, стили. |
-| `desktop/` | Electron: `main.cjs` (окно, трей/фон, `net.fetch`, `safeStorage`, запуск ядра), `preload.cjs`, `updater.cjs`, `apply-update.ps1`. |
-| `scripts/` | `build-desktop.mjs`, `package-desktop.mjs`, `make-icon.py`. |
+| `shared/` | Контракты/DTO и чистая логика для сервера и UI: `types.ts`, `cities.ts` (справочник 20 городов, алиасы и `normalizeNotificationCity`), `notifications.ts`, `reports.ts` (причины/статусы/подписи/лимиты жалоб), `subscription.ts` (тариф по умолчанию 600 Stars / 4 500 ₸ / 30 дней / напоминание за 3 дня, `SUBSCRIPTION_LIMITS`, DTO подписки/платежей/админки, `normalizeTariffSettings`/`mergeTariffSettings`, подписи), `telegram.ts`, `sync.ts`, `capabilities.ts` (ключ `beta` = «РЕЛИЗ» / «Релиз 1.0»). **Без Node-only импортов.** |
+| `src/` | React-пульт: `pages/console/*` (`SettingsView` первым блоком показывает `SubscriptionPanel`), `pages/AdminPage.tsx` + `pages/admin/*` (`/admin`, вкладки overview/users/payments/reports/settings, `?tab=reports`), `components/ListingReportDialog.tsx` и кнопка-флажок/«ПОЖАЛОВАТЬСЯ» в ленте и карточке лота, `components/VersionBadge.tsx` (`v1.0.1`, вместо удалённого `BetaBadge`), `components/SubscriptionPanel.tsx`, `lib/api.ts` (все запросы, включая `/api/subscription*`, `/api/admin/*` и `/api/listings/:id/report`), `lib/telegram.ts` (initData/сессия), `lib/adminForm.ts`, стили. |
+| `desktop/` | Electron: `main.cjs` (окно, трей/фон, `net.fetch`, `safeStorage`, запуск ядра), `preload.cjs`, `updater.cjs`, `apply-update.ps1`. Установщик кладёт `SWEEP-24.exe` и `resources` в `%LOCALAPPDATA%\Programs\SWEEP 24`, а свои uninstall-файлы — вне `{app}` (`UninstallFilesDir={localappdata}\SWEEP 24 Installer`), чтобы папка установки оставалась точной копией portable-сборки. |
+| `scripts/` | `build-desktop.mjs`, `package-desktop.mjs` (portable ZIP + SHA-256), `package-installer.mjs` (`npm run desktop:installer`: проверка манифестов/версии упаковки, компиляция `installer.iss`, проверка `MZ`/размера/ресурсов версии, Setup EXE + `.sha256`), `installer.iss` (ASCII-only Inno Setup 6: per-user, `PrivilegesRequired=lowest`, `DefaultDirName={localappdata}\Programs\SWEEP 24`, русский/английский, `CloseApplications=yes`, `RestartApplications=no`, `[UninstallDelete]` чистит `resources`/`locales` и пустые папки, не трогая `%APPDATA%\SWEEP 24`), `make-icon.py`. Для сборки установщика нужен Inno Setup 6+ (`ISCC.exe` ищется в `ISCC_PATH`, стандартных папках Inno Setup и `PATH`). |
 
 ## Поток данных
 
@@ -131,7 +135,8 @@ npm run seed / inspect
 - `src/lib/api.ts` — единственная точка fetch; таймаут 12 с, заголовки Telegram/сессии и обновление сессии из `X-Sweep-Session` уже встроены. Новые методы добавляй туда, а не используй `fetch` в компонентах.
 - UI должен работать в Mini App и на ширине ~390 px, в светлой и тёмной темах; иконки-кнопки — с `aria-label`; пользовательские строки экранируй (Telegram HTML — `esc`/`safeTelegramUrl`, только https и `olx.kz`).
 - Desktop: `startRadar()` возвращает `startIngest/stopIngest/close`; закрытие окна в фоне прячет в трей, а не глушит ingest. `desktop/main.cjs` и `preload.cjs` не покрыты автотестами — изменения проверяй smoke-тестом упакованного приложения (трей, фон, автозапуск, явный выход, обновление). Desktop использует `electron net.fetch` для OLX и GitHub.
-- Обновление desktop — только portable ZIP с проверкой SHA-256 и откатом; веб-версия ничего не скачивает/не устанавливает и не имеет install-роутов.
+- Обновление desktop — только portable ZIP `SWEEP-24-<version>-win32-x64.zip` с проверкой SHA-256 и откатом (имя ассета и `.sha256` не менять — его ищет `updater.cjs`); веб-версия ничего не скачивает/не устанавливает и не имеет install-роутов.
+- Установщик не должен ломать автообновление и раскладывать лишние файлы в `{app}`: per-user установка в `%LOCALAPPDATA%\Programs\SWEEP 24` (папка доступна на запись), `UninstallFilesDir` вне `{app}`; `hasUserExtras()` в `desktop/updater.cjs` считает любой незнакомый верхнеуровневый файл/папку пользовательским и тогда сохраняет резервную копию. `scripts/installer.iss` держать ASCII-only (Inno Setup без BOM читает как ANSI), `AppId` не менять, `%APPDATA%\SWEEP 24` при установке/удалении не трогать.
 - Access-состояние нейтральное (`shared/capabilities.ts`): ключ уровня `beta` отображается как «РЕЛИЗ» / «Релиз 1.0» (`VersionBadge` в UI, `ACCESS_LEVEL_META.beta`), 17 возможностей (14 implemented + 3 planned: `cloud.monitoring`, `cloud.sync`, `bot.official` остаются `planned`); контракт включает только implemented. Фактические ограничения тарифа (free/paid, лимит поисков, sync, уведомления, дайджест, fast-режим) применяются слоем подписки (`subscriptions.ts`/`payments.ts`), а не `shared/capabilities.ts`. Не ломай этот контракт.
 
 ## Тесты и правки

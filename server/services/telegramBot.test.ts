@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { getMeta, openDb, recordListingPriceChange, setMeta, type Db } from "../db";
+import { getMeta, insertListing, openDb, recordListingPriceChange, setMeta, type Db } from "../db";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../../shared/notifications";
+import { LISTING_REPORT_REASONS, LISTING_REPORT_REASON_SHORT_LABELS } from "../../shared/reports";
 import { DAY_MS } from "../../shared/subscription";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { TELEGRAM_DEVICE_LINK_TTL_MS, type DeviceLinkStartDTO } from "../../shared/devices";
@@ -136,6 +137,51 @@ async function runUpdates(
 
 const flatButtons = (markup: unknown): Button[] =>
   (markup as Markup).inline_keyboard.flat();
+
+function addReportListing(db: Db, id = "lot-r1"): void {
+  insertListing(db, {
+    id,
+    source: "olx",
+    externalId: id,
+    url: `https://www.olx.kz/d/obyavlenie/${id}.html`,
+    title: "iPhone 13 128GB",
+    description: "Состояние хорошее, без дефектов",
+    price: 150_000,
+    city: "Алматы",
+    modelKey: "iphone-13",
+    modelName: "iPhone 13",
+    brand: "Apple",
+    storageGb: 128,
+    ramGb: null,
+    condition: "good",
+    sellerName: "Продавец",
+    sellerRating: 4.8,
+    sellerListings: 4,
+    sellerNew: false,
+    hasPhoto: true,
+    postedAt: NOW - 3000,
+    caughtAt: NOW,
+    latencyMs: 5000,
+    valuation: {
+      marketEstimate: 200_000,
+      rangeLow: 180_000,
+      rangeHigh: 220_000,
+      discountPct: 25,
+      discountAbs: 50_000,
+      score: 80,
+      verdict: "deal",
+      confidence: "high",
+      comps: 5,
+      dispersion: 0.1,
+      method: "comparables",
+      priorGoodRaw: 200_000,
+      priorTarget: 200_000,
+      reasons: [],
+      risk: [],
+      signals: { batteryPct: null, completeSet: false, urgent: false, sellerRating: 4.8 }
+    }
+  });
+}
 
 describe("Telegram-бот: меню и настройки", () => {
   it("/start присылает главное меню с быстрым доступом ко всем разделам и пульту, а «Статус» открывает поиски и пульт", async () => {
@@ -1316,6 +1362,208 @@ describe("Telegram-бот: устройства и привязка пульта
     expect(String(edit!.body.text)).toContain("Устройство отвязано, доступ пульта отозван.");
     expect(String(edit!.body.text)).toContain("Пока нет привязанных устройств.");
     expect(db.prepare("SELECT telegram_user_id FROM devices").all()).toEqual([{ telegram_user_id: "43" }]);
+  });
+});
+
+describe("Telegram-бот: жалобы на объявления", () => {
+  it("кнопка «Пожаловаться» открывает меню из 5 причин с короткими подписями и отменой", async () => {
+    const { calls, db } = await runUpdates([cb(1, "rpt:lot-r1")], {
+      setup: (db) => addReportListing(db, "lot-r1")
+    });
+    const answer = calls.find((c) => c.method === "answerCallbackQuery");
+    expect(String(answer?.body.text)).toBe("Выберите причину");
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(String(edit?.body.text)).toContain("Пожаловаться на объявление");
+    expect(String(edit?.body.text)).toContain("iPhone 13 128GB");
+    const buttons = flatButtons(edit!.body.reply_markup);
+    const callbacks = buttons.map((b) => b.callback_data);
+    for (const reason of LISTING_REPORT_REASONS) {
+      const data = `rpt:${reason}:lot-r1`;
+      expect(callbacks).toContain(data);
+      expect(Buffer.byteLength(data, "utf8")).toBeLessThanOrEqual(64);
+      expect(buttons.find((b) => b.callback_data === data)?.text).toBe(LISTING_REPORT_REASON_SHORT_LABELS[reason]);
+    }
+    expect(callbacks).toContain("menu");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM listing_reports").get()).toEqual({ n: 0 });
+    expect(calls.filter((c) => c.method === "sendMessage")).toHaveLength(0);
+  });
+
+  it("жалоба друга создаёт запись и отправляет владельцу лот, причину, автора и кнопки", async () => {
+    const { calls, db } = await runUpdates([{
+      update_id: 1,
+      callback_query: {
+        id: "cb-1",
+        from: { id: 43, username: "friend_kz", first_name: "Друг" },
+        data: "rpt:scam:lot-r1",
+        message: { message_id: 10, chat: { type: "private", id: 43 } }
+      }
+    }], {
+      setup: (db) => addReportListing(db, "lot-r1"),
+      now: () => NOW
+    });
+
+    expect(db.prepare(
+      "SELECT listing_id AS listingId, user_id AS userId, reason, comment, status FROM listing_reports"
+    ).all()).toEqual([
+      { listingId: "lot-r1", userId: "43", reason: "scam", comment: null, status: "open" }
+    ]);
+
+    const answerTexts = calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text));
+    expect(answerTexts).toContain("Жалоба отправлена");
+
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(1);
+    expect(edits[0].body.chat_id).toBe(43);
+    const editText = String(edits[0].body.text);
+    expect(editText).toContain("Жалоба отправлена");
+    expect(editText).toContain("iPhone 13 128GB");
+    expect(editText).toContain("150 000 ₸");
+    expect(editText).toContain("Мошенничество или обман");
+    const resultButtons = flatButtons(edits[0].body.reply_markup);
+    expect(resultButtons.find((b) => b.callback_data === "rptc:scam:lot-r1")?.text).toBe("✏️ Добавить комментарий");
+    expect(resultButtons.some((b) => b.callback_data === "menu")).toBe(true);
+
+    const ownerMessages = calls.filter(
+      (c) => c.method === "sendMessage" && String(c.body.text).includes("Новая жалоба на объявление")
+    );
+    expect(ownerMessages).toHaveLength(1);
+    expect(String(ownerMessages[0].body.chat_id)).toBe("42");
+    const ownerText = String(ownerMessages[0].body.text);
+    expect(ownerText).toContain("iPhone 13 128GB");
+    expect(ownerText).toContain("ID лота: lot-r1");
+    expect(ownerText).toContain("Причина: Мошенничество или обман");
+    expect(ownerText).toContain("Комментарий: —");
+    expect(ownerText).toContain("Автор: @friend_kz (ID 43)");
+    expect(ownerText).not.toContain("123456:ABCDEFGHIJ");
+    const ownerButtons = flatButtons(ownerMessages[0].body.reply_markup);
+    expect(ownerButtons.find((b) => b.text === "🔗 Открыть объявление")).toMatchObject({
+      url: "https://www.olx.kz/d/obyavlenie/lot-r1.html"
+    });
+    expect(ownerButtons.find((b) => b.text === "🛠 Жалобы в админке")?.web_app).toEqual({
+      url: "https://example.test/admin?tab=reports"
+    });
+  });
+
+  it("добавляет и сохраняет комментарий, повторная жалоба меняет причину и уведомляет владельца", async () => {
+    const { calls, db } = await runUpdates([
+      cb(1, "rpt:scam:lot-r1", 43),
+      cb(2, "rptc:scam:lot-r1", 43),
+      msg(3, "Просят предоплату и пропадают", 43),
+      cb(4, "rpt:spam:lot-r1", 43),
+      cb(5, "rptc:spam:lot-r1", 43),
+      msg(6, "-", 43)
+    ], {
+      setup: (db) => addReportListing(db, "lot-r1"),
+      now: () => NOW
+    });
+
+    // Первое нажатие создаёт жалобу, повторное меняет причину, сохраняя комментарий;
+    // затем комментарий очищается явным «-».
+    const rows = db.prepare(
+      "SELECT listing_id AS listingId, user_id AS userId, reason, comment, status FROM listing_reports"
+    ).all();
+    expect(rows).toEqual([
+      { listingId: "lot-r1", userId: "43", reason: "spam", comment: null, status: "open" }
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM listing_reports").get()).toEqual({ n: 1 });
+
+    const answerTexts = calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text));
+    expect(answerTexts).toContain("Жалоба отправлена");
+    expect(answerTexts).toContain("Жду комментарий");
+    expect(answerTexts).toContain("Жалоба обновлена");
+
+    const editTexts = calls.filter((c) => c.method === "editMessageText").map((c) => String(c.body.text));
+    expect(editTexts.some((t) => t.includes("Комментарий к жалобе"))).toBe(true);
+    expect(editTexts.some((t) => t.includes("Спам или реклама") && t.includes("Просят предоплату и пропадают"))).toBe(true);
+
+    const userMessages = calls
+      .filter((c) => c.method === "sendMessage" && c.body.chat_id === 43)
+      .map((c) => String(c.body.text));
+    expect(userMessages.some((t) => t.includes("Комментарий: Просят предоплату и пропадают"))).toBe(true);
+    expect(userMessages.some((t) => t.includes("Спам или реклама") && !t.includes("Комментарий:"))).toBe(true);
+
+    const ownerMessages = calls.filter(
+      (c) => c.method === "sendMessage" && String(c.body.chat_id) === "42"
+    ).map((c) => String(c.body.text));
+    expect(ownerMessages.some((t) => t.includes("Новая жалоба на объявление"))).toBe(true);
+    expect(ownerMessages.some((t) => t.includes("Жалоба обновлена") && t.includes("Комментарий: Просят предоплату и пропадают"))).toBe(true);
+    expect(ownerMessages.some((t) => t.includes("Жалоба обновлена") && t.includes("Причина: Спам или реклама"))).toBe(true);
+    expect(ownerMessages.some((t) => t.includes("Комментарий: —") && t.includes("Причина: Спам или реклама"))).toBe(true);
+  });
+
+  it("отмена ввода комментария не меняет жалобу и возвращает в меню", async () => {
+    const { calls, db } = await runUpdates([
+      cb(1, "rpt:scam:lot-r1", 43),
+      cb(2, "rptc:scam:lot-r1", 43),
+      msg(3, "отмена", 43)
+    ], {
+      setup: (db) => addReportListing(db, "lot-r1"),
+      now: () => NOW
+    });
+    expect(db.prepare("SELECT reason, comment FROM listing_reports").get()).toEqual({
+      reason: "scam",
+      comment: null
+    });
+    const reply = calls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 43).at(-1);
+    expect(String(reply!.body.text)).toContain("Ввод комментария отменён");
+    expect(flatButtons(reply!.body.reply_markup).length).toBeGreaterThan(0);
+    expect(getMeta(db, "telegram.bot_input:43")).toBeNull();
+  });
+
+  it("невалидная причина, неизвестный лот и некорректный callback не создают жалобу и не шлют уведомление", async () => {
+    const { calls, db } = await runUpdates([
+      cb(1, "rpt:bad:lot-r1"),
+      cb(2, "rpt:scam:missing"),
+      cb(3, "rpt:missing"),
+      cb(4, "rpt:"),
+      cb(5, "rptc:bad:lot-r1")
+    ], {
+      setup: (db) => addReportListing(db, "lot-r1"),
+      now: () => NOW
+    });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM listing_reports").get()).toEqual({ n: 0 });
+    const answers = calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text));
+    expect(answers).toContain("Укажите причину жалобы из списка");
+    expect(answers).toContain("Объявление не найдено");
+    expect(answers).toContain("Жалоба не найдена");
+    expect(answers).toContain("Неизвестная причина жалобы");
+    const edits = calls.filter((c) => c.method === "editMessageText").map((c) => String(c.body.text));
+    expect(edits.some((t) => t.includes("Укажите причину жалобы из списка"))).toBe(true);
+    expect(edits.some((t) => t.includes("Объявление не найдено"))).toBe(true);
+    expect(edits.some((t) => t.includes("Некорректная команда жалобы"))).toBe(true);
+    expect(calls.filter((c) => c.method === "sendMessage")).toHaveLength(0);
+  });
+
+  it("игнорирует callback жалобы из чужого приватного чата или группы", async () => {
+    const { calls, db } = await runUpdates([
+      {
+        update_id: 1,
+        callback_query: {
+          id: "cb-1",
+          from: { id: 43 },
+          data: "rpt:scam:lot-r1",
+          message: { message_id: 10, chat: { type: "private", id: 42 } }
+        }
+      },
+      {
+        update_id: 2,
+        callback_query: {
+          id: "cb-2",
+          from: { id: 43 },
+          data: "rpt:scam:lot-r1",
+          message: { message_id: 11, chat: { type: "group", id: 43 } }
+        }
+      }
+    ], {
+      setup: (db) => addReportListing(db, "lot-r1"),
+      now: () => NOW
+    });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM listing_reports").get()).toEqual({ n: 0 });
+    expect(calls.filter((c) => c.method === "editMessageText")).toHaveLength(0);
+    expect(calls.filter((c) => c.method === "sendMessage")).toHaveLength(0);
+    const answers = calls.filter((c) => c.method === "answerCallbackQuery");
+    expect(answers).toHaveLength(2);
+    expect(answers.every((c) => c.body.text === undefined)).toBe(true);
   });
 });
 

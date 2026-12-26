@@ -20,13 +20,16 @@ import {
   type NotificationStatusDTO
 } from "../../shared/notifications";
 import {
+  buildListingReportNotificationMarkup,
   formatAlertMessage,
   formatDigestLine,
   formatPriceDropDigestLine,
   formatPriceDropMessage,
   formatTestMessage,
+  listingReportMenuCallback,
   sendTelegramMessage,
   resolveTelegramTarget,
+  type TelegramInlineKeyboard,
   type TelegramMode,
   type TelegramSendResult
 } from "../domain/telegram";
@@ -414,6 +417,27 @@ function buildDigestMessage(rows: NotificationRow[], demo: boolean, remaining: n
   return lines.join("\n");
 }
 
+function notificationReportMarkup(row: NotificationRow): TelegramInlineKeyboard | undefined {
+  if (row.kind !== "alert" && row.kind !== "price_drop") return undefined;
+  return buildListingReportNotificationMarkup(row.listing_id) ?? undefined;
+}
+
+function digestReportMarkup(rows: NotificationRow[]): TelegramInlineKeyboard | undefined {
+  const keyboard: TelegramInlineKeyboard = { inline_keyboard: [] };
+  rows.forEach((row, index) => {
+    if (row.kind !== "alert" && row.kind !== "price_drop") return;
+    const callback_data = listingReportMenuCallback(row.listing_id);
+    if (!callback_data) return;
+    keyboard.inline_keyboard.push([
+      {
+        text: rows.length > 1 ? `🚩 Пожаловаться #${index + 1}` : "🚩 Пожаловаться",
+        callback_data
+      }
+    ]);
+  });
+  return keyboard.inline_keyboard.length > 0 ? keyboard : undefined;
+}
+
 export interface NotificationDispatcherOptions {
   secretCipher?: SecretCipher;
   fetchImpl?: typeof fetch;
@@ -426,7 +450,10 @@ export interface NotificationDispatcherOptions {
   now?: () => number;
   log?: (message: string) => void;
   /** Подмена отправки для тестов; по умолчанию Telegram. */
-  send?: (html: string, opts: { demo: boolean; signal?: AbortSignal; userId: string }) => Promise<TelegramSendResult>;
+  send?: (
+    html: string,
+    opts: { demo: boolean; signal?: AbortSignal; userId: string; replyMarkup?: unknown }
+  ) => Promise<TelegramSendResult>;
 }
 
 export interface NotificationDispatcher {
@@ -543,7 +570,13 @@ export function createNotificationDispatcher(
           .get(userId) as { n: number }).n
       );
       const html = buildDigestMessage(due, mode === "demo", Math.max(0, pending - due.length));
-      const result = await send(html, { demo: mode === "demo", signal, userId });
+      const replyMarkup = digestReportMarkup(due);
+      const result = await send(html, {
+        demo: mode === "demo",
+        signal,
+        userId,
+        ...(replyMarkup ? { replyMarkup } : {})
+      });
       if (stopped || signal.aborted) return;
       if (result.ok) {
         markSent(db, due.map((row) => row.id), now);
@@ -561,7 +594,13 @@ export function createNotificationDispatcher(
     for (const row of due) {
       if (stopped || signal.aborted) return;
       if (!db.prepare("SELECT 1 FROM notifications WHERE id=? AND user_id=? AND status='pending'").get(row.id, userId)) continue;
-      const result = await send(row.text, { demo: mode === "demo", signal, userId });
+      const replyMarkup = notificationReportMarkup(row);
+      const result = await send(row.text, {
+        demo: mode === "demo",
+        signal,
+        userId,
+        ...(replyMarkup ? { replyMarkup } : {})
+      });
       if (stopped || signal.aborted) return;
       if (result.ok) {
         markSent(db, [row.id], now);

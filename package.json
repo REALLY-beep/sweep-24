@@ -1,7 +1,7 @@
 {
   "name": "sweep-24",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.1",
   "channel": "public",
   "type": "module",
   "description": "SWEEP (24) — every sweep, every lot. Open-source listing monitor for OLX.kz: Windows desktop app and self-hosted web console.",
@@ -30,6 +30,7 @@
     "desktop:build": "npm run build && node scripts/build-desktop.mjs",
     "desktop:start": "npm run desktop:build && electron desktop/main.cjs",
     "desktop:package": "npm run desktop:build && node scripts/package-desktop.mjs",
+    "desktop:installer": "npm run desktop:package && node scripts/package-installer.mjs",
     "test": "vitest run",
     "test:watch": "vitest"
   },

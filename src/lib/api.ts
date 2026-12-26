@@ -31,6 +31,13 @@ import type {
   UserPaymentsDTO
 } from "../../shared/subscription";
 import type {
+  ListingReportDTO,
+  ListingReportListDTO,
+  ListingReportReason,
+  ListingReportSubmitDTO,
+  UserListingReportDTO
+} from "../../shared/reports";
+import type {
   SyncLinkPollDTO,
   SyncLinkStartDTO,
   SyncLocalStatusDTO,
@@ -206,6 +213,13 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch)
     }),
+  listingReport: (id: string, signal?: AbortSignal) =>
+    request<UserListingReportDTO>(`/listings/${encodeURIComponent(id)}/report`, { signal }),
+  reportListing: (id: string, input: { reason: ListingReportReason; comment?: string | null }) =>
+    request<ListingReportSubmitDTO>(`/listings/${encodeURIComponent(id)}/report`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
   parse: (query: string) =>
     request<{ parsed: ParsedQuery }>("/parse", {
       method: "POST",
@@ -334,6 +348,25 @@ export const api = {
     request<{ payment: AdminPaymentDTO }>(`/admin/payments/${id}/reject`, {
       method: "POST",
       body: JSON.stringify(note ? { note } : {})
+    }),
+  adminReports: (
+    params: {
+      status?: string;
+      query?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+    signal?: AbortSignal
+  ) => request<ListingReportListDTO>(`/admin/reports${adminQuery(params)}`, { signal }),
+  adminResolveReport: (id: number) =>
+    request<{ report: ListingReportDTO }>(`/admin/reports/${id}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+  adminDismissReport: (id: number) =>
+    request<{ report: ListingReportDTO }>(`/admin/reports/${id}/dismiss`, {
+      method: "POST",
+      body: JSON.stringify({})
     })
 };
 

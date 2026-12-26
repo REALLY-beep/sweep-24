@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   windows-portable:
-    name: Windows x64 portable ZIP
+    name: Windows x64 portable ZIP + installer
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -59,10 +59,36 @@ jobs:
       - name: Tests
         run: npm test
 
-      - name: Package desktop app
-        run: npm run desktop:package
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 7\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe",
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host "Inno Setup not found, installing via Chocolatey..."
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with exit code $LASTEXITCODE" }
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) { throw "ISCC.exe not found after installing Inno Setup" }
+          Write-Host "Inno Setup compiler: $iscc"
 
-      - name: Compute checksums and verify archive
+      - name: Package desktop app and build installer
+        run: npm run desktop:installer
+
+      - name: Verify release artifacts and checksums
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -100,11 +126,44 @@ jobs:
 
           $hash = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash
           "$hash  $($zip.Name)" | Set-Content -Path "$($zip.FullName).sha256" -Encoding ascii
-          "SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "ZIP_NAME=$($zip.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "SHA-256 of $($zip.Name): $hash ($($entries.Count) entries)"
 
-      - name: Upload build artifact
+          # Установщик: точное имя, размер, PE-заголовок MZ, версия в ресурсах и .sha256.
+          $expectedSetupName = "SWEEP-24-Setup-$version.exe"
+          $setups = @(Get-ChildItem release -Filter "SWEEP-24-Setup-*.exe")
+          if ($setups.Count -ne 1) { throw "Expected exactly one release Setup EXE, found $($setups.Count)" }
+          $setup = $setups[0]
+          if ($setup.Name -ne $expectedSetupName) { throw "Unexpected Setup name $($setup.Name); expected $expectedSetupName" }
+          if ($setup.Length -le 10MB) { throw "Release Setup EXE is unexpectedly small: $($setup.Length) bytes" }
+          $setupStream = [System.IO.File]::OpenRead($setup.FullName)
+          try {
+            $mz = New-Object byte[] 2
+            [void]$setupStream.Read($mz, 0, 2)
+          } finally {
+            $setupStream.Dispose()
+          }
+          if ($mz[0] -ne 0x4D -or $mz[1] -ne 0x5A) { throw "Release Setup EXE is not a PE executable (missing MZ header)" }
+          $vi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($setup.FullName)
+          # Inno Setup дополняет строковые поля ресурса версии пробелами до фиксированной длины.
+          $fileVersion = "$($vi.FileVersion)".Trim()
+          $productVersion = "$($vi.ProductVersion)".Trim()
+          $productName = "$($vi.ProductName)".Trim()
+          if ($fileVersion -ne $version -or $productVersion -ne $version) {
+            throw "Release Setup EXE version mismatch: FileVersion=$fileVersion, ProductVersion=$productVersion, expected $version"
+          }
+          if ($productName -ne "SWEEP (24)") { throw "Unexpected Setup product name: $productName" }
+          $setupHash = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash
+          $setupShaFile = "$($setup.FullName).sha256"
+          if (-not (Test-Path $setupShaFile)) { throw "Release Setup checksum file is missing: $expectedSetupName.sha256" }
+          $recordedSetupHash = (Get-Content -Raw $setupShaFile).Trim()
+          if ($recordedSetupHash -ne "$setupHash  $($setup.Name)") {
+            throw "Release Setup checksum file does not match $($setup.Name)"
+          }
+          "SETUP_NAME=$($setup.Name)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "SHA-256 of $($setup.Name): $setupHash ($([math]::Round($setup.Length / 1MB, 1)) MB)"
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
           name: ${{ env.ZIP_NAME }}
@@ -112,6 +171,8 @@ jobs:
           path: |
             release/${{ env.ZIP_NAME }}
             release/${{ env.ZIP_NAME }}.sha256
+            release/${{ env.SETUP_NAME }}
+            release/${{ env.SETUP_NAME }}.sha256
 
       - name: Publish GitHub Release
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -123,3 +184,5 @@ jobs:
           files: |
             release/${{ env.ZIP_NAME }}
             release/${{ env.ZIP_NAME }}.sha256
+            release/${{ env.SETUP_NAME }}
+            release/${{ env.SETUP_NAME }}.sha256

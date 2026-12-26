@@ -932,15 +932,22 @@ describe("диспетчер очереди", () => {
   function addPending(
     id: string,
     priority: number,
-    opts: { createdAt?: number; dueAt?: number; discount?: number } = {}
+    opts: {
+      createdAt?: number;
+      dueAt?: number;
+      discount?: number;
+      kind?: string;
+      listingId?: string;
+    } = {}
   ): void {
     db.prepare(
       `INSERT INTO notifications(dedupe_key, listing_id, kind, priority, status, attempts, next_attempt_at, created_at,
         sent_at, text, digest_line, error, watchlist_ids, discount_pct, source)
-       VALUES (?, ?, 'alert', ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, '[1]', ?, 'olx')`
+       VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, NULL, ?, ?, NULL, '[1]', ?, 'olx')`
     ).run(
       id,
-      id,
+      opts.listingId ?? id,
+      opts.kind ?? "alert",
       priority,
       opts.dueAt ?? NOW,
       opts.createdAt ?? NOW,
@@ -1161,6 +1168,57 @@ describe("диспетчер очереди", () => {
     expect(sent).toHaveLength(1);
     expect(sent[0]).toContain("• dg");
     expect(getNotificationStatus(db, "olx", clock)).toMatchObject({ pending: 0, sent24h: 1 });
+    dispatcher.stop();
+  });
+
+  it("добавляет кнопку «Пожаловаться» к мгновенным уведомлениям и пропускает слишком длинный id", async () => {
+    const sent: { html: string; replyMarkup?: unknown }[] = [];
+    const dispatcher = createNotificationDispatcher(db, {
+      mode: "olx",
+      now: () => NOW,
+      send: async (html, opts) => {
+        sent.push({ html, replyMarkup: opts.replyMarkup });
+        return { ok: true, retryable: false, status: 200, error: null, retryAfterMs: null };
+      }
+    });
+    addPending("lot-alert", 1, { createdAt: NOW - 3000 });
+    addPending("lot-drop", 2, { createdAt: NOW - 2000, kind: "price_drop" });
+    addPending("lot-long", 3, { createdAt: NOW - 1000, listingId: "x".repeat(60) });
+    await dispatcher.pumpNow();
+    expect(sent).toHaveLength(3);
+    expect(sent[0].replyMarkup).toEqual({
+      inline_keyboard: [[{ text: "🚩 Пожаловаться", callback_data: "rpt:lot-alert" }]]
+    });
+    expect(sent[1].replyMarkup).toEqual({
+      inline_keyboard: [[{ text: "🚩 Пожаловаться", callback_data: "rpt:lot-drop" }]]
+    });
+    expect(sent[2].replyMarkup).toBeUndefined();
+    const buttons = (sent[0].replyMarkup as { inline_keyboard: { callback_data: string }[][] })
+      .inline_keyboard.flat();
+    expect(Buffer.byteLength(buttons[0].callback_data, "utf8")).toBeLessThanOrEqual(64);
+    dispatcher.stop();
+  });
+
+  it("передаёт reply_markup с кнопками жалоб в Telegram для дайджеста", async () => {
+    patchNotificationSettings(db, { mode: "digest", digestMinutes: 60 });
+    addPending("digest-a", 1, { createdAt: NOW - 2000, listingId: "lot-a" });
+    addPending("digest-b", 2, { createdAt: NOW - 1000, kind: "price_drop", listingId: "lot-b" });
+    const bodies: { text: string; reply_markup?: unknown }[] = [];
+    const fetchImpl: typeof fetch = async (_request, init) => {
+      const body = JSON.parse(String(init?.body)) as { text: string; reply_markup?: unknown };
+      bodies.push(body);
+      return Response.json({ ok: true });
+    };
+    const dispatcher = createNotificationDispatcher(db, { mode: "olx", now: () => NOW, fetchImpl });
+    await dispatcher.pumpNow();
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0].text).toContain("ДАЙДЖЕСТ");
+    expect(bodies[0].reply_markup).toEqual({
+      inline_keyboard: [
+        [{ text: "🚩 Пожаловаться #1", callback_data: "rpt:lot-a" }],
+        [{ text: "🚩 Пожаловаться #2", callback_data: "rpt:lot-b" }]
+      ]
+    });
     dispatcher.stop();
   });
 

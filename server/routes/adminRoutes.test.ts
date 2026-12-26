@@ -129,7 +129,10 @@ const ALL_ADMIN_ROUTES: [HTTPMethods, string, unknown?][] = [
   ["POST", "/api/admin/users/202/unban"],
   ["GET", "/api/admin/payments"],
   ["POST", "/api/admin/payments/1/approve"],
-  ["POST", "/api/admin/payments/1/reject"]
+  ["POST", "/api/admin/payments/1/reject"],
+  ["GET", "/api/admin/reports"],
+  ["POST", "/api/admin/reports/1/resolve"],
+  ["POST", "/api/admin/reports/1/dismiss"]
 ];
 
 describe("Маршруты админки: доступ", () => {

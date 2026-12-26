@@ -10,8 +10,9 @@ import {
   type AdminPaymentListDTO,
   type SubscriptionInfoDTO
 } from "../../shared/subscription";
+import type { ListingReportListDTO } from "../../shared/reports";
 import { APP_VERSION } from "../lib/build";
-import { AdminDashboard, AdminGate, AdminPage } from "./AdminPage";
+import { AdminDashboard, AdminGate, AdminPage, adminTabFromQuery } from "./AdminPage";
 
 const NOW = 1_800_000_000_000;
 
@@ -111,11 +112,15 @@ function paymentsPoll(overrides: Partial<AdminPaymentListDTO> = {}) {
   return poll({ items: [], total: 0, limit: 25, offset: 0, ...overrides });
 }
 
-function renderPage(access: unknown, extra: unknown[] = []): string {
+function reportsPoll(overrides: Partial<ListingReportListDTO> = {}) {
+  return poll({ items: [], total: 0, openCount: 0, limit: 25, offset: 0, ...overrides });
+}
+
+function renderPage(access: unknown, extra: unknown[] = [], path = "/admin"): string {
   polling.index = 0;
   polling.results = [access, ...extra];
   return renderToStaticMarkup(
-    createElement(MemoryRouter, { initialEntries: ["/admin"] }, createElement(AdminPage))
+    createElement(MemoryRouter, { initialEntries: [path] }, createElement(AdminPage))
   ).replace(/\u00a0/g, " ");
 }
 
@@ -171,6 +176,7 @@ describe("AdminPage: каркас, загрузка и ошибка провер
     expect(html).toContain("Обзор");
     expect(html).toContain("Пользователи");
     expect(html).toContain("Платежи и чеки");
+    expect(html).toContain("Жалобы");
     expect(html).toContain("Тариф");
     expect(html).toContain('id="admin-overview-title"');
     expect(html).toContain("Статистика");
@@ -185,6 +191,23 @@ describe("AdminPage: каркас, загрузка и ошибка провер
     expect(html).toContain('class="notice notice--err admin__stale"');
     expect(html).toContain("<h1>Админ-панель</h1>");
     expect(html).toContain('id="admin-overview-title"');
+  });
+
+  it("открывает вкладку из ?tab=reports и отклоняет неизвестную вкладку в пользу обзора", () => {
+    const reports = renderPage(poll(info({ isAdmin: true })), [reportsPoll()], "/admin?tab=reports");
+    expect(reports).toContain('id="admin-panel-reports"');
+    expect(reports).toContain('id="admin-reports-title"');
+    expect(reports).toMatch(/id="admin-tab-reports"[^>]*aria-selected="true"/);
+    expect(reports).not.toContain('id="admin-overview-title"');
+
+    const fallback = renderPage(poll(info({ isAdmin: true })), [poll(stats())], "/admin?tab=../../etc");
+    expect(fallback).toContain('id="admin-panel-overview"');
+    expect(fallback).toContain('id="admin-overview-title"');
+    expect(adminTabFromQuery("users")).toBe("users");
+    expect(adminTabFromQuery("payments")).toBe("payments");
+    expect(adminTabFromQuery("settings")).toBe("settings");
+    expect(adminTabFromQuery(null)).toBe("overview");
+    expect(adminTabFromQuery("other")).toBe("overview");
   });
 });
 
@@ -203,7 +226,10 @@ describe("AdminGate", () => {
 });
 
 describe("AdminDashboard: вкладки", () => {
-  function renderDashboard(initialTab: "overview" | "users" | "payments" | "settings", results: unknown[]): string {
+  function renderDashboard(
+    initialTab: "overview" | "users" | "payments" | "reports" | "settings",
+    results: unknown[]
+  ): string {
     polling.index = 0;
     polling.results = results;
     return renderToStaticMarkup(createElement(AdminDashboard, { initialTab })).replace(/\u00a0/g, " ");
@@ -220,10 +246,11 @@ describe("AdminDashboard: вкладки", () => {
     expect(html).toContain('id="admin-panel-overview"');
     expect(html).toContain('role="tabpanel"');
     expect(html).toContain('aria-labelledby="admin-tab-overview"');
-    expect(html).toContain("Пользователи и подписки, платежи и чеки, тариф и статистика SWEEP (24)");
+    expect(html).toContain("Пользователи и подписки, платежи и чеки, жалобы на объявления, тариф и статистика SWEEP (24)");
     expect(html).toContain('id="admin-overview-title"');
     expect(html).not.toContain('id="admin-users-title"');
     expect(html).not.toContain('id="admin-payments-title"');
+    expect(html).not.toContain('id="admin-reports-title"');
     expect(html).not.toContain('id="admin-settings-title"');
   });
 
@@ -245,6 +272,17 @@ describe("AdminDashboard: вкладки", () => {
     expect(html).toContain('id="admin-payments-title"');
     expect(html).toContain("Платежи и чеки");
     expect(html).not.toContain('id="admin-users-title"');
+  });
+
+  it("открывает вкладку жалоб по initialTab", () => {
+    const html = renderDashboard("reports", [reportsPoll()]);
+    expect(html).toContain('id="admin-panel-reports"');
+    expect(html).toContain('aria-labelledby="admin-tab-reports"');
+    expect(html).toMatch(/id="admin-tab-reports"[^>]*aria-selected="true"/);
+    expect(html).toContain('id="admin-reports-title"');
+    expect(html).toContain("Жалобы на объявления");
+    expect(html).not.toContain('id="admin-payments-title"');
+    expect(html).not.toContain('id="admin-settings-title"');
   });
 
   it("открывает вкладку тарифа по initialTab", () => {

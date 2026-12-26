@@ -20,6 +20,9 @@ import {
   listAdminUsers
 } from "../services/admin";
 import { getOwnerUserId, isAdminTelegramUser } from "../services/subscriptions";
+import { isListingReportStatus } from "../../shared/reports";
+import { LISTING_REPORT_LIMITS } from "../../shared/reports";
+import { adminResolveReport, listAdminReports } from "../services/reports";
 
 const VALID_PAYMENT_STATUSES: readonly PaymentStatus[] = ["pending", "approved", "rejected", "cancelled"];
 const VALID_PROVIDERS: readonly PaymentProvider[] = ["stars", "kaspi", "admin"];
@@ -316,4 +319,58 @@ export function registerAdminRoutes(app: FastifyInstance, opts: AdminRouteOption
     if (!result.ok) return reply.code(result.status).send({ error: result.error });
     return { payment: result.payment };
   });
+
+  app.get("/api/admin/reports", async (req, reply) => {
+    if (!requireAdmin(req, reply)) return;
+    const keys = ["status", "query", "limit", "offset"] as const;
+    const params: Partial<Record<(typeof keys)[number], string | undefined>> = {};
+    for (const key of keys) {
+      const raw = scalarQuery(req.query, key);
+      if (!raw.ok) return reply.code(400).send({ error: raw.error });
+      params[key] = raw.value;
+    }
+    let status: string | undefined;
+    if (params.status !== undefined && params.status !== "" && params.status !== "all") {
+      if (!isListingReportStatus(params.status)) {
+        return reply.code(400).send({ error: "Неизвестный статус жалобы" });
+      }
+      status = params.status;
+    }
+    if (params.query !== undefined && params.query.length > LISTING_REPORT_LIMITS.adminQueryMax) {
+      return reply
+        .code(400)
+        .send({ error: `Поисковая строка длиннее ${LISTING_REPORT_LIMITS.adminQueryMax} символов` });
+    }
+    const limit = parsePageNumber(params.limit, "limit");
+    if (!limit.ok) return reply.code(400).send({ error: limit.error });
+    const offset = parsePageNumber(params.offset, "offset");
+    if (!offset.ok) return reply.code(400).send({ error: offset.error });
+    return listAdminReports(db, {
+      status,
+      query: params.query,
+      limit: limit.value,
+      offset: offset.value
+    });
+  });
+
+  const reviewReport = (decision: "resolve" | "dismiss") => async (req: FastifyRequest, reply: FastifyReply) => {
+    const adminId = requireAdmin(req, reply);
+    if (!adminId) return;
+    if (!emptyOrEmptyObject(req.body)) {
+      return reply.code(400).send({ error: "Тело запроса должно быть пустым или JSON-объектом без полей" });
+    }
+    const id = parsePaymentId((req.params as { id?: unknown }).id);
+    if (id === null) return reply.code(400).send({ error: "Некорректный идентификатор жалобы" });
+    const result = adminResolveReport(db, {
+      adminUserId: adminId,
+      reportId: id,
+      decision,
+      now: now()
+    });
+    if (!result.ok) return reply.code(result.status).send({ error: result.error });
+    return { report: result.report };
+  };
+
+  app.post("/api/admin/reports/:id/resolve", reviewReport("resolve"));
+  app.post("/api/admin/reports/:id/dismiss", reviewReport("dismiss"));
 }
