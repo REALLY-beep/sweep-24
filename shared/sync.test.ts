@@ -198,6 +198,38 @@ describe("validateSyncSnapshot", () => {
     expect(validateSyncSnapshot(snapshot({ notificationSettings: { ...settings(), updatedAt: -5 } })).ok).toBe(false);
   });
 
+  it("принимает старый снимок настроек без city и нормализует город", () => {
+    const legacySettings: Record<string, unknown> = {
+      ...DEFAULT_NOTIFICATION_SETTINGS,
+      quietHours: { ...DEFAULT_NOTIFICATION_SETTINGS.quietHours },
+      filter: "deals"
+    };
+    delete legacySettings.city;
+    const legacy = validateSyncSnapshot(snapshot({
+      notificationSettings: { settings: legacySettings as unknown as NotificationSettings, updatedAt: T }
+    }));
+    expect(legacy.ok).toBe(true);
+    if (legacy.ok) {
+      expect(legacy.value.notificationSettings.settings.city).toBeNull();
+      expect(legacy.value.notificationSettings.settings.filter).toBe("deals");
+    }
+
+    const withCity = validateSyncSnapshot(snapshot({
+      notificationSettings: settings({ city: "Алма-Ата" })
+    }));
+    expect(withCity.ok).toBe(true);
+    if (withCity.ok) expect(withCity.value.notificationSettings.settings.city).toBe("Алматы");
+
+    const badCity = validateSyncSnapshot(snapshot({
+      notificationSettings: settings({ city: "Неизвестный город" })
+    }));
+    expect(badCity.ok).toBe(false);
+
+    const extraWithCity = snapshot();
+    (extraWithCity.notificationSettings.settings as unknown as Record<string, unknown>).extra = true;
+    expect(validateSyncSnapshot(extraWithCity).ok).toBe(false);
+  });
+
   it("соблюдает лимиты записей: поиски, удаления, отметки объявлений", () => {
     const tooManyWatchlists = Array.from({ length: SYNC_MAX_WATCHLISTS + 1 }, (_, i) =>
       watchlist({ query: `поиск ${i}` })

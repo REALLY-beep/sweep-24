@@ -5,6 +5,8 @@
  * и интерфейс. Здесь только контракты, валидация, приоритеты и тихие часы.
  */
 
+import { canonicalCityName, normalizeNotificationCity } from "./cities";
+
 export type NotificationMode = "instant" | "digest";
 /** all — все совпадения с поисками; deals — только выгодные (и предупреждения «проверь»). */
 export type NotificationFilter = "all" | "deals";
@@ -36,6 +38,8 @@ export interface NotificationSettings {
    * null — без порога. Подозрительные объявления порог обходят.
    */
   minDiscountPct: number | null;
+  /** Город для внешних уведомлений (каноническое имя); null — все города. */
+  city: string | null;
 }
 
 export interface NotificationSettingsPatch {
@@ -47,6 +51,7 @@ export interface NotificationSettingsPatch {
   minPrice?: number | null;
   maxPrice?: number | null;
   minDiscountPct?: number | null;
+  city?: string | null;
 }
 
 export interface NotificationStatusDTO {
@@ -115,7 +120,8 @@ export const DEFAULT_NOTIFICATION_SETTINGS: NotificationSettings = {
   filter: "all",
   minPrice: null,
   maxPrice: null,
-  minDiscountPct: null
+  minDiscountPct: null,
+  city: null
 };
 
 const CLOCK_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
@@ -151,7 +157,7 @@ export function mergeNotificationSettings(
   if (!isRecord(patch)) return { ok: false, error: "Настройки должны быть JSON-объектом" };
 
   const allowed = new Set([
-    "enabled", "mode", "digestMinutes", "quietHours", "filter", "minPrice", "maxPrice", "minDiscountPct"
+    "enabled", "mode", "digestMinutes", "quietHours", "filter", "minPrice", "maxPrice", "minDiscountPct", "city"
   ]);
   for (const key of Object.keys(patch)) {
     if (!allowed.has(key)) return { ok: false, error: `Неподдерживаемое поле: ${key}` };
@@ -235,6 +241,14 @@ export function mergeNotificationSettings(
       }
     }
     next.minDiscountPct = value;
+  }
+
+  if ("city" in patch) {
+    const city = normalizeNotificationCity(patch.city);
+    if (city === undefined) {
+      return { ok: false, error: "Поле city должно быть null или городом из списка" };
+    }
+    next.city = city;
   }
 
   if ("quietHours" in patch) {
@@ -344,6 +358,21 @@ export function passesDiscountThreshold(
   if (threshold == null) return true;
   if (verdict === "suspicious") return true;
   return discountPct != null && discountPct >= threshold;
+}
+
+/**
+ * Проходит ли лот выбранный город уведомлений. null/пусто — все города;
+ * названия сравниваются с учётом справочника и алиасов («Алма-Ата» → «Алматы»).
+ */
+export function passesCity(
+  city: string | null | undefined,
+  selected: string | null | undefined
+): boolean {
+  if (selected == null || selected.trim() === "") return true;
+  if (city == null || city.trim() === "") return false;
+  const target = canonicalCityName(selected) ?? selected.trim().toLowerCase();
+  const actual = canonicalCityName(city) ?? city.trim().toLowerCase();
+  return target === actual;
 }
 
 /**

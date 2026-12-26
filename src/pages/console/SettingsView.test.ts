@@ -49,7 +49,8 @@ const SETTINGS: NotificationSettings = {
   filter: "all",
   minPrice: null,
   maxPrice: null,
-  minDiscountPct: null
+  minDiscountPct: null,
+  city: null
 };
 
 const STATUS: NotificationStatusDTO = {
@@ -91,10 +92,11 @@ function poll(data: unknown = null, overrides: Record<string, unknown> = {}) {
 function renderSettings(
   notifications: unknown,
   fastMode: unknown = poll({ enabled: false }),
-  telegram: unknown = poll(CONNECTED)
+  telegram: unknown = poll(CONNECTED),
+  sync: unknown = poll({ linked: false })
 ) {
   polling.index = 0;
-  polling.results = [notifications, fastMode];
+  polling.results = [notifications, fastMode, sync];
   outlet.context = {
     telegram,
     stats: poll({ ingestMode: "olx" }),
@@ -242,5 +244,77 @@ describe("SettingsView: порядок разделов и отсутствие 
     expect(html).not.toContain("@sweep24_kz_bot");
     expect(html).not.toContain("QR-код");
     expect(html).not.toContain("ПОДКЛЮЧЕНИЕ ЭТОГО ПК");
+  });
+
+  it("показывает селект города уведомлений: «Все города» по умолчанию и выбранный город", () => {
+    const all = renderSettings(poll({ settings: SETTINGS, status: STATUS }), poll({ enabled: true }));
+    expect(all).toContain('id="set-city"');
+    expect(all).toContain("ГОРОД ДЛЯ УВЕДОМЛЕНИЙ");
+    expect(all).toMatch(/<option value="" selected="">Все города<\/option>/);
+    expect(all).toContain('<option value="Алматы">Алматы</option>');
+    expect(all).toContain('<option value="Усть-Каменогорск">Усть-Каменогорск</option>');
+
+    const chosen = renderSettings(
+      poll({ settings: { ...SETTINGS, city: "Алматы" }, status: STATUS }),
+      poll({ enabled: true })
+    );
+    expect(chosen).toMatch(/<option value="Алматы" selected="">Алматы<\/option>/);
+    expect(chosen).toContain('<option value="">Все города</option>');
+    expect(chosen).not.toMatch(/<option value="" selected="">Все города<\/option>/);
+  });
+});
+
+describe("SettingsView: канал на подключённом сервере", () => {
+  const DISABLED_CONNECTION: TelegramConnectionDTO = {
+    provider: "disabled",
+    configured: false,
+    linked: false,
+    username: null,
+    linkedAt: null,
+    pairing: null,
+    miniAppUrl: null,
+    lastError: null
+  };
+  const LOCAL_FAILED_STATUS: NotificationStatusDTO = {
+    ...STATUS,
+    configured: false,
+    enabled: false,
+    pending: 0,
+    sent24h: 0,
+    failed24h: 7,
+    lastSentAt: null,
+    nextAttemptAt: null,
+    lastError: "Unauthorized"
+  };
+
+  it("на привязанном к серверу ПК без локального бота показывает «Уведомления через сервер» и не выводит старую ошибку", () => {
+    const html = renderSettings(
+      poll({ settings: SETTINGS, status: LOCAL_FAILED_STATUS }),
+      poll({ enabled: false }),
+      poll(DISABLED_CONNECTION),
+      poll({ linked: true })
+    );
+    expect(html).toContain("Уведомления через сервер");
+    expect(html).not.toContain("Telegram не настроен");
+    expect(html).not.toContain("Unauthorized");
+    expect(html).not.toContain("Последняя ошибка");
+    expect(html).toContain("Локальная очередь на этом ПК не используется");
+    expect(html).toContain("Мгновенная отправка");
+    expect(html).not.toContain("Следующая попытка");
+    expect(html).not.toContain("Последняя отправка");
+  });
+
+  it("без привязки к серверу и без локального бота оставляет «Telegram не настроен» и очередь", () => {
+    const html = renderSettings(
+      poll({ settings: SETTINGS, status: LOCAL_FAILED_STATUS }),
+      poll({ enabled: false }),
+      poll(DISABLED_CONNECTION),
+      poll({ linked: false })
+    );
+    expect(html).toContain("Telegram не настроен");
+    expect(html).not.toContain("Уведомления через сервер");
+    expect(html).not.toContain("Unauthorized");
+    expect(html).toContain("Следующая попытка");
+    expect(html).toContain("Последняя отправка");
   });
 });

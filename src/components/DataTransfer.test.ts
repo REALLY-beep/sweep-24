@@ -47,7 +47,8 @@ const SAMPLE_FILE: TelegramTransferFile = {
     filter: "deals",
     minPrice: null,
     maxPrice: null,
-    minDiscountPct: null
+    minDiscountPct: null,
+    city: null
   },
   listingStates: []
 };

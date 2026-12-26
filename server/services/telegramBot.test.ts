@@ -10,7 +10,7 @@ import { getNotificationSettings, patchNotificationSettings } from "./notificati
 import { getUserProfile } from "./profiles";
 import { createWatchlist, getWatchlists } from "./queries";
 import type { SecretCipher } from "./telegramConnection";
-import { createTelegramBot, parsePriceInput } from "./telegramBot";
+import { createTelegramBot, parseClockInput, parseDiscountInput, parsePriceInput } from "./telegramBot";
 
 const NOW = 1_800_000_000_000;
 
@@ -32,14 +32,14 @@ function msg(id: number, text: string, userId = 42): Update {
   return { update_id: id, message: { from: { id: userId }, chat: { type: "private", id: userId }, text } };
 }
 
-function cb(id: number, data: string, userId = 42): Update {
+function cb(id: number, data: string, userId = 42, messageId = 10): Update {
   return {
     update_id: id,
     callback_query: {
       id: `cb-${id}`,
       from: { id: userId },
       data,
-      message: { message_id: 10, chat: { type: "private", id: userId } }
+      message: { message_id: messageId, chat: { type: "private", id: userId } }
     }
   };
 }
@@ -64,6 +64,7 @@ async function runUpdates(
 
   const calls: Call[] = [];
   let getUpdatesCount = 0;
+  let sentMessages = 0;
   let resolveIdle!: () => void;
   const idle = new Promise<void>((resolve) => {
     resolveIdle = resolve;
@@ -99,6 +100,13 @@ async function runUpdates(
       if (getUpdatesCount >= 2) resolveIdle();
       return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
     }
+    if (method === "sendMessage") {
+      sentMessages++;
+      return Response.json({
+        ok: true,
+        result: { message_id: 99 + sentMessages, chat: { id: Number(body.chat_id) }, date: 0 }
+      });
+    }
     return new Response(JSON.stringify({ ok: true, result: true }), { status: 200 });
   }) as typeof fetch;
 
@@ -122,7 +130,7 @@ const flatButtons = (markup: unknown): Button[] =>
   (markup as Markup).inline_keyboard.flat();
 
 describe("Telegram-бот: меню и настройки", () => {
-  it("/start присылает главное меню ровно из четырёх кнопок, а «Статус» открывает поиски и пульт", async () => {
+  it("/start присылает главное меню с быстрым доступом ко всем разделам и пульту, а «Статус» открывает поиски и пульт", async () => {
     const { calls } = await runUpdates([msg(1, "/start"), cb(2, "status")]);
 
     // Опрос через long polling: Telegram держит запрос, пока не придёт сообщение.
@@ -140,9 +148,11 @@ describe("Telegram-бот: меню и настройки", () => {
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(sent).toBeDefined();
     const mainButtons = flatButtons(sent!.body.reply_markup);
-    expect(mainButtons.map((b) => b.callback_data)).toEqual(["status", "alerts", "settings", "devices"]);
-    expect(mainButtons[3].text).toBe("💻 Подключенные устройства");
-    expect(mainButtons.every((b) => !b.web_app)).toBe(true);
+    expect(mainButtons.map((b) => b.callback_data)).toEqual([
+      "status", "alerts", "searches", "favorites", "settings", "devices", undefined
+    ]);
+    expect(mainButtons.find((b) => b.callback_data === "devices")?.text).toBe("💻 Подключенные устройства");
+    expect(mainButtons.find((b) => b.web_app?.url === "https://example.test/")?.text).toBe("🚀 Открыть пульт");
 
     const editedCall = calls.find((c) => c.method === "editMessageText");
     expect(editedCall).toBeDefined();
@@ -154,6 +164,9 @@ describe("Telegram-бот: меню и настройки", () => {
     const statusButtons = flatButtons(editedCall!.body.reply_markup);
     expect(statusButtons.some((b) => b.callback_data === "searches")).toBe(true);
     expect(statusButtons.some((b) => b.web_app?.url === "https://example.test/")).toBe(true);
+    expect(statusButtons.map((b) => b.callback_data)).toEqual(
+      expect.arrayContaining(["status", "menu", undefined])
+    );
   });
 
   it("на любое обычное или неизвестное сообщение подсказывает написать /start", async () => {
@@ -162,7 +175,7 @@ describe("Telegram-бот: меню и настройки", () => {
     expect(sent).toHaveLength(2);
     for (const message of sent) {
       expect(String(message.body.text)).toContain("/start");
-      expect(flatButtons(message.body.reply_markup)).toHaveLength(4);
+      expect(flatButtons(message.body.reply_markup)).toHaveLength(7);
     }
   });
 
@@ -177,7 +190,7 @@ describe("Telegram-бот: меню и настройки", () => {
       }
     });
     const friend = calls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 43);
-    expect(flatButtons(friend[0].body.reply_markup)).toHaveLength(4);
+    expect(flatButtons(friend[0].body.reply_markup)).toHaveLength(7);
     expect(String(friend[1].body.text)).toContain("playstation 5");
     expect(String(friend[1].body.text)).not.toContain("ноутбук");
     expect(getUserProfile(db, "43")).toMatchObject({ chatId: "43", username: "friend", firstName: "Друг" });
@@ -233,9 +246,10 @@ describe("Telegram-бот: меню и настройки", () => {
 
     const settingsButtons = flatButtons(edits[0].body.reply_markup).map((b) => b.callback_data);
     expect(settingsButtons).toEqual(
-      expect.arrayContaining(["notify_filter", "price", "pause", "export", "import", "menu"])
+      expect.arrayContaining(["notify_filter", "city", "price", "pause", "export", "import", "menu"])
     );
     expect(String(edits[0].body.text)).toContain("Какие: все");
+    expect(String(edits[0].body.text)).toContain("Город: все города");
     expect(String(edits[0].body.text)).toContain("Цена: без ограничений");
 
     const filterButtons = flatButtons(edits[1].body.reply_markup).map((b) => b.callback_data);
@@ -252,15 +266,199 @@ describe("Telegram-бот: меню и настройки", () => {
     expect(priceButtons).toEqual(expect.arrayContaining(["price:min", "price:max", "price:reset", "settings"]));
   });
 
-  it("команда /settings присылает настройки с кнопками фильтра, цены, паузы, экспорта и импорта", async () => {
+  it("команда /settings присылает настройки с кнопками фильтра, города, цены, паузы, экспорта и импорта", async () => {
     const { calls } = await runUpdates([msg(1, "/settings")]);
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(sent).toBeDefined();
     expect(String(sent!.body.text)).toContain("Уведомления: вкл");
+    expect(String(sent!.body.text)).toContain("Город: все города");
     const buttons = flatButtons(sent!.body.reply_markup).map((b) => b.callback_data);
     expect(buttons).toEqual(
-      expect.arrayContaining(["notify_filter", "price", "pause", "export", "import", "menu"])
+      expect.arrayContaining(["notify_filter", "city", "price", "pause", "export", "import", "menu"])
     );
+    const cityButton = flatButtons(sent!.body.reply_markup).find((b) => b.callback_data === "city");
+    expect(cityButton?.text).toBe("🏙 Город: все");
+  });
+
+  it("экран настроек показывает все правила уведомлений и сгруппированные кнопки", async () => {
+    const { calls } = await runUpdates([msg(1, "/settings")]);
+    const sent = calls.find((c) => c.method === "sendMessage");
+    const text = String(sent!.body.text);
+    expect(text).toContain("⚙️ Настройки");
+    expect(text).toContain("доставка: сразу");
+    expect(text).toContain("Скидка: без порога");
+    expect(text).toContain("Тихие часы: выкл · 23:00–08:00");
+
+    const buttons = flatButtons(sent!.body.reply_markup);
+    expect(buttons.map((b) => b.callback_data)).toEqual([
+      "pause", "delivery", "notify_filter", "city", "price", "discount", "quiet",
+      "fast_mode", "devices", "export", "import", "settings", "menu"
+    ]);
+    expect(buttons.find((b) => b.callback_data === "pause")?.text).toBe("⏸ Приостановить уведомления");
+    expect(buttons.find((b) => b.callback_data === "delivery")?.text).toBe("📨 Доставка: сразу");
+    expect(buttons.find((b) => b.callback_data === "discount")?.text).toBe("📉 Скидка: без порога");
+    expect(buttons.find((b) => b.callback_data === "quiet")?.text).toBe("🌙 Тихие часы: выкл");
+  });
+
+  it("поиски, избранное и устройства открываются сразу из меню и имеют единую навигацию", async () => {
+    const { calls } = await runUpdates([cb(1, "searches"), cb(2, "favorites"), cb(3, "devices")], {
+      setup: (db) => createWatchlist(db, "iphone 13", 1)
+    });
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(3);
+    expect(String(edits[0].body.text)).toContain("🔎 Мои поиски");
+    expect(String(edits[0].body.text)).toContain("iphone 13");
+    expect(flatButtons(edits[0].body.reply_markup).map((b) => b.callback_data)).toEqual(["searches", "menu"]);
+    expect(String(edits[1].body.text)).toContain("⭐ Избранное");
+    expect(flatButtons(edits[1].body.reply_markup).map((b) => b.callback_data)).toEqual(["alerts", "favorites", "menu"]);
+    expect(flatButtons(edits[2].body.reply_markup).map((b) => b.callback_data)).toEqual(["pair_new", "devices", "menu"]);
+  });
+
+  it("режим доставки переключается между «сразу» и дайджестом, интервал вводится сообщением", async () => {
+    const digest = await runUpdates([
+      cb(1, "delivery"),
+      cb(2, "delivery:digest"),
+      cb(3, "delivery:interval"),
+      msg(4, "5"),
+      msg(5, "45 мин")
+    ]);
+    expect(getNotificationSettings(digest.db)).toMatchObject({ mode: "digest", digestMinutes: 45 });
+    expect(getMeta(digest.db, K.input)).toBeNull();
+
+    const edits = digest.calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(3);
+    expect(String(edits[0].body.text)).toContain("Сейчас: сразу");
+    expect(JSON.stringify(edits[0].body.reply_markup)).toContain("✓ Сразу");
+    expect(String(edits[1].body.text)).toContain("Сейчас: дайджест раз в 60 мин");
+    expect(JSON.stringify(edits[1].body.reply_markup)).toContain("✓ Дайджест");
+    expect(String(edits[2].body.text)).toContain("Интервал дайджеста");
+    expect(flatButtons(edits[2].body.reply_markup).map((b) => b.callback_data)).toEqual(["delivery"]);
+
+    const replies = digest.calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(replies).toHaveLength(2);
+    expect(replies[0]).toContain("Интервал должен быть целым числом минут");
+    expect(replies[1]).toContain("Интервал дайджеста: 45 мин");
+    expect(replies[1]).toContain("Сейчас: дайджест раз в 45 мин");
+    expect(digest.calls.filter((c) => c.method === "answerCallbackQuery").map((c) => String(c.body.text)))
+      .toContain("Дайджест");
+
+    const instant = await runUpdates([cb(1, "delivery:instant")], {
+      setup: (db) => patchNotificationSettings(db, { mode: "digest" })
+    });
+    expect(getNotificationSettings(instant.db).mode).toBe("instant");
+    const instantEdit = instant.calls.find((c) => c.method === "editMessageText");
+    expect(String(instantEdit!.body.text)).toContain("Сейчас: сразу");
+  });
+
+  it("порог скидки вводится числом или процентами, сбрасывается кнопкой и командой в сообщении", async () => {
+    const picked = await runUpdates([
+      cb(1, "discount"),
+      cb(2, "discount:set"),
+      msg(3, "abc"),
+      msg(4, "12,5%")
+    ]);
+    expect(getNotificationSettings(picked.db).minDiscountPct).toBe(12.5);
+    expect(getMeta(picked.db, K.input)).toBeNull();
+
+    const replies = picked.calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(replies).toHaveLength(2);
+    expect(replies[0]).toContain("Не понял скидку");
+    expect(replies[1]).toContain("Порог скидки: от 12,5%");
+    expect(replies[1]).toContain("Сейчас: от 12,5%");
+
+    const reset = await runUpdates([cb(1, "discount:reset")], {
+      setup: (db) => patchNotificationSettings(db, { minDiscountPct: 15 })
+    });
+    expect(getNotificationSettings(reset.db).minDiscountPct).toBeNull();
+    const resetEdit = reset.calls.find((c) => c.method === "editMessageText");
+    expect(String(resetEdit!.body.text)).toContain("Сейчас: без порога");
+  });
+
+  it("тихие часы включаются кнопкой, время начала и конца вводится с проверкой", async () => {
+    const { db, calls } = await runUpdates([
+      cb(1, "quiet"),
+      cb(2, "quiet:toggle"),
+      cb(3, "quiet:start"),
+      msg(4, "9:15"),
+      cb(5, "quiet:end"),
+      msg(6, "09:15"),
+      msg(7, "7:00")
+    ]);
+    expect(getNotificationSettings(db).quietHours).toEqual({ enabled: true, start: "09:15", end: "07:00" });
+    expect(getMeta(db, K.input)).toBeNull();
+
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(4);
+    expect(String(edits[0].body.text)).toContain("Сейчас: выкл · 23:00–08:00");
+    expect(String(edits[1].body.text)).toContain("Тихие часы включены");
+    expect(String(edits[1].body.text)).toContain("Сейчас: вкл · 23:00–08:00");
+    expect(String(edits[2].body.text)).toContain("время начала");
+    expect(String(edits[3].body.text)).toContain("время окончания");
+
+    const replies = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(replies).toHaveLength(3);
+    expect(replies[0]).toContain("Начало тихих часов: 09:15");
+    expect(replies[1]).toContain("Начало и конец тихих часов не должны совпадать");
+    expect(replies[2]).toContain("Конец тихих часов: 07:00");
+    expect(replies[2]).toContain("Сейчас: вкл · 09:15–07:00");
+
+    const off = await runUpdates([cb(1, "quiet:toggle")], {
+      setup: (d) => patchNotificationSettings(d, { quietHours: { enabled: true, start: "22:00", end: "07:00" } })
+    });
+    expect(getNotificationSettings(off.db).quietHours.enabled).toBe(false);
+  });
+
+  it("экран города показывает все города, сохраняет выбор по slug и сбрасывает на «Все города»", async () => {
+    const picked = await runUpdates([cb(1, "city"), cb(2, "city:almaty")]);
+    const pickEdits = picked.calls.filter((c) => c.method === "editMessageText");
+    expect(pickEdits).toHaveLength(2);
+
+    const screenButtons = flatButtons(pickEdits[0].body.reply_markup);
+    const screenData = screenButtons.map((b) => b.callback_data);
+    expect(screenData).toContain("city:all");
+    expect(screenData).toContain("city:almaty");
+    expect(screenData).toContain("city:astana");
+    expect(screenData).toContain("city:semey");
+    expect(String(pickEdits[0].body.text)).toContain("Город для уведомлений");
+    expect(String(pickEdits[0].body.text)).toContain("Сейчас: все города");
+    expect(screenButtons.find((b) => b.callback_data === "city:all")?.text).toBe("✓ Все города");
+
+    expect(getNotificationSettings(picked.db).city).toBe("Алматы");
+    const afterPick = picked.calls.find(
+      (c) => c.method === "answerCallbackQuery" && String(c.body.text).includes("Алматы")
+    );
+    expect(afterPick?.body.text).toBe("Город: Алматы");
+    expect(String(pickEdits[1].body.text)).toContain("Сейчас: Алматы");
+    expect(flatButtons(pickEdits[1].body.reply_markup).find((b) => b.callback_data === "city:almaty")?.text).toBe(
+      "✓ Алматы"
+    );
+    expect(flatButtons(pickEdits[1].body.reply_markup).find((b) => b.callback_data === "city:all")?.text).toBe(
+      "Все города"
+    );
+
+    const reset = await runUpdates([cb(1, "city"), cb(2, "city:all")], {
+      setup: (d) => patchNotificationSettings(d, { city: "Алматы" })
+    });
+    const resetEdits = reset.calls.filter((c) => c.method === "editMessageText");
+    expect(getNotificationSettings(reset.db).city).toBeNull();
+    const afterReset = reset.calls.find(
+      (c) => c.method === "answerCallbackQuery" && c.body.text === "Все города"
+    );
+    expect(afterReset).toBeDefined();
+    expect(String(resetEdits[1].body.text)).toContain("Сейчас: все города");
+    expect(flatButtons(resetEdits[1].body.reply_markup).find((b) => b.callback_data === "city:all")?.text).toBe(
+      "✓ Все города"
+    );
+  });
+
+  it("неизвестный город в callback не меняет настройки и не роняет бота", async () => {
+    const { db, calls } = await runUpdates([cb(1, "city:unknown"), cb(2, "settings")], {
+      setup: (d) => patchNotificationSettings(d, { city: "Астана" })
+    });
+    expect(getNotificationSettings(db).city).toBe("Астана");
+    const answer = calls.find((c) => c.method === "answerCallbackQuery" && c.body.text === "Город не найден");
+    expect(answer).toBeDefined();
+    expect(calls.some((c) => c.method === "editMessageText" && String(c.body.text).includes("Город: Астана"))).toBe(true);
   });
 
   it("выбор «только выгодные» сохраняется, а «все» возвращает показ всех лотов", async () => {
@@ -344,6 +542,62 @@ describe("Telegram-бот: меню и настройки", () => {
     const replies = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
     expect(replies.some((t) => t.includes("Минимальная цена:"))).toBe(false);
     expect(replies.some((t) => t.includes("активных поисков"))).toBe(true);
+  });
+
+  it("не копит дубликаты меню: новая команда удаляет предыдущий экран бота", async () => {
+    const { db, calls } = await runUpdates([msg(1, "/start"), msg(2, "/settings"), msg(3, "/status")]);
+    const sent = calls.filter((c) => c.method === "sendMessage");
+    expect(sent).toHaveLength(3);
+    const deleted = calls.filter((c) => c.method === "deleteMessage");
+    expect(deleted.map((c) => c.body)).toEqual([
+      { chat_id: 42, message_id: 100 },
+      { chat_id: 42, message_id: 101 }
+    ]);
+    expect(JSON.parse(getMeta(db, K.screen) ?? "[]")).toEqual([102]);
+  });
+
+  it("ввод настройки заменяет подсказку и ошибочный ответ одним актуальным экраном", async () => {
+    const { db, calls } = await runUpdates([cb(1, "discount:set"), msg(2, "abc"), msg(3, "15")], {
+      setup: (db) => setMeta(db, K.screen, JSON.stringify([10]))
+    });
+    const replies = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(replies).toHaveLength(2);
+    expect(replies[0]).toContain("Не понял скидку");
+    expect(replies[1]).toContain("Порог скидки: от 15%");
+    const deleted = calls.filter((c) => c.method === "deleteMessage").map((c) => c.body);
+    // Первый ответ удаляет подсказку (10), второй — текст ошибки (100).
+    expect(deleted).toEqual([
+      { chat_id: 42, message_id: 10 },
+      { chat_id: 42, message_id: 100 }
+    ]);
+    expect(JSON.parse(getMeta(db, K.screen) ?? "[]")).toEqual([101]);
+  });
+
+  it("нажатие на устаревшее меню удаляет более свежий экран, а экраны разных пользователей не трогает", async () => {
+    const { calls } = await runUpdates([
+      cb(1, "menu", 42, 10),
+      cb(2, "menu", 43, 20)
+    ], {
+      setup: (db) => {
+        setMeta(db, K.screen, JSON.stringify([77]));
+        setMeta(db, `${K.screen}:43`, JSON.stringify([88]));
+      }
+    });
+    const deleted = calls.filter((c) => c.method === "deleteMessage").map((c) => c.body);
+    expect(deleted).toEqual([
+      { chat_id: 42, message_id: 77 },
+      { chat_id: 43, message_id: 88 }
+    ]);
+  });
+
+  it("нажатие на старое сообщение заменяет отслеживаемый экран и убирает прежний", async () => {
+    const { db, calls } = await runUpdates([cb(1, "menu")], {
+      setup: (db) => setMeta(db, K.screen, JSON.stringify([77]))
+    });
+    expect(calls.filter((c) => c.method === "deleteMessage").map((c) => c.body)).toEqual([
+      { chat_id: 42, message_id: 77 }
+    ]);
+    expect(JSON.parse(getMeta(db, K.screen) ?? "[]")).toEqual([10]);
   });
 });
 
@@ -462,7 +716,7 @@ describe("Telegram-бот: устройства и привязка пульта
     expect(String(deviceEdit!.body.text)).toContain("💻 Подключенные устройства");
     expect(String(deviceEdit!.body.text)).toContain("Пока нет привязанных устройств.");
     const editButtons = flatButtons(deviceEdit!.body.reply_markup);
-    expect(editButtons.map((b) => b.callback_data)).toEqual(["devices", "settings", "pair_new", "menu"]);
+    expect(editButtons.map((b) => b.callback_data)).toEqual(["pair_new", "devices", "menu"]);
     expect(editButtons.find((b) => b.callback_data === "pair_new")?.text).toBe("➕ Подключить устройство");
 
     const devicesReply = calls.find(
@@ -472,9 +726,8 @@ describe("Telegram-бот: устройства и привязка пульта
     expect(String(devicesReply!.body.text)).toContain("Пока нет привязанных устройств.");
     expect(String(devicesReply!.body.text)).toContain("➕ Подключить устройство");
     expect(flatButtons(devicesReply!.body.reply_markup).map((b) => b.callback_data)).toEqual([
-      "devices",
-      "settings",
       "pair_new",
+      "devices",
       "menu"
     ]);
   });
@@ -702,5 +955,32 @@ describe("parsePriceInput", () => {
     expect(parsePriceInput("-100").kind).toBe("error");
     expect(parsePriceInput("100.5").kind).toBe("error");
     expect(parsePriceInput("1 000 000 000 001").kind).toBe("error");
+  });
+});
+
+describe("parseDiscountInput и parseClockInput", () => {
+  it("разбирает порог скидки: число, проценты, сброс и отмену", () => {
+    expect(parseDiscountInput("10")).toEqual({ kind: "value", value: 10 });
+    expect(parseDiscountInput("12,5%")).toEqual({ kind: "value", value: 12.5 });
+    expect(parseDiscountInput(" 7.5 % ")).toEqual({ kind: "value", value: 7.5 });
+    expect(parseDiscountInput("0")).toEqual({ kind: "value", value: 0 });
+    expect(parseDiscountInput("-")).toEqual({ kind: "reset" });
+    expect(parseDiscountInput("сброс")).toEqual({ kind: "reset" });
+    expect(parseDiscountInput("без порога")).toEqual({ kind: "reset" });
+    expect(parseDiscountInput("отмена")).toEqual({ kind: "cancel" });
+    expect(parseDiscountInput("abc").kind).toBe("error");
+    expect(parseDiscountInput("").kind).toBe("error");
+    expect(parseDiscountInput("101").kind).toBe("error");
+    expect(parseDiscountInput("-101").kind).toBe("error");
+  });
+
+  it("разбирает время тихих часов в формате ЧЧ:ММ", () => {
+    expect(parseClockInput("23:00")).toEqual({ kind: "value", value: "23:00" });
+    expect(parseClockInput("9:05")).toEqual({ kind: "value", value: "09:05" });
+    expect(parseClockInput("00:00")).toEqual({ kind: "value", value: "00:00" });
+    expect(parseClockInput("отмена")).toEqual({ kind: "cancel" });
+    expect(parseClockInput("24:00").kind).toBe("error");
+    expect(parseClockInput("12:60").kind).toBe("error");
+    expect(parseClockInput("вечер").kind).toBe("error");
   });
 });

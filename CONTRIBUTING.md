@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # offline Vitest suite (590 tests in 46 files on Windows); report the totals from your run
+npm test           # offline Vitest suite (604 tests in 46 files on Windows); report the totals from your run
 npm run typecheck
 npm run build
 ```

@@ -6,6 +6,7 @@ import {
   nextQuietEnd,
   notificationPriority,
   parseNotificationSettings,
+  passesCity,
   passesDiscountThreshold,
   passesNotificationFilter,
   passesPriceRange
@@ -23,6 +24,7 @@ describe("настройки уведомлений: валидация и пр�
     expect(s.minPrice).toBeNull();
     expect(s.maxPrice).toBeNull();
     expect(s.minDiscountPct).toBeNull();
+    expect(s.city).toBeNull();
     // Возвращённый объект не разделяет вложенный quietHours с константой
     s.quietHours.start = "01:00";
     expect(DEFAULT_NOTIFICATION_SETTINGS.quietHours.start).toBe("23:00");
@@ -98,6 +100,63 @@ describe("настройки уведомлений: валидация и пр�
     });
     expect(parseNotificationSettings({ mode: "nope" })).toEqual(DEFAULT_NOTIFICATION_SETTINGS);
     expect(parseNotificationSettings("garbage")).toEqual(DEFAULT_NOTIFICATION_SETTINGS);
+  });
+
+  it("старые настройки без city читаются как «все города», а город принимает только справочник", () => {
+    const legacy = parseNotificationSettings({
+      enabled: false,
+      mode: "digest",
+      digestMinutes: 30,
+      quietHours: { enabled: false, start: "23:00", end: "08:00" },
+      filter: "deals",
+      minPrice: null,
+      maxPrice: null,
+      minDiscountPct: null
+    });
+    expect(legacy.city).toBeNull();
+    expect(legacy.enabled).toBe(false);
+
+    const base = parseNotificationSettings(null);
+    const almaty = mergeNotificationSettings(base, { city: "Алматы" });
+    expect(almaty.ok).toBe(true);
+    if (almaty.ok) expect(almaty.settings.city).toBe("Алматы");
+
+    const lower = mergeNotificationSettings(base, { city: "алматы" });
+    expect(lower.ok).toBe(true);
+    if (lower.ok) expect(lower.settings.city).toBe("Алматы");
+
+    const alias = mergeNotificationSettings(base, { city: "Алма-Ата" });
+    expect(alias.ok).toBe(true);
+    if (alias.ok) expect(alias.settings.city).toBe("Алматы");
+
+    const slug = mergeNotificationSettings(base, { city: "ust-kamenogorsk" });
+    expect(slug.ok).toBe(true);
+    if (slug.ok) expect(slug.settings.city).toBe("Усть-Каменогорск");
+
+    const reset = mergeNotificationSettings(almaty.ok ? almaty.settings : base, { city: null });
+    expect(reset.ok).toBe(true);
+    if (reset.ok) expect(reset.settings.city).toBeNull();
+
+    for (const bad of ["", "   ", "Неизвестный город", 42, {}, true]) {
+      const res = mergeNotificationSettings(base, { city: bad });
+      expect(res.ok, JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("passesCity сравнивает с учётом алиасов и пропускает все города при null", () => {
+    expect(passesCity("Алматы", null)).toBe(true);
+    expect(passesCity("Астана", null)).toBe(true);
+    expect(passesCity(null, null)).toBe(true);
+    expect(passesCity("Алматы", "")).toBe(true);
+
+    expect(passesCity("Алматы", "Алматы")).toBe(true);
+    expect(passesCity("Алма-Ата", "Алматы")).toBe(true);
+    expect(passesCity("Алматы", "алматы")).toBe(true);
+    expect(passesCity("Астана", "Алматы")).toBe(false);
+    expect(passesCity("", "Алматы")).toBe(false);
+    expect(passesCity(null, "Алматы")).toBe(false);
+    expect(passesCity("Казахстан", "Алматы")).toBe(false);
+    expect(passesCity("Казахстан", null)).toBe(true);
   });
 
   it("тихие часы через полночь и внутри дня", () => {

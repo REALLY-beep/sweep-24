@@ -118,8 +118,8 @@ export function mergeUserIntoDefaultProfile(db: Db, telegramUserId: string): voi
   const update = db.prepare("UPDATE listings SET favorite = ?, status = ?, state_updated_at = ? WHERE id = ?");
   for (const state of states) update.run(state.favorite, state.status, state.updatedAt, state.listingId);
   db.prepare("DELETE FROM user_listing_states WHERE user_id = ?").run(telegramUserId);
-  db.prepare("DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?)").run(
-    `${K.preview}:${telegramUserId}`, `${K.input}:${telegramUserId}`,
+  db.prepare("DELETE FROM meta WHERE key IN (?, ?, ?, ?, ?, ?)").run(
+    `${K.preview}:${telegramUserId}`, `${K.input}:${telegramUserId}`, `${K.screen}:${telegramUserId}`,
     `${NOTIFICATION_SETTINGS_META_KEY}:${telegramUserId}`, `${NOTIFICATION_LAST_DIGEST_META_KEY}:${telegramUserId}`,
     `${NOTIFICATION_SETTINGS_UPDATED_META_KEY}:${telegramUserId}`
   );

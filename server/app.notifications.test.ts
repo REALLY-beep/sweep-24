@@ -51,7 +51,8 @@ describe("API уведомлений", () => {
       filter: "all",
       minPrice: null,
       maxPrice: null,
-      minDiscountPct: null
+      minDiscountPct: null,
+      city: null
     });
     expect(body.status).toMatchObject({
       configured: false,
@@ -86,6 +87,10 @@ describe("API уведомлений", () => {
       { minPrice: 1_000_000_000_001 },
       { minPrice: 300, maxPrice: 100 },
       { maxPrice: "100" },
+      { city: "Неизвестный город" },
+      { city: "" },
+      { city: "   " },
+      { city: 123 },
       { quietHours: "23:00" },
       { quietHours: { enabled: "yes" } },
       { quietHours: { start: "25:00" } },
@@ -109,7 +114,8 @@ describe("API уведомлений", () => {
         filter: "deals",
         minPrice: 100_000,
         maxPrice: 200_000,
-        minDiscountPct: 15
+        minDiscountPct: 15,
+        city: "Алма-Ата"
       }
     });
     expect(ok.statusCode).toBe(200);
@@ -122,7 +128,8 @@ describe("API уведомлений", () => {
       filter: "deals",
       minPrice: 100_000,
       maxPrice: 200_000,
-      minDiscountPct: 15
+      minDiscountPct: 15,
+      city: "Алматы"
     });
     expect(state.status.mode).toBe("digest");
 
@@ -132,6 +139,11 @@ describe("API уведомлений", () => {
     const reset = await app.inject({ method: "PATCH", url: "/api/notifications/settings", payload: { minDiscountPct: null } });
     expect(reset.statusCode).toBe(200);
     expect((reset.json() as NotificationStateDTO).settings.minDiscountPct).toBeNull();
+    expect((reset.json() as NotificationStateDTO).settings.city).toBe("Алматы");
+
+    const resetCity = await app.inject({ method: "PATCH", url: "/api/notifications/settings", payload: { city: null } });
+    expect(resetCity.statusCode).toBe(200);
+    expect((resetCity.json() as NotificationStateDTO).settings.city).toBeNull();
 
     const resetPrices = await app.inject({
       method: "PATCH",

@@ -10,6 +10,7 @@ import {
   mergeNotificationSettings,
   notificationPriority,
   parseNotificationSettings,
+  passesCity,
   passesDiscountThreshold,
   passesNotificationFilter,
   passesPriceRange,
@@ -139,27 +140,33 @@ export function getNotificationStatus(
   const settings = getNotificationSettings(db, scope);
   const count = (sql: string, ...args: (string | number)[]): number =>
     Number((db.prepare(sql).get(...args) as { n: number }).n);
+  const configured = !!resolveTelegramTarget(db, mode, secretCipher, scope);
+  // Очередь и её ошибки относятся только к локально настроенному каналу:
+  // после отключения или удаления бота старые failed-записи не должны висеть в статусе.
   const pending = count("SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'pending'", scope);
   const sent24h = count(
     "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'sent' AND sent_at >= ?",
     scope,
     now - DAY
   );
-  const failed24h = count(
-    "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'failed' AND created_at >= ?",
-    scope,
-    now - DAY
-  );
+  const failed24h = configured
+    ? count(
+        "SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND status = 'failed' AND created_at >= ?",
+        scope,
+        now - DAY
+      )
+    : 0;
   const lastSent = db
     .prepare("SELECT MAX(sent_at) AS value FROM notifications WHERE user_id = ? AND status = 'sent'")
     .get(scope) as { value: number | null };
   const nextAttempt = db
     .prepare("SELECT MIN(next_attempt_at) AS value FROM notifications WHERE user_id = ? AND status = 'pending'")
     .get(scope) as { value: number | null };
-  const lastError = db
-    .prepare("SELECT error FROM notifications WHERE user_id = ? AND error IS NOT NULL ORDER BY id DESC LIMIT 1")
-    .get(scope) as { error: string } | undefined;
-  const configured = !!resolveTelegramTarget(db, mode, secretCipher, scope);
+  const lastError = configured
+    ? (db
+        .prepare("SELECT error FROM notifications WHERE user_id = ? AND error IS NOT NULL ORDER BY id DESC LIMIT 1")
+        .get(scope) as { error: string } | undefined)
+    : undefined;
   return {
     configured,
     enabled: settings.enabled && configured,
@@ -211,7 +218,7 @@ interface QualifiedListingNotification {
 
 /**
  * Общая проверка права пользователя на внешнее уведомление по лоту:
- * включённый канал, Telegram-получатель, глобальные порог/фильтр/диапазон цены,
+ * включённый канал, Telegram-получатель, глобальные порог/фильтр/диапазон цены/город,
  * а также активные правила конкретных поисков (notify и личный порог скидки).
  */
 function qualifyListingNotification(
@@ -230,6 +237,7 @@ function qualifyListingNotification(
   if (!passesDiscountThreshold(listing.discountPct, settings.minDiscountPct, listing.verdict)) return null;
   if (!passesNotificationFilter(listing.verdict, settings.filter)) return null;
   if (!passesPriceRange(listing.price, settings.minPrice, settings.maxPrice)) return null;
+  if (!passesCity(listing.city, settings.city)) return null;
 
   const placeholders = watchlistIds.map(() => "?").join(",");
   const rules = db

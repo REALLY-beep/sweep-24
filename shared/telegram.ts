@@ -14,7 +14,7 @@ export const TELEGRAM_META = {
   username: "telegram.username", owner: "telegram.owner_user_id", chat: "telegram.chat_id",
   hash: "telegram.link_hash", expires: "telegram.link_expires_at", linked: "telegram.linked_at",
   mini: "telegram.mini_app_url", offset: "telegram.offset:", error: "telegram.last_error",
-  preview: "telegram.import_preview", input: "telegram.bot_input"
+  preview: "telegram.import_preview", input: "telegram.bot_input", screen: "telegram.screen_message"
 } as const;
 
 export interface TelegramPairingDTO {

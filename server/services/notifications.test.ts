@@ -435,7 +435,8 @@ describe("настройки и статус уведомлений", () => {
       filter: "deals",
       minPrice: 100_000,
       maxPrice: 250_000,
-      minDiscountPct: 12.5
+      minDiscountPct: 12.5,
+      city: null
     });
     const badRange = patchNotificationSettings(db, { minPrice: 300_000 });
     expect(badRange.ok).toBe(false);
@@ -477,6 +478,26 @@ describe("настройки и статус уведомлений", () => {
     const state = getNotificationState(db, "olx", night);
     expect(state.settings.enabled).toBe(false);
     expect(state.status.pending).toBe(1);
+    db.close();
+  });
+
+  it("не показывает старые ошибки и failed-счётчик, когда локальный Telegram-канал не настроен", () => {
+    const db = openDb(":memory:");
+    db.prepare(
+      "INSERT INTO notifications (dedupe_key, listing_id, status, next_attempt_at, created_at, text, digest_line, error) VALUES (?, ?, 'failed', ?, ?, ?, ?, ?)"
+    ).run("stale-unauthorized", "lot-1", NOW, NOW, "text", "line", "Unauthorized");
+    expect(getNotificationStatus(db, "olx", NOW)).toMatchObject({
+      configured: false,
+      failed24h: 0,
+      lastError: null
+    });
+    // При настроенном канале та же запись очереди снова видна в статусе.
+    setTelegramEnv();
+    expect(getNotificationStatus(db, "olx", NOW)).toMatchObject({
+      configured: true,
+      failed24h: 1,
+      lastError: "Unauthorized"
+    });
     db.close();
   });
 });
@@ -573,6 +594,59 @@ describe("постановка в очередь", () => {
 
     patchNotificationSettings(db, { filter: "all", minPrice: null, maxPrice: null });
     expect(enqueueListingNotification(db, snapshot("p-fair-2", { verdict: "fair", price: 1 }), [w], NOW)).toBe(true);
+  });
+
+  it("фильтрует уведомления по выбранному городу, понимает алиасы и сбрасывается в «все города»", () => {
+    setTelegramEnv();
+    const w = insertWatchlist(db);
+    const applied = patchNotificationSettings(db, { city: "алма-ата" });
+    expect(applied.ok).toBe(true);
+    expect(getNotificationSettings(db).city).toBe("Алматы");
+
+    expect(enqueueListingNotification(db, snapshot("city-astana", { city: "Астана" }), [w], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("city-unknown", { city: "Казахстан" }), [w], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("city-empty", { city: "" }), [w], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("city-almaty", { city: "Алматы" }), [w], NOW)).toBe(true);
+    expect(enqueueListingNotification(db, snapshot("city-alias", { city: "Алма-Ата" }), [w], NOW)).toBe(true);
+
+    patchNotificationSettings(db, { city: "Астана" });
+    expect(getNotificationSettings(db).city).toBe("Астана");
+    expect(enqueueListingNotification(db, snapshot("city-almaty-2", { city: "Алматы" }), [w], NOW)).toBe(false);
+    expect(enqueueListingNotification(db, snapshot("city-astana-2", { city: "Астана" }), [w], NOW)).toBe(true);
+
+    patchNotificationSettings(db, { city: null });
+    expect(getNotificationSettings(db).city).toBeNull();
+    expect(enqueueListingNotification(db, snapshot("city-any", { city: "Шымкент" }), [w], NOW)).toBe(true);
+    expect(enqueueListingNotification(db, snapshot("city-any-empty", { city: "" }), [w], NOW)).toBe(true);
+
+    const bad = patchNotificationSettings(db, { city: "Неизвестный" });
+    expect(bad.ok).toBe(false);
+    expect(getNotificationSettings(db).city).toBeNull();
+  });
+
+  it("город уведомлений у каждого пользователя свой", () => {
+    setMeta(db, TELEGRAM_META.provider, "personal");
+    setMeta(db, TELEGRAM_META.token, "fixture");
+    setMeta(db, TELEGRAM_META.owner, "101");
+    setMeta(db, TELEGRAM_META.chat, "101");
+    registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
+    ensureUserProfile(db, "202", { chatId: 202 }, NOW);
+    const owner = createWatchlist(db, "iphone 13 pro", NOW);
+    const friend = createWatchlist(db, "iphone 13 pro", NOW, {}, "202");
+    if (!owner.ok || !friend.ok) throw new Error("Не создались тестовые поиски");
+    patchNotificationSettings(db, { city: "Алматы" }, undefined, NOW);
+    patchNotificationSettings(db, { city: "Астана" }, "202", NOW);
+
+    expect(enqueueListingNotification(db, snapshot("u-city-almaty", { city: "Алматы" }), [owner.data.watchlist.id], NOW)).toBe(true);
+    expect(
+      enqueueListingNotification(db, snapshot("u-city-almaty", { city: "Алматы" }), [friend.data.watchlist.id], NOW, undefined, "202")
+    ).toBe(false);
+    expect(
+      enqueueListingNotification(db, snapshot("u-city-astana", { city: "Астана" }), [owner.data.watchlist.id], NOW)
+    ).toBe(false);
+    expect(
+      enqueueListingNotification(db, snapshot("u-city-astana", { city: "Астана" }), [friend.data.watchlist.id], NOW, undefined, "202")
+    ).toBe(true);
   });
 
   it("matchAndAlert ставит в очередь только с queue: true; in-app алерты создаются всегда", () => {
@@ -726,6 +800,18 @@ describe("снижение цены (price-drop)", () => {
     delete process.env.TELEGRAM_CHAT_ID;
     db.prepare("UPDATE watchlists SET notify = 1, min_discount_pct = NULL WHERE id = ?").run(w);
     expect(tryDrop({ discountPct: 50 })).toBe(0);
+  });
+
+  it("price-drop учитывает выбранный город и снова приходит после сброса на «все города»", () => {
+    setTelegramEnv();
+    const w = insertWatchlist(db);
+    const lotId = insertLot(db, { id: "drop-city", price: 150_000 });
+    addAlert(w, lotId);
+    patchNotificationSettings(db, { city: "Алматы" });
+    expect(notifyPriceDrop(db, snapshot(lotId, { city: "Астана", price: 150_000 }), 200_000, NOW + 1)).toBe(0);
+    expect(notifyPriceDrop(db, snapshot(lotId, { city: "Алма-Ата", price: 150_000 }), 200_000, NOW + 2)).toBe(1);
+    patchNotificationSettings(db, { city: null });
+    expect(notifyPriceDrop(db, snapshot(lotId, { city: "Астана", price: 150_000 }), 200_000, NOW + 3)).toBe(1);
   });
 
   it("в персональном режиме уведомляет только пользователей с алертом на лот и своими настройками", () => {

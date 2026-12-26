@@ -154,6 +154,14 @@ function hasExactKeys(value: unknown, keys: readonly string[]): value is Record<
   return isPlainRecord(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 }
 
+/** Настройки уведомлений: все поля обязательны, кроме нового city (старые снимки без него). */
+function hasNotificationSettingKeys(value: unknown): value is Record<string, unknown> {
+  if (!isPlainRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (!keys.every((key) => (SYNC_NOTIFICATION_SETTING_KEYS as readonly string[]).includes(key))) return false;
+  return SYNC_NOTIFICATION_LEGACY_KEYS.every((key) => Object.hasOwn(value, key));
+}
+
 function isTimestamp(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -180,8 +188,11 @@ export const SYNC_NOTIFICATION_SETTING_KEYS = [
   "filter",
   "minPrice",
   "maxPrice",
-  "minDiscountPct"
+  "minDiscountPct",
+  "city"
 ] as const;
+/** Поля, которые были в настройках до появления выбора города (для старых снимков). */
+const SYNC_NOTIFICATION_LEGACY_KEYS = SYNC_NOTIFICATION_SETTING_KEYS.filter((key) => key !== "city");
 export const SYNC_QUIET_HOURS_KEYS = ["enabled", "start", "end"] as const;
 export const SYNC_STATUSES: readonly ListingStatus[] = ["new", "contacted", "bought", "declined"];
 
@@ -327,7 +338,7 @@ function validateSettings(raw: unknown): SyncValidationResult<SyncNotificationSe
   if (!isTimestamp(raw.updatedAt)) {
     return { ok: false, error: "notificationSettings.updatedAt некорректен" };
   }
-  if (!hasExactKeys(raw.settings, SYNC_NOTIFICATION_SETTING_KEYS)) {
+  if (!hasNotificationSettingKeys(raw.settings)) {
     return { ok: false, error: "notificationSettings.settings: неожиданный набор полей" };
   }
   const settings = raw.settings;

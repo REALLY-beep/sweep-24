@@ -58,7 +58,7 @@ export function getTelegramStatus(db: Db, secretCipher?: SecretCipher, now = Dat
 }
 
 function unlink(db: Db) {
-  clear(db, K.owner, K.chat, K.linked, K.hash, K.expires, K.preview, K.input, K.error);
+  clear(db, K.owner, K.chat, K.linked, K.hash, K.expires, K.preview, K.input, K.screen, K.error);
   db.prepare("UPDATE notifications SET status='skipped', error='подключение отвязано' WHERE status='pending' AND user_id=?")
     .run(DEFAULT_PROFILE_ID);
 }
@@ -66,7 +66,8 @@ function unlink(db: Db) {
 function resetBotContacts(db: Db) {
   db.prepare("UPDATE user_profiles SET chat_id = ''").run();
   db.prepare("UPDATE notifications SET status='skipped', error='бот отключён' WHERE status='pending'").run();
-  db.prepare("DELETE FROM meta WHERE key GLOB ? OR key GLOB ?").run(`${K.preview}:*`, `${K.input}:*`);
+  db.prepare("DELETE FROM meta WHERE key GLOB ? OR key GLOB ? OR key GLOB ?")
+    .run(`${K.preview}:*`, `${K.input}:*`, `${K.screen}:*`);
 }
 
 interface Options {

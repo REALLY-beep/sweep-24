@@ -3,6 +3,7 @@ import { BellRing, Check, Monitor, RefreshCw, Save, TriangleAlert } from "lucide
 import { useOutletContext } from "react-router-dom";
 import { TelegramConnect } from "../../components/TelegramConnect";
 import { DataTransfer } from "../../components/DataTransfer";
+import { CITIES } from "../../../shared/cities";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import {
   NOTIFICATION_LIMITS,
@@ -29,6 +30,7 @@ interface FormState {
   minPrice: string;
   maxPrice: string;
   minDiscountPct: string;
+  city: string;
   quietEnabled: boolean;
   quietStart: string;
   quietEnd: string;
@@ -43,6 +45,7 @@ function toForm(settings: NotificationSettings): FormState {
     minPrice: settings.minPrice == null ? "" : String(settings.minPrice),
     maxPrice: settings.maxPrice == null ? "" : String(settings.maxPrice),
     minDiscountPct: settings.minDiscountPct == null ? "" : String(settings.minDiscountPct),
+    city: settings.city ?? "",
     quietEnabled: settings.quietHours.enabled,
     quietStart: settings.quietHours.start,
     quietEnd: settings.quietHours.end
@@ -107,6 +110,7 @@ export function SettingsView() {
 
   const fastMode = usePolling(api.fastMode, 5000, []);
   const fastEnabled = fastMode.data?.enabled ?? false;
+  const sync = usePolling(api.syncStatus, 12000, []);
   const [fastBusy, setFastBusy] = useState(false);
   const [fastNote, setFastNote] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
@@ -169,6 +173,7 @@ export function SettingsView() {
       minPrice: parseNumericField(form.minPrice),
       maxPrice: parseNumericField(form.maxPrice),
       minDiscountPct: parseNumericField(form.minDiscountPct),
+      city: form.city === "" ? null : form.city,
       quietHours: {
         enabled: form.quietEnabled,
         start: form.quietStart.trim(),
@@ -262,11 +267,17 @@ export function SettingsView() {
     }
   };
 
+  const syncLinked = Boolean(sync.data?.linked);
+  // Локальный Telegram на ПК не настроен, но пульт привязан к серверу синхронизации:
+  // уведомления отправляет сервер (телефон), а старая локальная очередь не используется.
+  const serverChannel = Boolean(connection && !connection.configured && syncLinked);
   const activeChannel = Boolean(connection?.configured && connection.linked && status?.enabled);
   const channelLabel = !status || !connection
     ? "—"
     : !connection.configured
-      ? "Telegram не настроен"
+      ? serverChannel
+        ? "Уведомления через сервер"
+        : "Telegram не настроен"
       : !connection.linked
         ? "Ожидает входа"
       : !status.enabled
@@ -274,7 +285,11 @@ export function SettingsView() {
         : status.quietNow
           ? "Тихие часы — очередь ждёт"
           : "Канал активен";
-  const channelTone: "ink" | "red" | "dim" = activeChannel ? (status && status.failed24h > 0 ? "red" : "ink") : "dim";
+  const channelTone: "ink" | "red" | "dim" = serverChannel
+    ? "ink"
+    : activeChannel
+      ? (status && status.failed24h > 0 ? "red" : "ink")
+      : "dim";
 
   const fastPanel = (
     <section className="panel setpanel" aria-labelledby="set-fast-title">
@@ -404,7 +419,9 @@ export function SettingsView() {
               <div className="setstatus" role="status">
                 <Led tone={channelTone} pulse={activeChannel && !status?.quietNow} />
                 <span className="setstatus__text">{channelLabel}</span>
-                {status?.lastError && <span className="setstatus__err">Последняя ошибка: {status.lastError}</span>}
+                {connection?.configured && status?.lastError && (
+                  <span className="setstatus__err">Последняя ошибка: {status.lastError}</span>
+                )}
               </div>
 
               {demo && status && !status.configured && (
@@ -426,27 +443,37 @@ export function SettingsView() {
                       {!settings.enabled && " · выключено"}
                     </dd>
                   </div>
-                  <div>
-                    <dt>Очередь</dt>
-                    <dd>
-                      {status.pending} ждёт · {status.sent24h} отправлено за 24 ч · {status.failed24h} с ошибкой
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Последняя отправка</dt>
-                    <dd>{status.lastSentAt ? formatDateTime(status.lastSentAt) : "ещё не было"}</dd>
-                  </div>
-                  <div>
-                    <dt>Следующая попытка</dt>
-                    <dd>
-                      {status.pending === 0
-                        ? "—"
-                        : status.nextAttemptAt != null
-                          ? formatDateTime(status.nextAttemptAt)
-                          : "—"}
-                    </dd>
-                  </div>
+                  {!serverChannel && (
+                    <>
+                      <div>
+                        <dt>Очередь</dt>
+                        <dd>
+                          {status.pending} ждёт · {status.sent24h} отправлено за 24 ч · {status.failed24h} с ошибкой
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Последняя отправка</dt>
+                        <dd>{status.lastSentAt ? formatDateTime(status.lastSentAt) : "ещё не было"}</dd>
+                      </div>
+                      <div>
+                        <dt>Следующая попытка</dt>
+                        <dd>
+                          {status.pending === 0
+                            ? "—"
+                            : status.nextAttemptAt != null
+                              ? formatDateTime(status.nextAttemptAt)
+                              : "—"}
+                        </dd>
+                      </div>
+                    </>
+                  )}
                 </dl>
+              )}
+              {serverChannel && (
+                <p className="setfield__hint">
+                  Локальная очередь на этом ПК не используется: Telegram-уведомления отправляет подключённый сервер
+                  синхронизации. Правила ниже общие и синхронизируются с ним.
+                </p>
               )}
             </section>
           )}
@@ -523,6 +550,24 @@ export function SettingsView() {
                   </div>
                   <p className="setfield__hint">
                     «Все» — любые новые совпадения с поисками. «Только выгодные» — лоты с вердиктом «выгодный» и предупреждения «проверь».
+                  </p>
+                </div>
+
+                <div className="setfield">
+                  <label className="mono-label" htmlFor="set-city">ГОРОД ДЛЯ УВЕДОМЛЕНИЙ</label>
+                  <select
+                    id="set-city"
+                    className="input input--sm"
+                    value={form.city}
+                    onChange={(e) => patchForm({ city: e.target.value })}
+                  >
+                    <option value="">Все города</option>
+                    {CITIES.map((city) => (
+                      <option key={city.slug} value={city.name}>{city.name}</option>
+                    ))}
+                  </select>
+                  <p className="setfield__hint">
+                    Внешние уведомления в Telegram приходят только по выбранному городу. «Все города» — без ограничения; сигналы в пульте и поиски не меняются.
                   </p>
                 </div>
 

@@ -5,6 +5,7 @@ import {
   DEVICE_REQUEST_ID_RE,
   devicePlatformLabel
 } from "../../shared/devices";
+import { CITIES, cityBySlug } from "../../shared/cities";
 import { NOTIFICATION_LIMITS } from "../../shared/notifications";
 import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../shared/telegram";
 import { getMeta, setMeta, withTransaction, type Db } from "../db";
@@ -60,7 +61,7 @@ interface CallbackQuery {
 interface Update { update_id: number; message?: Message; callback_query?: CallbackQuery }
 
 class TelegramError extends Error {
-  constructor(readonly status: number, readonly retryAfter?: number) {
+  constructor(readonly status: number, readonly retryAfter?: number, readonly description?: string) {
     super("Ошибка Telegram");
   }
 }
@@ -71,17 +72,23 @@ function retryDelay(seconds: number) {
 
 const MAIN_TEXT = "⛭ SWEEP (24) · пульт перехвата OLX.kz\nВыберите раздел.";
 const COMMANDS = [
-  { command: "start", description: "Меню" },
-  { command: "status", description: "Статус и поиски" },
-  { command: "alerts", description: "Сигналы и избранное" },
-  { command: "settings", description: "Настройки" },
+  { command: "start", description: "Главное меню" },
+  { command: "status", description: "Статус мониторинга" },
+  { command: "searches", description: "Мои поиски" },
+  { command: "alerts", description: "Последние сигналы" },
+  { command: "favorites", description: "Избранное" },
+  { command: "settings", description: "Настройки уведомлений" },
   { command: "devices", description: "Подключенные устройства" },
-  { command: "fast", description: "Fast-режим" },
+  { command: "fast", description: "Переключить Fast-режим" },
   { command: "help", description: "Меню и команды" }
 ];
 
 function formatPrice(value: number): string {
   return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+function formatPercent(value: number): string {
+  return `${String(value).replace(".", ",")}%`;
 }
 
 function formatListingLine(l: { title: string; price: number; city: string; previousPrice?: number | null }): string {
@@ -128,6 +135,50 @@ export function parsePriceInput(raw: string): ParsedPriceInput {
     };
   }
   return { kind: "value", value };
+}
+
+export type ParsedDiscountInput =
+  | { kind: "reset" }
+  | { kind: "cancel" }
+  | { kind: "value"; value: number }
+  | { kind: "error"; message: string };
+
+const DISCOUNT_INPUT_ERROR = "Не понял скидку. Отправьте число процентов, например 10 или 12,5.";
+
+/** Разбирает порог скидки: число, проценты, «сброс»/«-» и «отмена». */
+export function parseDiscountInput(raw: string): ParsedDiscountInput {
+  const text = raw.trim().toLowerCase().replace(/[\u00a0\u202f]/g, " ");
+  if (!text) return { kind: "error", message: DISCOUNT_INPUT_ERROR };
+  if (["-", "—", "–", "сброс", "сбросить", "без порога"].includes(text)) return { kind: "reset" };
+  if (["отмена", "отменить", "назад"].includes(text)) return { kind: "cancel" };
+
+  const compact = text.replace(/\s+/g, "").replace(/%$/u, "");
+  if (!/^[+-]?\d+(?:[.,]\d+)?$/.test(compact)) return { kind: "error", message: DISCOUNT_INPUT_ERROR };
+  const value = Number(compact.replace(",", "."));
+  if (!Number.isFinite(value)) return { kind: "error", message: DISCOUNT_INPUT_ERROR };
+  if (value < NOTIFICATION_LIMITS.minDiscountMin || value > NOTIFICATION_LIMITS.minDiscountMax) {
+    return {
+      kind: "error",
+      message: `Скидка должна быть числом от ${NOTIFICATION_LIMITS.minDiscountMin} до ${NOTIFICATION_LIMITS.minDiscountMax} %.`
+    };
+  }
+  return { kind: "value", value };
+}
+
+export type ParsedClockInput =
+  | { kind: "cancel" }
+  | { kind: "value"; value: string }
+  | { kind: "error"; message: string };
+
+const CLOCK_INPUT_ERROR = "Не понял время. Отправьте время в формате ЧЧ:ММ, например 23:00.";
+
+/** Разбирает время тихих часов в формате ЧЧ:ММ (допускает 9:00 → 09:00). */
+export function parseClockInput(raw: string): ParsedClockInput {
+  const text = raw.trim().toLowerCase().replace(/[\u00a0\u202f]/g, " ");
+  if (["отмена", "отменить", "назад"].includes(text)) return { kind: "cancel" };
+  const match = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(text);
+  if (!match) return { kind: "error", message: CLOCK_INPUT_ERROR };
+  return { kind: "value", value: `${match[1].padStart(2, "0")}:${match[2]}` };
 }
 
 async function readDocument(response: Response) {
@@ -194,24 +245,50 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       body: multipart ? payload : JSON.stringify(payload)
     });
     const body = await response.json().catch(() => null) as {
-      ok: boolean; result: T; error_code?: number; parameters?: { retry_after?: number }
+      ok: boolean; result: T; error_code?: number; description?: string; parameters?: { retry_after?: number }
     } | null;
     stop.signal.throwIfAborted();
     if (!response.ok || !body?.ok) {
       const status = body?.error_code ?? response.status;
       const seconds = body?.parameters?.retry_after ?? Number(response.headers?.get("retry-after"));
+      const description = typeof body?.description === "string" ? body.description : undefined;
       // Повторяем ответ, а не команду: импорт уже мог завершиться.
       if (method !== "getUpdates" && retry && status === 429) {
         await wait(retryDelay(seconds || 1), undefined, { signal: stop.signal });
         return api<T>(method, payload, false);
       }
-      throw new TelegramError(status, seconds);
+      throw new TelegramError(status, seconds, description);
     }
     return body.result;
   }
 
   function profileKey(key: string, scope: string) {
     return scope === DEFAULT_PROFILE_ID ? key : `${key}:${scope}`;
+  }
+
+  function readScreenIds(scope: string): number[] {
+    const raw = getMeta(db, profileKey(K.screen, scope));
+    if (!raw) return [];
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      return list.filter(
+        (value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  function writeScreenIds(scope: string, ids: number[]) {
+    const unique = [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+    const key = profileKey(K.screen, scope);
+    if (unique.length) setMeta(db, key, JSON.stringify(unique));
+    else db.prepare("DELETE FROM meta WHERE key=?").run(key);
+  }
+
+  async function deleteScreenMessage(chatId: number, messageId: number) {
+    await api("deleteMessage", { chat_id: chatId, message_id: messageId }, false).catch(() => undefined);
   }
 
   function fastModeLine(): string {
@@ -241,12 +318,60 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return url?.startsWith("https://") ? url : null;
   };
 
+  function navRow(refresh: string) {
+    return [
+      { text: "🔄 Обновить", callback_data: refresh },
+      { text: "🏠 В меню", callback_data: "menu" }
+    ];
+  }
+
+  function subNavRow() {
+    return [
+      { text: "⬅️ Назад", callback_data: "settings" },
+      { text: "🏠 В меню", callback_data: "menu" }
+    ];
+  }
+
   function menuKeyboard() {
+    const url = miniAppUrl();
+    const rows: unknown[][] = [
+      [{ text: "📊 Статус", callback_data: "status" }, { text: "🔔 Сигналы", callback_data: "alerts" }],
+      [{ text: "🔎 Поиски", callback_data: "searches" }, { text: "⭐ Избранное", callback_data: "favorites" }],
+      [{ text: "⚙️ Настройки", callback_data: "settings" }],
+      [{ text: "💻 Подключенные устройства", callback_data: "devices" }]
+    ];
+    if (url) rows.push([{ text: "🚀 Открыть пульт", web_app: { url } }]);
+    return { inline_keyboard: rows };
+  }
+
+  function settingsKeyboard(scope: string) {
+    const s = getNotificationSettings(db, scope);
+    const fast = getFastModeState(db).enabled;
+    const q = s.quietHours;
     return {
       inline_keyboard: [
-        [{ text: "📊 Статус", callback_data: "status" }, { text: "🔔 Сигналы", callback_data: "alerts" }],
-        [{ text: "⚙️ Настройки", callback_data: "settings" }],
-        [{ text: "💻 Подключенные устройства", callback_data: "devices" }]
+        [s.enabled
+          ? { text: "⏸ Приостановить уведомления", callback_data: "pause" }
+          : { text: "▶️ Включить уведомления", callback_data: "resume" }],
+        [{
+          text: `📨 Доставка: ${s.mode === "instant" ? "сразу" : `дайджест ${s.digestMinutes} мин`}`,
+          callback_data: "delivery"
+        }],
+        [{ text: `🔔 Какие: ${s.filter === "deals" ? "только выгодные" : "все"}`, callback_data: "notify_filter" }],
+        [{ text: `🏙 Город: ${s.city ?? "все"}`, callback_data: "city" }],
+        [{ text: `💰 Цена: ${priceRangeText(s)}`, callback_data: "price" }],
+        [{
+          text: `📉 Скидка: ${s.minDiscountPct == null ? "без порога" : `от ${formatPercent(s.minDiscountPct)}`}`,
+          callback_data: "discount"
+        }],
+        [{
+          text: `🌙 Тихие часы: ${q.enabled ? `${q.start}–${q.end}` : "выкл"}`,
+          callback_data: "quiet"
+        }],
+        [{ text: `⚡ Fast-режим: ${fast ? "вкл" : "выкл"}`, callback_data: "fast_mode" }],
+        [{ text: "💻 Подключенные устройства", callback_data: "devices" }],
+        [{ text: "📤 Экспорт", callback_data: "export" }, { text: "📥 Импорт", callback_data: "import" }],
+        navRow("settings")
       ]
     };
   }
@@ -254,44 +379,27 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
   function sectionKeyboard(section: string, scope: string) {
     const url = miniAppUrl();
     const rows: unknown[][] = [];
-    const nav: unknown[] = [];
-    if (section) nav.push({ text: "🔄 Обновить", callback_data: section });
-    const back = section === "searches" ? "status"
-      : section === "favorites" ? "alerts"
-      : section === "devices" ? "settings" : null;
-    if (back) nav.push({ text: "⬅️ Назад", callback_data: back });
-    if (nav.length) rows.push(nav);
+    if (section === "settings") return settingsKeyboard(scope);
     if (section === "status") {
       rows.push([{ text: "🔎 Поиски", callback_data: "searches" }]);
       if (url) rows.push([{ text: "🚀 Открыть пульт", web_app: { url } }]);
-    }
-    if (section === "alerts") {
+      rows.push(navRow("status"));
+    } else if (section === "searches") {
+      rows.push(navRow("searches"));
+    } else if (section === "alerts") {
       rows.push([{ text: "⭐ Избранное", callback_data: "favorites" }]);
-    }
-    if (section === "settings") {
-      const s = getNotificationSettings(db, scope);
-      rows.push([{ text: "🔔 Какие уведомления", callback_data: "notify_filter" }]);
-      rows.push([{ text: "💰 Цена", callback_data: "price" }]);
-      rows.push([{
-        text: `⚡ Fast-режим: ${getFastModeState(db).enabled ? "вкл" : "выкл"}`,
-        callback_data: "fast_mode"
-      }]);
-      rows.push([
-        s.enabled
-          ? { text: "⏸ Пауза", callback_data: "pause" }
-          : { text: "▶️ Включить", callback_data: "resume" }
-      ]);
-      rows.push([{ text: "💻 Подключенные устройства", callback_data: "devices" }]);
-      rows.push([{ text: "📤 Экспорт", callback_data: "export" }, { text: "📥 Импорт", callback_data: "import" }]);
-    }
-    if (section === "devices") {
+      rows.push(navRow("alerts"));
+    } else if (section === "favorites") {
+      rows.push([{ text: "🔔 Все сигналы", callback_data: "alerts" }]);
+      rows.push(navRow("favorites"));
+    } else if (section === "devices") {
       rows.push([{ text: "➕ Подключить устройство", callback_data: "pair_new" }]);
       for (const device of listDevices(db, scope).slice(0, 10)) {
         const shortName = device.name.length > 28 ? `${device.name.slice(0, 27)}…` : device.name;
         rows.push([{ text: `🗑 Отвязать: ${shortName}`, callback_data: `dl_rev:${device.id}` }]);
       }
+      rows.push(navRow("devices"));
     }
-    rows.push([{ text: "⬅️ В меню", callback_data: "menu" }]);
     return { inline_keyboard: rows };
   }
 
@@ -301,9 +409,24 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       inline_keyboard: [
         [{ text: `${s.filter === "all" ? "✓ " : ""}Все`, callback_data: "filter:all" }],
         [{ text: `${s.filter === "deals" ? "✓ " : ""}Только выгодные`, callback_data: "filter:deals" }],
-        [{ text: "⬅️ Назад", callback_data: "settings" }, { text: "⬅️ В меню", callback_data: "menu" }]
+        subNavRow()
       ]
     };
+  }
+
+  function cityKeyboard(scope: string) {
+    const s = getNotificationSettings(db, scope);
+    const rows: unknown[][] = [
+      [{ text: `${s.city == null ? "✓ " : ""}Все города`, callback_data: "city:all" }]
+    ];
+    for (let i = 0; i < CITIES.length; i += 2) {
+      rows.push(CITIES.slice(i, i + 2).map((c) => ({
+        text: `${s.city === c.name ? "✓ " : ""}${c.name}`,
+        callback_data: `city:${c.slug}`
+      })));
+    }
+    rows.push(subNavRow());
+    return { inline_keyboard: rows };
   }
 
   function priceKeyboard(scope: string) {
@@ -313,7 +436,52 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         [{ text: `От: ${s.minPrice == null ? "без ограничения" : `${formatPrice(s.minPrice)} ₸`}`, callback_data: "price:min" }],
         [{ text: `До: ${s.maxPrice == null ? "без ограничения" : `${formatPrice(s.maxPrice)} ₸`}`, callback_data: "price:max" }],
         [{ text: "♻️ Сбросить цену", callback_data: "price:reset" }],
-        [{ text: "⬅️ Назад", callback_data: "settings" }, { text: "⬅️ В меню", callback_data: "menu" }]
+        subNavRow()
+      ]
+    };
+  }
+
+  function deliveryKeyboard(scope: string) {
+    const s = getNotificationSettings(db, scope);
+    return {
+      inline_keyboard: [
+        [
+          { text: `${s.mode === "instant" ? "✓ " : ""}Сразу`, callback_data: "delivery:instant" },
+          { text: `${s.mode === "digest" ? "✓ " : ""}Дайджест`, callback_data: "delivery:digest" }
+        ],
+        [{ text: `⏱ Интервал: ${s.digestMinutes} мин`, callback_data: "delivery:interval" }],
+        subNavRow()
+      ]
+    };
+  }
+
+  function discountKeyboard(scope: string) {
+    const s = getNotificationSettings(db, scope);
+    return {
+      inline_keyboard: [
+        [{
+          text: `✏️ Указать порог${s.minDiscountPct == null ? "" : ` (${formatPercent(s.minDiscountPct)})`}`,
+          callback_data: "discount:set"
+        }],
+        [{ text: "♻️ Сбросить порог", callback_data: "discount:reset" }],
+        subNavRow()
+      ]
+    };
+  }
+
+  function quietKeyboard(scope: string) {
+    const q = getNotificationSettings(db, scope).quietHours;
+    return {
+      inline_keyboard: [
+        [{
+          text: q.enabled ? "⏸ Выключить тихие часы" : "▶️ Включить тихие часы",
+          callback_data: "quiet:toggle"
+        }],
+        [
+          { text: `Начало: ${q.start}`, callback_data: "quiet:start" },
+          { text: `Конец: ${q.end}`, callback_data: "quiet:end" }
+        ],
+        subNavRow()
       ]
     };
   }
@@ -323,20 +491,22 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
 
   function statusText(scope: string) {
     const s = getStats(db, mode, now(), scope);
-    return `${mode.toUpperCase()} · Объявлений: ${s.listingsTotal}, активных поисков: ${s.watchlistsActive}, ` +
+    return `📊 Статус мониторинга\n${mode.toUpperCase()} · Объявлений: ${s.listingsTotal}, активных поисков: ${s.watchlistsActive}, ` +
       `сигналов за сутки: ${s.alerts24h}, в очереди: ${s.notificationsPending}\n${fastModeLine()}`;
   }
 
   function searchesText(scope: string) {
-    return getWatchlists(db, scope).map(w => `${w.active ? "●" : "○"} ${w.name}`).join("\n") || "Нет поисков";
+    const items = getWatchlists(db, scope);
+    const lines = items.map(w => `${w.active ? "●" : "○"} ${w.name}`).join("\n");
+    return `🔎 Мои поиски\n${lines || "Поисков пока нет — добавьте их в веб-пульте или Mini App."}`;
   }
 
   function alertsText(scope: string) {
-    return listText(getAlerts(db, 10, scope).map(a => a.listing));
+    return `🔔 Последние сигналы\n${listText(getAlerts(db, 10, scope).map(a => a.listing))}`;
   }
 
   function favoritesText(scope: string) {
-    return listText(searchListings(db, { favorite: true, limit: 10, now: now() }, scope).items);
+    return `⭐ Избранное\n${listText(searchListings(db, { favorite: true, limit: 10, now: now() }, scope).items)}`;
   }
 
   function priceRangeText(s: ReturnType<typeof getNotificationSettings>): string {
@@ -348,14 +518,46 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return `до ${formatPrice(s.maxPrice as number)} ₸`;
   }
 
+  function quietHoursText(q: ReturnType<typeof getNotificationSettings>["quietHours"]): string {
+    return `${q.enabled ? "вкл" : "выкл"} · ${q.start}–${q.end}`;
+  }
+
+  function deliveryText(scope: string) {
+    const s = getNotificationSettings(db, scope);
+    const current = s.mode === "instant" ? "сразу" : `дайджест раз в ${s.digestMinutes} мин`;
+    return `📨 Доставка уведомлений\nСейчас: ${current}\n\n` +
+      "«Сразу» — каждое совпадение приходит отдельным сообщением, высокоприоритетные первыми.\n" +
+      "«Дайджест» — сигналы копятся и приходят одним сообщением раз в выбранный интервал " +
+      `(до ${NOTIFICATION_LIMITS.maxDigestItems} сигналов).\n\n` +
+      `Интервал дайджеста: ${s.digestMinutes} мин (от ${NOTIFICATION_LIMITS.digestMinutesMin} ` +
+      `до ${NOTIFICATION_LIMITS.digestMinutesMax}).`;
+  }
+
   function settingsText(scope: string) {
     const s = getNotificationSettings(db, scope);
     const q = s.quietHours;
-    return `Уведомления: ${s.enabled ? "вкл" : "выкл"} · ${s.mode === "instant" ? "сразу" : `каждые ${s.digestMinutes} мин`}\n` +
+    return `⚙️ Настройки\n` +
+      `Уведомления: ${s.enabled ? "вкл" : "выкл"} · доставка: ${s.mode === "instant" ? "сразу" : `дайджест раз в ${s.digestMinutes} мин`}\n` +
       `Какие: ${s.filter === "deals" ? "только выгодные" : "все"}\n` +
+      `Город: ${s.city ?? "все города"}\n` +
       `Цена: ${priceRangeText(s)}\n` +
-      `Тихие часы: ${q.enabled ? `${q.start}–${q.end}` : "выкл"}\n` +
+      `Скидка: ${s.minDiscountPct == null ? "без порога" : `от ${formatPercent(s.minDiscountPct)}`}\n` +
+      `Тихие часы: ${quietHoursText(q)}\n` +
       fastModeLine();
+  }
+
+  function discountText(scope: string) {
+    const s = getNotificationSettings(db, scope);
+    return `📉 Порог скидки\nСейчас: ${s.minDiscountPct == null ? "без порога" : `от ${formatPercent(s.minDiscountPct)}`}\n\n` +
+      "Уведомления приходят, если скидка лота не ниже порога. Пустой порог — без ограничения. " +
+      "Подозрительные лоты приходят всегда: это риск, а не выгода.";
+  }
+
+  function quietText(scope: string) {
+    const q = getNotificationSettings(db, scope).quietHours;
+    return `🌙 Тихие часы\nСейчас: ${quietHoursText(q)}\n\n` +
+      "В тихие часы очередь не отправляется, а после их окончания сообщения уходят автоматически. " +
+      "Время местное; если конец раньше начала, интервал переходит через полночь (например, 23:00 → 08:00).";
   }
 
   function filterText(scope: string) {
@@ -363,6 +565,13 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return `🔔 Какие уведомления\nСейчас: ${s.filter === "deals" ? "только выгодные" : "все"}\n\n` +
       "«Все» — любые новые совпадения с поисками.\n" +
       "«Только выгодные» — лоты с вердиктом «выгодный» и предупреждения «проверь».";
+  }
+
+  function cityText(scope: string) {
+    const s = getNotificationSettings(db, scope);
+    return `🏙 Город для уведомлений\nСейчас: ${s.city ?? "все города"}\n\n` +
+      "Выберите город, по которому присылать внешние уведомления в Telegram. " +
+      "«Все города» — без ограничения по городу. Сигналы в пульте и поиски не меняются.";
   }
 
   function priceText(scope: string) {
@@ -376,6 +585,23 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     const title = kind === "price:min" ? "минимальную" : "максимальную";
     return `Введите ${title} цену в тенге (например, 50000 или 50к).\n` +
       "Отправьте «-» или «сброс», чтобы убрать ограничение. «отмена» — вернуться назад.";
+  }
+
+  function deliveryPrompt() {
+    return `⏱ Интервал дайджеста\nВведите интервал в минутах (от ${NOTIFICATION_LIMITS.digestMinutesMin} ` +
+      `до ${NOTIFICATION_LIMITS.digestMinutesMax}), например 30 или 120.\n` +
+      "Действует в режиме дайджеста. «отмена» — вернуться назад.";
+  }
+
+  function discountPrompt() {
+    return "📉 Порог скидки\nВведите минимальную скидку в процентах, например 10 или 12,5.\n" +
+      "Отправьте «-» или «сброс», чтобы убрать порог. «отмена» — вернуться назад.";
+  }
+
+  function quietPrompt(kind: "quiet:start" | "quiet:end") {
+    const label = kind === "quiet:start" ? "начала" : "окончания";
+    return `🌙 Тихие часы · время ${label}\nВведите время в формате ЧЧ:ММ, например 23:00.\n` +
+      "Если конец раньше начала, тихие часы переходят через полночь. «отмена» — вернуться назад.";
   }
 
   function formatDeviceDate(ms: number): string {
@@ -421,7 +647,11 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       case "settings": return { text: settingsText(scope), reply_markup: sectionKeyboard("settings", scope) };
       case "devices": return { text: devicesText(scope), reply_markup: sectionKeyboard("devices", scope) };
       case "notify_filter": return { text: filterText(scope), reply_markup: filterKeyboard(scope) };
+      case "city": return { text: cityText(scope), reply_markup: cityKeyboard(scope) };
       case "price": return { text: priceText(scope), reply_markup: priceKeyboard(scope) };
+      case "delivery": return { text: deliveryText(scope), reply_markup: deliveryKeyboard(scope) };
+      case "discount": return { text: discountText(scope), reply_markup: discountKeyboard(scope) };
+      case "quiet": return { text: quietText(scope), reply_markup: quietKeyboard(scope) };
       default: return { text: MAIN_TEXT, reply_markup: menuKeyboard() };
     }
   }
@@ -457,6 +687,99 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return reply(`${done}\n\n${view.text}`, view.reply_markup);
   }
 
+  async function handleDeliveryInput(
+    scope: string,
+    text: string,
+    reply: (text: string, reply_markup?: unknown) => Promise<unknown>
+  ) {
+    const raw = text.trim().toLowerCase();
+    if (["отмена", "отменить", "назад"].includes(raw)) {
+      clearInput(scope);
+      const view = screen("delivery", scope);
+      return reply(`Ввод отменён.\n\n${view.text}`, view.reply_markup);
+    }
+    const compact = raw.replace(/[\s\u00a0\u202f]/g, "").replace(/(?:мин(?:ут[аыу]?)?|m)$/u, "");
+    const errorText = `Интервал должен быть целым числом минут от ${NOTIFICATION_LIMITS.digestMinutesMin} ` +
+      `до ${NOTIFICATION_LIMITS.digestMinutesMax}.`;
+    if (!/^\d+$/.test(compact)) {
+      return reply(`${errorText}\nОтправьте число минут или «отмена».`);
+    }
+    const value = Number(compact);
+    if (!Number.isSafeInteger(value) || value < NOTIFICATION_LIMITS.digestMinutesMin ||
+        value > NOTIFICATION_LIMITS.digestMinutesMax) {
+      return reply(`${errorText}\nОтправьте другое число или «отмена».`);
+    }
+    const res = patchNotificationSettings(db, { digestMinutes: value }, scope);
+    if (!res.ok) {
+      return reply(`Не удалось сохранить интервал: ${res.error}\nОтправьте другое число или «отмена».`);
+    }
+    clearInput(scope);
+    const view = screen("delivery", scope);
+    return reply(`Интервал дайджеста: ${value} мин.\n\n${view.text}`, view.reply_markup);
+  }
+
+  async function handleDiscountInput(
+    scope: string,
+    text: string,
+    reply: (text: string, reply_markup?: unknown) => Promise<unknown>
+  ) {
+    const parsed = parseDiscountInput(text);
+    if (parsed.kind === "error") {
+      return reply(`${parsed.message}\nОтправьте число процентов, «-» для сброса или «отмена».`);
+    }
+    if (parsed.kind === "cancel") {
+      clearInput(scope);
+      const view = screen("discount", scope);
+      return reply(`Ввод отменён.\n\n${view.text}`, view.reply_markup);
+    }
+    const res = patchNotificationSettings(
+      db,
+      { minDiscountPct: parsed.kind === "reset" ? null : parsed.value },
+      scope
+    );
+    if (!res.ok) {
+      return reply(`Не удалось сохранить порог скидки: ${res.error}\nОтправьте другое число или «отмена».`);
+    }
+    clearInput(scope);
+    const view = screen("discount", scope);
+    const done = parsed.kind === "reset"
+      ? "Порог скидки сброшен."
+      : `Порог скидки: от ${formatPercent(parsed.value)}.`;
+    return reply(`${done}\n\n${view.text}`, view.reply_markup);
+  }
+
+  async function handleQuietInput(
+    scope: string,
+    kind: "quiet:start" | "quiet:end",
+    text: string,
+    reply: (text: string, reply_markup?: unknown) => Promise<unknown>
+  ) {
+    const parsed = parseClockInput(text);
+    if (parsed.kind === "error") {
+      return reply(`${parsed.message}\nОтправьте время в формате ЧЧ:ММ или «отмена».`);
+    }
+    if (parsed.kind === "cancel") {
+      clearInput(scope);
+      const view = screen("quiet", scope);
+      return reply(`Ввод отменён.\n\n${view.text}`, view.reply_markup);
+    }
+    const current = getNotificationSettings(db, scope).quietHours;
+    const field = kind === "quiet:start" ? "start" : "end";
+    const nextStart = field === "start" ? parsed.value : current.start;
+    const nextEnd = field === "end" ? parsed.value : current.end;
+    if (nextStart === nextEnd) {
+      return reply("Начало и конец тихих часов не должны совпадать. Отправьте другое время или «отмена».");
+    }
+    const res = patchNotificationSettings(db, { quietHours: { [field]: parsed.value } }, scope);
+    if (!res.ok) {
+      return reply(`Не удалось сохранить время: ${res.error}\nОтправьте другое время или «отмена».`);
+    }
+    clearInput(scope);
+    const view = screen("quiet", scope);
+    const label = kind === "quiet:start" ? "Начало тихих часов" : "Конец тихих часов";
+    return reply(`${label}: ${parsed.value}.\n\n${view.text}`, view.reply_markup);
+  }
+
   async function exportToChat(chatId: number): Promise<boolean> {
     try {
       const json = JSON.stringify(exportTelegramTransfer(db, mode, now(), String(chatId)));
@@ -487,7 +810,23 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       const payload = {
         chat_id: id, text: text.slice(0, 4000), disable_web_page_preview: true, reply_markup
       };
-      enqueue(() => api("sendMessage", payload).catch(() => undefined));
+      enqueue(async () => {
+        try {
+          // Сначала отправляем новый экран, и только после успешной отправки убираем
+          // предыдущий экран бота: в чате остаётся одна актуальная карточка меню.
+          const sent = await api<{ message_id?: number } | boolean>("sendMessage", payload);
+          const newId = typeof sent === "object" && sent !== null &&
+            typeof sent.message_id === "number" && Number.isSafeInteger(sent.message_id) && sent.message_id > 0
+            ? sent.message_id
+            : null;
+          if (newId == null) return;
+          const previous = readScreenIds(scope).filter((messageId) => messageId !== newId);
+          for (const messageId of previous) await deleteScreenMessage(id, messageId);
+          writeScreenIds(scope, [newId]);
+        } catch {
+          // Оставляем прежний экран, если новый не удалось отправить.
+        }
+      });
       return Promise.resolve();
     };
     if (cmd === "/start" && code && code.startsWith(DEVICE_LINK_START_PREFIX) && !extra) {
@@ -505,7 +844,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
                 { text: "✅ Подтвердить", callback_data: `dl_yes:${inspected.requestId}` },
                 { text: "❌ Отклонить", callback_data: `dl_no:${inspected.requestId}` }
               ],
-              [{ text: "⬅️ В меню", callback_data: "menu" }]
+              [{ text: "🏠 В меню", callback_data: "menu" }]
             ]
           }
         );
@@ -553,6 +892,15 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       const pending = getMeta(db, inputKey);
       if (pending === "price:min" || pending === "price:max") {
         return handlePriceInput(scope, pending, m.text ?? "", reply);
+      }
+      if (pending === "delivery:interval") {
+        return handleDeliveryInput(scope, m.text ?? "", reply);
+      }
+      if (pending === "discount:set") {
+        return handleDiscountInput(scope, m.text ?? "", reply);
+      }
+      if (pending === "quiet:start" || pending === "quiet:end") {
+        return handleQuietInput(scope, pending, m.text ?? "", reply);
       }
       // На любое обычное сообщение отвечаем подсказкой, чтобы бот не выглядел молчащим.
       return reply("Чтобы продолжить, напишите /start — открою меню.", menuKeyboard());
@@ -606,7 +954,12 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       case "/app": {
         const url = miniAppUrl();
         if (!url) return reply("Мини-приложение ещё не настроено. Укажите публичный HTTPS-адрес сервера синхронизации.");
-        return reply("SWEEP (24)", { inline_keyboard: [[{ text: "🚀 Открыть пульт", web_app: { url } }]] });
+        return reply("SWEEP (24)", {
+          inline_keyboard: [
+            [{ text: "🚀 Открыть пульт", web_app: { url } }],
+            [{ text: "🏠 В меню", callback_data: "menu" }]
+          ]
+        });
       }
       case "/export":
         enqueue(async () => {
@@ -663,7 +1016,19 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         chat_id: id, message_id: messageId, text: text.slice(0, 4000),
         disable_web_page_preview: true, reply_markup
       };
-      enqueue(() => api("editMessageText", payload).catch(() => undefined));
+      enqueue(async () => {
+        try {
+          await api("editMessageText", payload);
+        } catch (err) {
+          // «Не изменено» значит, что сообщение на месте и уже показывает нужный экран.
+          if (!(err instanceof TelegramError && err.description?.includes("message is not modified"))) return;
+        }
+        // Нажатие могло прийти по старому сообщению: убираем другие экраны бота,
+        // чтобы не копить в чате несколько меню одновременно.
+        const previous = readScreenIds(scope).filter((screenId) => screenId !== messageId);
+        for (const screenId of previous) await deleteScreenMessage(id, screenId);
+        writeScreenIds(scope, [messageId]);
+      });
     };
     clearInput(scope);
     const action = q.data ?? "";
@@ -688,14 +1053,14 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
             {
               inline_keyboard: [
                 [{ text: "💻 Подключенные устройства", callback_data: "devices" }],
-                [{ text: "⬅️ В меню", callback_data: "menu" }]
+                [{ text: "🏠 В меню", callback_data: "menu" }]
               ]
             }
           );
         } else {
           answer("Привязка отклонена");
           edit("❌ Привязка устройства отклонена. Пульт не получит доступ к вашему аккаунту.", {
-            inline_keyboard: [[{ text: "⬅️ В меню", callback_data: "menu" }]]
+            inline_keyboard: [[{ text: "🏠 В меню", callback_data: "menu" }]]
           });
         }
         return;
@@ -708,7 +1073,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
             ? "Нет доступа к заявке."
             : "Заявка не найдена или уже обработана.";
       answer(reason);
-      edit(`⚠️ ${reason}`, { inline_keyboard: [[{ text: "⬅️ В меню", callback_data: "menu" }]] });
+      edit(`⚠️ ${reason}`, { inline_keyboard: [[{ text: "🏠 В меню", callback_data: "menu" }]] });
       return;
     }
     if (action.startsWith("dl_rev:")) {
@@ -744,14 +1109,14 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
             inline_keyboard: [
               [{ text: "🔄 Новый код", callback_data: "pair_new" }],
               [{ text: "💻 Подключенные устройства", callback_data: "devices" }],
-              [{ text: "⬅️ В меню", callback_data: "menu" }]
+              [{ text: "🏠 В меню", callback_data: "menu" }]
             ]
           }
         );
       } catch {
         answer("Не удалось создать код");
         edit("⚠️ Не удалось создать код подключения. Попробуйте ещё раз.", {
-          inline_keyboard: [[{ text: "⬅️ В меню", callback_data: "menu" }]]
+          inline_keyboard: [[{ text: "🏠 В меню", callback_data: "menu" }]]
         });
       }
       return;
@@ -771,6 +1136,55 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       edit(view.text, view.reply_markup);
       return;
     }
+    if (action === "delivery:instant" || action === "delivery:digest") {
+      const nextMode = action === "delivery:digest" ? "digest" : "instant";
+      const res = patchNotificationSettings(db, { mode: nextMode }, scope);
+      const view = screen("delivery", scope);
+      answer(res.ok ? (nextMode === "digest" ? "Дайджест" : "Сразу") : res.error);
+      edit(view.text, view.reply_markup);
+      return;
+    }
+    if (action === "delivery:interval") {
+      setMeta(db, profileKey(K.input, scope), "delivery:interval");
+      answer("Жду число минут");
+      edit(deliveryPrompt(), {
+        inline_keyboard: [[{ text: "⬅️ Назад", callback_data: "delivery" }]]
+      });
+      return;
+    }
+    if (action === "discount:set") {
+      setMeta(db, profileKey(K.input, scope), "discount:set");
+      answer("Жду число процентов");
+      edit(discountPrompt(), {
+        inline_keyboard: [[{ text: "⬅️ Назад", callback_data: "discount" }]]
+      });
+      return;
+    }
+    if (action === "discount:reset") {
+      const res = patchNotificationSettings(db, { minDiscountPct: null }, scope);
+      const view = screen("discount", scope);
+      answer(res.ok ? "Порог скидки сброшен" : res.error);
+      edit(view.text, view.reply_markup);
+      return;
+    }
+    if (action === "quiet:toggle") {
+      const current = getNotificationSettings(db, scope).quietHours.enabled;
+      const next = !current;
+      const res = patchNotificationSettings(db, { quietHours: { enabled: next } }, scope);
+      const view = screen("quiet", scope);
+      const done = next ? "Тихие часы включены" : "Тихие часы выключены";
+      answer(res.ok ? done : res.error);
+      edit(res.ok ? `${done}\n\n${view.text}` : `⚠️ ${res.error}\n\n${view.text}`, view.reply_markup);
+      return;
+    }
+    if (action === "quiet:start" || action === "quiet:end") {
+      setMeta(db, profileKey(K.input, scope), action);
+      answer("Жду время");
+      edit(quietPrompt(action), {
+        inline_keyboard: [[{ text: "⬅️ Назад", callback_data: "quiet" }]]
+      });
+      return;
+    }
     if (action === "fast_mode") {
       const next = !getFastModeState(db).enabled;
       await applyFastMode(next);
@@ -784,6 +1198,25 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       const res = patchNotificationSettings(db, { filter: action === "filter:deals" ? "deals" : "all" }, scope);
       const view = screen("notify_filter", scope);
       answer(res.ok ? (action === "filter:deals" ? "Только выгодные" : "Все уведомления") : res.error);
+      edit(view.text, view.reply_markup);
+      return;
+    }
+    if (action.startsWith("city:")) {
+      const slug = action.slice("city:".length);
+      let city: string | null;
+      if (slug === "all") {
+        city = null;
+      } else {
+        const found = cityBySlug.get(slug);
+        if (!found) {
+          answer("Город не найден");
+          return;
+        }
+        city = found.name;
+      }
+      const res = patchNotificationSettings(db, { city }, scope);
+      const view = screen("city", scope);
+      answer(res.ok ? (city ? `Город: ${city}` : "Все города") : res.error);
       edit(view.text, view.reply_markup);
       return;
     }
@@ -810,7 +1243,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       answer("Жду файл");
       edit("📥 Импорт данных\nПришлите сюда файл sweep-transfer-v1.json до 1 МиБ. " +
         "После подтверждения добавятся новые поиски и обновятся настройки уведомлений.", {
-        inline_keyboard: [[{ text: "⬅️ В меню", callback_data: "menu" }]]
+        inline_keyboard: [[{ text: "🏠 В меню", callback_data: "menu" }]]
       });
       return;
     }
