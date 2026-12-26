@@ -5,13 +5,13 @@ import type { ListingDTO, ListingDetailDTO, Verdict } from "../../../shared/type
 import { api, type ListingSearch } from "../../lib/api";
 import {
   cx,
+  formatDateTime,
   formatDiscountToMarket,
   formatDurationMs,
   formatNumber,
   formatTenge,
   formatTimeSec,
   plural,
-  shortAgo,
   timeAgo
 } from "../../lib/format";
 import { normalizePriceInput, priceParam, priceRangeError } from "../../lib/priceFilter";
@@ -635,7 +635,12 @@ export function FeedView() {
                       <MapPin size={11} aria-hidden="true" /> {l.city}
                       {l.district ? ` · ${l.district}` : ""}
                     </span>
-                    <span className="signal__meta-item signal__meta-item--time">{shortAgo(l.caughtAt, now)} назад</span>
+                    <span
+                      className="signal__meta-item signal__meta-item--time"
+                      title="Дата и время создания объявления"
+                    >
+                      {formatDateTime(l.postedAt)}
+                    </span>
                     <span
                       className="signal__meta-item"
                       title="Возраст объявления на момент обнаружения"

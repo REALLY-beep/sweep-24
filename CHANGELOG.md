@@ -5,6 +5,13 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] — 2026-12-26
+
+### Changed
+
+- **Feed card creation date:** the interception feed card now shows the listing's creation date and time instead of the relative catch time. `FeedView` renders `formatDateTime(l.postedAt)` (local `DD.MM.YYYY HH:MM:SS`, sourced from OLX `created_time`) in the highlighted meta slot where `shortAgo(l.caughtAt, now)` + «назад» used to be, with the tooltip «Дата и время создания объявления». The other two metrics are unchanged: «возраст …» (`latencyMs`, age at detection) and «после обновления OLX …» (`discoveryLatencyMs`); the price-drop mark still uses the relative change time. The `shortAgo` import was removed from `FeedView` (the helper stays in `src/lib/format.ts`).
+- **Docs and version (1.0.2):** bumped to 1.0.2 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release artifacts are now `SWEEP-24-1.0.2-win32-x64.zip` and `SWEEP-24-Setup-1.0.2.exe`; `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx`, `AGENTS.md`, `COMPARISON.md` and `COMPARISON.ru.md` updated. No tests were added or changed: the suite remains **817 tests in 63 files**.
+
 ## [1.0.1] — 2026-12-26
 
 ### Added
