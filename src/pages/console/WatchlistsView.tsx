@@ -52,6 +52,8 @@ interface CreatedSearch {
   query: string;
   found: number;
   isQuery: boolean;
+  /** Поиск создан на паузе: на бесплатном тарифе уже активен другой поиск. */
+  pausedByLimit?: boolean;
 }
 
 function TokenChips({ tokens, small = false }: { tokens: ParsedQuery["tokens"]; small?: boolean }) {
@@ -242,7 +244,8 @@ export function WatchlistsView() {
         name: res.watchlist.name,
         query: res.watchlist.query,
         found,
-        isQuery
+        isQuery,
+        pausedByLimit: res.pausedByLimit === true
       });
       setName("");
       setQuery("");
@@ -261,6 +264,7 @@ export function WatchlistsView() {
 
   const toggle = async (w: WatchlistDTO) => {
     const next = !w.active;
+    setRuleNotice(null);
     watchlists.setData((prev) =>
       prev ? { items: prev.items.map((it) => (it.id === w.id ? { ...it, active: next } : it)) } : prev
     );
@@ -268,7 +272,9 @@ export function WatchlistsView() {
       await api.toggleWatchlist(w.id, next);
       watchlists.refresh();
       alerts.refresh();
-    } catch {
+    } catch (err) {
+      // 409 watchlist_limit: на бесплатном тарифе уже активен другой поиск.
+      setRuleNotice(err instanceof Error ? err.message : "Не удалось переключить поиск");
       watchlists.refresh();
       alerts.refresh();
     }
@@ -389,7 +395,17 @@ export function WatchlistsView() {
         notify: item.notify,
         minDiscountPct: item.minDiscountPct
       });
-      if (!item.active) {
+      let pausedByLimit = res.pausedByLimit === true;
+      if (item.active && pausedByLimit) {
+        // Возвращаем поиск в работу, если на бесплатном тарифе нет другого активного.
+        try {
+          await api.patchWatchlist(res.watchlist.id, { active: true });
+          pausedByLimit = false;
+        } catch {
+          // Другой поиск уже активен — восстановленный остаётся на паузе.
+        }
+      }
+      if (!item.active && !pausedByLimit) {
         try {
           await api.patchWatchlist(res.watchlist.id, { active: false });
         } catch {
@@ -397,7 +413,12 @@ export function WatchlistsView() {
         }
       }
       setUndoDelete(null);
-      setDeleteNotice({ type: "ok", text: `Поиск «${item.name}» восстановлен.` });
+      setDeleteNotice({
+        type: "ok",
+        text: pausedByLimit
+          ? `Поиск «${item.name}» восстановлен на паузе: на бесплатном тарифе активен только один поиск.`
+          : `Поиск «${item.name}» восстановлен.`
+      });
       watchlists.refresh();
       alerts.refresh();
     } catch (err) {
@@ -427,13 +448,18 @@ export function WatchlistsView() {
     setBulkNotice(null);
     try {
       const results = await Promise.allSettled(list.map((w) => api.toggleWatchlist(w.id, target)));
-      const failed = results.filter((r) => r.status === "rejected").length;
+      const failures = results.filter((r): r is PromiseRejectedResult => r.status === "rejected");
+      const failed = failures.length;
       watchlists.refresh();
       alerts.refresh();
       if (failed > 0) {
+        const first = failures[0]?.reason;
         setBulkNotice({
           type: "err",
-          text: `Не удалось переключить ${failed} из ${list.length} поисков — список обновлён.`
+          text:
+            first instanceof Error
+              ? `${first.message} Переключено ${list.length - failed} из ${list.length}.`
+              : `Не удалось переключить ${failed} из ${list.length} поисков — список обновлён.`
         });
       } else {
         setBulkNotice({
@@ -681,24 +707,37 @@ export function WatchlistsView() {
                   <Check size={15} />
                 </span>
                 <div className="created__body">
-                  <strong>Поиск создан · найдено {created.found}</strong>
+                  <strong>
+                    {created.pausedByLimit
+                      ? "Поиск создан на паузе"
+                      : `Поиск создан · найдено ${created.found}`}
+                  </strong>
                   <span className="created__query">«{created.name}»</span>
                   {created.name !== created.query && (
                     <span className="created__hint">Ключевые слова: «{created.query}»</span>
                   )}
-                  <span className="created__hint">
-                    {created.isQuery
-                      ? "Совпадения из проверки OLX уже в ленте; дальше пульт будет следить за новыми объявлениями."
-                      : "Проверены объявления за 24 часа; новые совпадения появятся в ленте автоматически."}
-                  </span>
+                  {created.pausedByLimit ? (
+                    <span className="created__hint">
+                      На бесплатном тарифе активен только один поиск. Включите этот поиск в списке справа
+                      (текущий встанет на паузу) или оформите подписку SWEEP (24) в «Настройках».
+                    </span>
+                  ) : (
+                    <span className="created__hint">
+                      {created.isQuery
+                        ? "Совпадения из проверки OLX уже в ленте; дальше пульт будет следить за новыми объявлениями."
+                        : "Проверены объявления за 24 часа; новые совпадения появятся в ленте автоматически."}
+                    </span>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  className="btn btn--sm btn--primary created__go"
-                  onClick={() => showMatches(created.watchlistId)}
-                >
-                  Показать совпадения <ArrowRight size={13} aria-hidden="true" />
-                </button>
+                {!created.pausedByLimit && (
+                  <button
+                    type="button"
+                    className="btn btn--sm btn--primary created__go"
+                    onClick={() => showMatches(created.watchlistId)}
+                  >
+                    Показать совпадения <ArrowRight size={13} aria-hidden="true" />
+                  </button>
+                )}
                 <button
                   type="button"
                   className="created__close"

@@ -24,6 +24,7 @@ import {
   unlinkSyncDevice
 } from "./syncClient";
 import type { SecretCipher } from "./telegramConnection";
+import { activateSubscription } from "./subscriptions";
 
 const NOW = 1_800_000_000_000;
 const REMOTE_URL = "http://127.0.0.1:4100";
@@ -78,6 +79,9 @@ function injectFetch(app: FastifyInstance): typeof fetch {
 
 function makeRemote(opts: { configured?: boolean; owner?: string } = {}) {
   const db = openDb(":memory:");
+  // Платный тариф владельца и Telegram-пользователя 42: синхронизация доступна только paid.
+  activateSubscription(db, undefined, 30, { now: NOW - 1000 });
+  activateSubscription(db, "42", 30, { now: NOW - 1000 });
   if (opts.configured !== false) {
     setMeta(db, K.provider, "personal");
     setMeta(db, K.username, USERNAME);
@@ -147,6 +151,7 @@ function useRemote(opts: { configured?: boolean; owner?: string } = {}) {
 
 function makeLocal(): Db {
   const db = openDb(":memory:");
+  activateSubscription(db, undefined, 30, { now: NOW - 1000 });
   cleanup.push(() => db.close());
   return db;
 }

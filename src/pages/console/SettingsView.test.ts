@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NotificationSettings, NotificationStatusDTO } from "../../../shared/notifications";
+import { DEFAULT_TARIFF_SETTINGS, type SubscriptionInfoDTO } from "../../../shared/subscription";
 import type { TelegramConnectionDTO } from "../../../shared/telegram";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import { SettingsView } from "./SettingsView";
@@ -93,10 +94,12 @@ function renderSettings(
   notifications: unknown,
   fastMode: unknown = poll({ enabled: false }),
   telegram: unknown = poll(CONNECTED),
-  sync: unknown = poll({ linked: false })
+  sync: unknown = poll({ linked: false }),
+  subscription: unknown = polling.empty(),
+  payments: unknown = polling.empty()
 ) {
   polling.index = 0;
-  polling.results = [notifications, fastMode, sync];
+  polling.results = [notifications, fastMode, sync, subscription, payments];
   outlet.context = {
     telegram,
     stats: poll({ ingestMode: "olx" }),
@@ -316,5 +319,54 @@ describe("SettingsView: канал на подключённом сервере"
     expect(html).not.toContain("Unauthorized");
     expect(html).toContain("Следующая попытка");
     expect(html).toContain("Последняя отправка");
+  });
+});
+
+describe("SettingsView: встроенная панель подписки", () => {
+  const SUBSCRIPTION: SubscriptionInfoDTO = {
+    plan: "free",
+    active: false,
+    banned: false,
+    banReason: null,
+    startedAt: null,
+    expiresAt: null,
+    remainingMs: 0,
+    daysLeft: 0,
+    price: { stars: 600, kzt: 4500, durationDays: 30 },
+    tariff: { ...DEFAULT_TARIFF_SETTINGS },
+    limits: { maxActiveWatchlists: 1, activeWatchlists: 1, totalWatchlists: 3 },
+    features: {
+      unlimitedWatchlists: false,
+      sync: false,
+      telegramNotifications: false,
+      digest: false,
+      fastMode: false
+    },
+    isAdmin: false
+  };
+
+  it("показывает панель подписки до настроек канала и не дублирует её", () => {
+    const html = renderSettings(
+      poll({ settings: SETTINGS, status: STATUS }),
+      poll({ enabled: false }),
+      poll(CONNECTED),
+      poll({ linked: false }),
+      poll(SUBSCRIPTION),
+      poll({ items: [] })
+    ).replace(/\u00a0/g, " ");
+    expect(html).toContain("Подписка SWEEP (24)");
+    expect(html).toContain("БЕСПЛАТНЫЙ ТАРИФ");
+    expect(html).toContain("ОТКРЫТЬ БОТА И ОПЛАТИТЬ STARS");
+    expect(html).toContain("ОТПРАВИТЬ ЧЕК KASPI");
+    expect(html.match(/id="set-subscription-title"/g)).toHaveLength(1);
+    const subscriptionAt = html.indexOf('id="set-subscription-title"');
+    const channelAt = html.indexOf('id="set-channel-title"');
+    const transferAt = html.indexOf('id="set-transfer-title"');
+    expect(subscriptionAt).toBeGreaterThan(-1);
+    expect(channelAt).toBeGreaterThan(subscriptionAt);
+    expect(transferAt).toBeGreaterThan(channelAt);
+    expect(html).toContain("Telegram и очередь");
+    expect(html).toContain("Fast-режим");
+    expect(html).toContain("Перенос данных");
   });
 });

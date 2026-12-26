@@ -22,14 +22,16 @@ import {
   type SyncWatchlistRecord
 } from "../../shared/sync";
 import type { ListingStatus } from "../../shared/types";
-import { getMeta, setMeta, withTransaction, type Db } from "../db";
+import { withTransaction, type Db } from "../db";
 import { parseQuery } from "../domain/normalize";
 import {
   getNotificationSettings,
   getNotificationSettingsUpdatedAt,
   saveNotificationSettings
 } from "./notifications";
-import { DEFAULT_PROFILE_ID, isDefaultUser, resolveUserId } from "./profiles";
+import { DEFAULT_PROFILE_ID, resolveUserId } from "./profiles";
+import { reconcileWatchlistLimit } from "./subscriptions";
+import { bumpSyncRevision } from "./syncRevision";
 
 export class SyncValidationError extends Error {
   constructor(message: string) {
@@ -38,25 +40,7 @@ export class SyncValidationError extends Error {
   }
 }
 
-const SYNC_REVISION_META_KEY = "sync_server_revision";
-
-function revisionKey(db: Db, userId?: string | number | null): string {
-  const scope = resolveUserId(db, userId);
-  return isDefaultUser(db, scope) ? SYNC_REVISION_META_KEY : `${SYNC_REVISION_META_KEY}:${scope}`;
-}
-
-export function getSyncRevision(db: Db, userId?: string | number | null): number {
-  const raw = Number(getMeta(db, revisionKey(db, userId)));
-  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) : 0;
-}
-
-export function bumpSyncRevision(db: Db, userId?: string | number | null): number {
-  return withTransaction(db, () => {
-    const next = getSyncRevision(db, userId) + 1;
-    setMeta(db, revisionKey(db, userId), String(next));
-    return next;
-  });
-}
+export { bumpSyncRevision, getSyncRevision } from "./syncRevision";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -539,6 +523,9 @@ export function mergeAndApplySyncSnapshot(
     const local = exportSyncSnapshot(db, scope, now);
     const merged = mergeSyncSnapshots(local, incoming);
     applySyncSnapshot(db, merged, scope, now);
+    // Если после слияния у бесплатного профиля оказалось несколько активных поисков,
+    // оставляем самый новый, остальные ставим на паузу (ревизию поднимем один раз ниже).
+    reconcileWatchlistLimit(db, scope, now, { bumpRevision: false });
     const revision = bumpSyncRevision(db, scope);
     const fresh = exportSyncSnapshot(db, scope, now);
     return { revision, snapshot: fresh };

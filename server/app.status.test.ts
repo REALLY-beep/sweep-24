@@ -85,28 +85,28 @@ describe("API статуса работы", () => {
     expect(body.mode).toBe("demo");
     expect(body.channel).toBe("public");
     expect(body.access.level).toBe("beta");
-    expect(body.access.label).toBe("БЕТА");
+    expect(body.access.label).toBe("РЕЛИЗ");
     expect(body.access.version).toBe("0.5.0");
     expect(body.checkedAt).toBe(now);
     expect(body.status).toBe("ok");
     expect(body.ok).toBe(true);
     expect(body.checks.length).toBeGreaterThanOrEqual(7);
     expect(body.checks.find((c) => c.id === "database")?.status).toBe("ok");
-    expect(body.checks.find((c) => c.id === "access")?.summary).toBe("БЕТА · ПУБЛИЧНАЯ СБОРКА");
+    expect(body.checks.find((c) => c.id === "access")?.summary).toBe("РЕЛИЗ · ПУБЛИЧНАЯ СБОРКА");
     expect(body.report).toContain("SWEEP (24) — статус работы");
     expect(body.report).toContain("Версия: 0.5.0");
     expect(body.report).toContain("Канал сборки: public (ПУБЛИЧНАЯ СБОРКА)");
   });
 
-  it("GET /api/access по умолчанию возвращает публичную бету и открытые реализованные возможности", async () => {
+  it("GET /api/access по умолчанию возвращает публичный релиз и открытые реализованные возможности", async () => {
     const app = await makeApp();
     const res = await app.inject({ method: "GET", url: "/api/access" });
     expect(res.statusCode).toBe(200);
     const body = res.json() as AccessStateDTO;
     expect(body).toMatchObject({
       level: "beta",
-      label: "БЕТА",
-      title: "Бета-версия",
+      label: "РЕЛИЗ",
+      title: "Релиз 1.0",
       beta: true,
       channel: rootPkg.channel ?? "public",
       version: rootPkg.version

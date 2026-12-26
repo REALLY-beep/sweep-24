@@ -14,6 +14,7 @@ import {
 import { CRAWL_RUN_RETENTION_MS, pruneListings, recordSweep, startSimulator, tickOnce } from "../ingest/simulator";
 import { seededRnd } from "./demo";
 import { getMeta, setMeta, withTransaction } from "../db";
+import { activateSubscription } from "../services/subscriptions";
 
 const NOW = 1_800_000_000_000;
 
@@ -207,6 +208,8 @@ describe("демо-тики и Telegram", () => {
     vi.stubGlobal("fetch", fetchMock);
     const db = openDb(":memory:");
     seedDemo(db, NOW, seededRnd(24));
+    // Демо-алерты попадают в очередь уведомлений только на платном тарифе.
+    activateSubscription(db, undefined, 30, { now: NOW - 1000 });
     const alerts = runUntilAlert(db, seededRnd(9));
     expect(alerts).toBeGreaterThan(0);
     // Сам тик больше не отправляет: сначала запись в очередь, отправкой занимается диспетчер.

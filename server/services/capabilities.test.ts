@@ -65,8 +65,8 @@ describe("нейтральная модель возможностей", () => {
       }
     }
     const beta = buildAccessState({ level: "beta", channel: "public", version: "0.6.0" });
-    expect(beta.label).toBe("БЕТА");
-    expect(beta.title).toBe("Бета-версия");
+    expect(beta.label).toBe("РЕЛИЗ");
+    expect(beta.title).toBe("Релиз 1.0");
     expect(beta.beta).toBe(true);
     expect(beta.capabilities.filter((c) => c.enabled)).toHaveLength(14);
   });
@@ -87,10 +87,11 @@ describe("нейтральная модель возможностей", () => {
     expect(isCapabilityEnabled(pro, "desktop.window")).toBe(true);
   });
 
-  it("getAccessState по умолчанию отдаёт публичную бету с версией из package.json", () => {
+  it("getAccessState по умолчанию отдаёт публичный релиз с версией из package.json", () => {
     const state = getAccessState();
     expect(state.level).toBe("beta");
-    expect(state.label).toBe("БЕТА");
+    expect(state.label).toBe("РЕЛИЗ");
+    expect(state.title).toBe("Релиз 1.0");
     expect(state.channel).toBe(rootPkg.channel ?? "public");
     expect(state.version).toBe(rootPkg.version);
     expect(state.beta).toBe(true);

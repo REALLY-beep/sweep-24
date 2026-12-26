@@ -2,13 +2,16 @@ import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { getMeta, openDb, recordListingPriceChange, setMeta, type Db } from "../db";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../../shared/notifications";
+import { DAY_MS } from "../../shared/subscription";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { TELEGRAM_DEVICE_LINK_TTL_MS, type DeviceLinkStartDTO } from "../../shared/devices";
 import { confirmDeviceLink, createDeviceLinkRequest, exchangeDevicePairCode, listDevices, pollDeviceLink } from "./deviceAuth";
 import { getFastModeState } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
+import { createStarsInvoice } from "./payments";
 import { getUserProfile } from "./profiles";
 import { createWatchlist, getWatchlists } from "./queries";
+import { activateSubscription, banUser, getSubscriptionRecord, getSubscriptionState, writeTariffSettings } from "./subscriptions";
 import type { SecretCipher } from "./telegramConnection";
 import { createTelegramBot, parseClockInput, parseDiscountInput, parsePriceInput } from "./telegramBot";
 
@@ -45,11 +48,13 @@ function cb(id: number, data: string, userId = 42, messageId = 10): Update {
 }
 
 async function runUpdates(
-  updates: Update[],
+  updates: Update[] | ((db: Db) => Update[]),
   opts: {
     setup?: (db: Db) => void;
     holdEdit?: boolean;
     fileJson?: string;
+    now?: () => number;
+    kaspiFetchImpl?: typeof fetch;
     onFastModeChanged?: () => void | Promise<void>;
   } = {}
 ) {
@@ -61,6 +66,7 @@ async function runUpdates(
   setMeta(db, K.chat, "42");
   setMeta(db, K.mini, "https://example.test/");
   opts.setup?.(db);
+  const resolvedUpdates = typeof updates === "function" ? updates(db) : updates;
 
   const calls: Call[] = [];
   let getUpdatesCount = 0;
@@ -96,7 +102,7 @@ async function runUpdates(
     }
     if (method === "getUpdates") {
       getUpdatesCount++;
-      const result = getUpdatesCount === 1 ? updates : [];
+      const result = getUpdatesCount === 1 ? resolvedUpdates : [];
       if (getUpdatesCount >= 2) resolveIdle();
       return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
     }
@@ -114,6 +120,8 @@ async function runUpdates(
     mode: "olx",
     secretCipher: cipher,
     fetchImpl: fakeFetch,
+    kaspiFetchImpl: opts.kaspiFetchImpl,
+    now: opts.now,
     onFastModeChanged: opts.onFastModeChanged
   });
   bot.start();
@@ -149,10 +157,12 @@ describe("Telegram-бот: меню и настройки", () => {
     expect(sent).toBeDefined();
     const mainButtons = flatButtons(sent!.body.reply_markup);
     expect(mainButtons.map((b) => b.callback_data)).toEqual([
-      "status", "alerts", "searches", "favorites", "settings", "devices", undefined
+      "status", "alerts", "searches", "favorites", "subscription", "settings", "devices", undefined, undefined
     ]);
     expect(mainButtons.find((b) => b.callback_data === "devices")?.text).toBe("💻 Подключенные устройства");
+    expect(mainButtons.find((b) => b.callback_data === "subscription")?.text).toBe("💳 Подписка");
     expect(mainButtons.find((b) => b.web_app?.url === "https://example.test/")?.text).toBe("🚀 Открыть пульт");
+    expect(mainButtons.find((b) => b.web_app?.url === "https://example.test/admin")?.text).toBe("🛠 Админка");
 
     const editedCall = calls.find((c) => c.method === "editMessageText");
     expect(editedCall).toBeDefined();
@@ -175,7 +185,7 @@ describe("Telegram-бот: меню и настройки", () => {
     expect(sent).toHaveLength(2);
     for (const message of sent) {
       expect(String(message.body.text)).toContain("/start");
-      expect(flatButtons(message.body.reply_markup)).toHaveLength(7);
+      expect(flatButtons(message.body.reply_markup)).toHaveLength(9);
     }
   });
 
@@ -190,7 +200,8 @@ describe("Telegram-бот: меню и настройки", () => {
       }
     });
     const friend = calls.filter((c) => c.method === "sendMessage" && c.body.chat_id === 43);
-    expect(flatButtons(friend[0].body.reply_markup)).toHaveLength(7);
+    expect(flatButtons(friend[0].body.reply_markup)).toHaveLength(8);
+    expect(flatButtons(friend[0].body.reply_markup).some((b) => b.web_app?.url === "https://example.test/admin")).toBe(false);
     expect(String(friend[1].body.text)).toContain("playstation 5");
     expect(String(friend[1].body.text)).not.toContain("ноутбук");
     expect(getUserProfile(db, "43")).toMatchObject({ chatId: "43", username: "friend", firstName: "Друг" });
@@ -610,7 +621,10 @@ describe("Telegram-бот: fast-режим и старая цена", () => {
       cb(3, "fast_mode"),
       cb(4, "fast_mode"),
       msg(5, "/fast")
-    ], { onFastModeChanged: changed });
+    ], {
+      onFastModeChanged: changed,
+      setup: (db) => { activateSubscription(db, "42", 30); }
+    });
 
     const sent = calls.filter((c) => c.method === "sendMessage");
     expect(sent).toHaveLength(3);
@@ -631,7 +645,10 @@ describe("Telegram-бот: fast-режим и старая цена", () => {
     expect(changed).toHaveBeenCalledTimes(3);
     expect(getFastModeState(db).enabled).toBe(true);
 
-    const explicit = await runUpdates([msg(1, "/fast выкл"), msg(2, "/fast вкл"), msg(3, "/fast"), msg(4, "/fast maybe")]);
+    const explicit = await runUpdates(
+      [msg(1, "/fast выкл"), msg(2, "/fast вкл"), msg(3, "/fast"), msg(4, "/fast maybe")],
+      { setup: (db) => { activateSubscription(db, "42", 30); } }
+    );
     expect(getFastModeState(explicit.db).enabled).toBe(false);
     const replies = explicit.calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
     expect(replies[0]).toContain("Fast-режим выключен");
@@ -652,6 +669,8 @@ describe("Telegram-бот: fast-режим и старая цена", () => {
     ], {
       onFastModeChanged: changed,
       setup: (db) => {
+        activateSubscription(db, "42", 30);
+        activateSubscription(db, "43", 30);
         createWatchlist(db, "iphone 13", 1);
         createWatchlist(db, "ноутбук", 1, {}, "43");
         const insertLot = (id: string, title: string, price: number, favorite: boolean) => {
@@ -694,6 +713,371 @@ describe("Telegram-бот: fast-режим и старая цена", () => {
       expect(text).toContain("Ноутбук ASUS");
       expect(text).not.toContain("iPhone 13 128GB");
       expect(text).not.toContain("▼ было");
+    }
+  });
+});
+
+describe("Telegram-бот: подписка, Stars и Kaspi", () => {
+  const receiptText = (operationId: string, dateMs = NOW - 3600_000) =>
+    [
+      "Kaspi чек",
+      `Номер операции: ${operationId}`,
+      "Сумма: 4 500 ₸",
+      `Дата: ${new Date(dateMs).toISOString()}`
+    ].join("\n");
+
+  const photoMessage = (id: number, fileIds: string[], userId = 42): Update => ({
+    update_id: id,
+    message: {
+      from: { id: userId },
+      chat: { type: "private", id: userId },
+      photo: fileIds.map((file_id) => ({ file_id }))
+    }
+  });
+
+  const docMessage = (
+    id: number,
+    doc: { file_id: string; file_name?: string; file_size?: number; mime_type?: string },
+    userId = 42
+  ): Update => ({
+    update_id: id,
+    message: {
+      from: { id: userId },
+      chat: { type: "private", id: userId },
+      document: doc
+    }
+  });
+
+  it("показывает экран подписки free/paid, цены и кнопки Stars/Kaspi; админка только владельцу", async () => {
+    const { calls } = await runUpdates([
+      cb(1, "subscription"),
+      cb(2, "subscription", 43),
+      msg(3, "/subscription")
+    ], {
+      setup: (db) => { activateSubscription(db, "42", 30, { now: NOW }); },
+      now: () => NOW
+    });
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(2);
+    expect(String(edits[0].body.text)).toContain("платный (paid)");
+    expect(String(edits[0].body.text)).toContain("осталось 30 дн.");
+    expect(String(edits[0].body.text)).toContain("600 ⭐");
+    expect(String(edits[0].body.text)).toContain("4 500 ₸");
+    const ownerButtons = flatButtons(edits[0].body.reply_markup);
+    expect(ownerButtons.find((b) => b.callback_data === "sub:stars")?.text).toContain("600 ⭐");
+    expect(ownerButtons.find((b) => b.callback_data === "sub:kaspi")?.text).toContain("Kaspi");
+    expect(ownerButtons.some((b) => b.web_app?.url === "https://example.test/admin")).toBe(true);
+
+    const friendText = String(edits[1].body.text);
+    expect(friendText).toContain("бесплатный (free)");
+    expect(friendText).toContain("поиска");
+    const friendButtons = flatButtons(edits[1].body.reply_markup);
+    expect(friendButtons.some((b) => b.callback_data === "sub:stars")).toBe(true);
+    expect(friendButtons.some((b) => b.callback_data === "sub:kaspi")).toBe(true);
+    expect(friendButtons.some((b) => b.web_app?.url === "https://example.test/admin")).toBe(false);
+
+    const sent = calls.filter((c) => c.method === "sendMessage");
+    expect(sent).toHaveLength(1);
+    expect(String(sent[0].body.text)).toContain("💳 Подписка SWEEP (24)");
+    expect(calls.some((c) => c.method === "answerCallbackQuery" && String(c.body.text).includes("Подписка"))).toBe(false);
+  });
+
+  it("создаёт счёт Stars и отправляет sendInvoice с XTR, payload и ценой 600", async () => {
+    const { db, calls } = await runUpdates([cb(1, "sub:stars")], { now: () => NOW });
+    const invoiceCall = calls.find((c) => c.method === "sendInvoice");
+    expect(invoiceCall).toBeDefined();
+    const row = db.prepare("SELECT * FROM payments WHERE provider = 'stars'").get() as {
+      id: number; user_id: string; status: string; amount: number; currency: string; invoice_payload: string;
+    };
+    expect(row.status).toBe("pending");
+    expect(row.user_id).toBe("default");
+    expect(row.amount).toBe(600);
+    expect(row.currency).toBe("XTR");
+    expect(invoiceCall!.body).toMatchObject({
+      chat_id: 42,
+      currency: "XTR",
+      provider_token: "",
+      payload: row.invoice_payload,
+      title: "SWEEP (24) — подписка на 30 дн.",
+      prices: [{ label: "Подписка SWEEP (24)", amount: 600 }]
+    });
+    expect(String(invoiceCall!.body.description)).toContain("fast-режим");
+    expect(invoiceCall!.body.payload).toMatch(/^sw24_[0-9a-f]+$/);
+    expect(calls.some((c) => c.method === "answerCallbackQuery" && c.body.text === "Счёт Stars отправлен")).toBe(true);
+  });
+
+  it("при ошибке создания счёта (бан) не шлёт sendInvoice и показывает ошибку", async () => {
+    const { calls } = await runUpdates([cb(1, "sub:stars", 43)], {
+      now: () => NOW,
+      setup: (db) => { banUser(db, "43", { reason: "Нарушение", now: NOW }); }
+    });
+    expect(calls.some((c) => c.method === "sendInvoice")).toBe(false);
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(String(edit!.body.text)).toContain("Отправка платежей ограничена: пользователь заблокирован");
+  });
+
+  it("отвечает на pre_checkout_query: подтверждает корректный счёт и отклоняет неверную сумму", async () => {
+    const { calls } = await runUpdates((db) => {
+      const inv = createStarsInvoice(db, "42", { now: NOW });
+      const payload = inv.ok ? inv.invoice.payload : "";
+      return [
+        {
+          update_id: 1,
+          pre_checkout_query: {
+            id: "pcq-1",
+            from: { id: 42 },
+            currency: "XTR",
+            total_amount: 600,
+            invoice_payload: payload
+          }
+        },
+        {
+          update_id: 2,
+          pre_checkout_query: {
+            id: "pcq-2",
+            from: { id: 42 },
+            currency: "XTR",
+            total_amount: 1,
+            invoice_payload: payload
+          }
+        }
+      ];
+    }, { now: () => NOW });
+    const answers = calls.filter((c) => c.method === "answerPreCheckoutQuery");
+    expect(answers).toHaveLength(2);
+    expect(answers[0].body).toEqual({ pre_checkout_query_id: "pcq-1", ok: true });
+    expect(answers[1].body).toMatchObject({
+      pre_checkout_query_id: "pcq-2",
+      ok: false,
+      error_message: "Сумма счёта не совпадает"
+    });
+    expect(calls.some((c) => c.method === "getUpdates" && Array.isArray(c.body.allowed_updates) &&
+      (c.body.allowed_updates as string[]).includes("pre_checkout_query"))).toBe(true);
+  });
+
+  it("завершает successful_payment, продлевает на 30 дней и не продлевает повторно тот же платёж", async () => {
+    const { db, calls } = await runUpdates((db) => {
+      const inv = createStarsInvoice(db, "42", { now: NOW });
+      const payload = inv.ok ? inv.invoice.payload : "";
+      const paymentMessage = (id: number): Update => ({
+        update_id: id,
+        message: {
+          from: { id: 42 },
+          chat: { type: "private", id: 42 },
+          successful_payment: {
+            currency: "XTR",
+            total_amount: 600,
+            invoice_payload: payload,
+            telegram_payment_charge_id: "tg-charge-1",
+            provider_payment_charge_id: "prov-1"
+          }
+        }
+      });
+      return [paymentMessage(1), paymentMessage(2)];
+    }, { now: () => NOW });
+    const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toContain("Оплата Telegram Stars получена");
+    expect(sent[0]).toContain("Подписка действует до");
+    expect(sent[1]).toContain("уже был учтён");
+    expect(getSubscriptionRecord(db, "42")?.expiresAt).toBe(NOW + 30 * DAY_MS);
+    expect(getSubscriptionState(db, "42", NOW).plan).toBe("paid");
+    const payment = db.prepare("SELECT status, telegram_payment_charge_id FROM payments WHERE provider = 'stars'").get() as {
+      status: string; telegram_payment_charge_id: string | null;
+    };
+    expect(payment).toEqual({ status: "approved", telegram_payment_charge_id: "tg-charge-1" });
+  });
+
+  it("показывает ошибку при successful_payment с неверной суммой и не активирует подписку", async () => {
+    const { db, calls } = await runUpdates((db) => {
+      const inv = createStarsInvoice(db, "42", { now: NOW });
+      const payload = inv.ok ? inv.invoice.payload : "";
+      return [{
+        update_id: 1,
+        message: {
+          from: { id: 42 },
+          chat: { type: "private", id: 42 },
+          successful_payment: {
+            currency: "XTR",
+            total_amount: 1,
+            invoice_payload: payload,
+            telegram_payment_charge_id: "tg-charge-bad"
+          }
+        }
+      }];
+    }, { now: () => NOW });
+    const text = String(calls.find((c) => c.method === "sendMessage")!.body.text);
+    expect(text).toContain("Не удалось учесть оплату Stars");
+    expect(getSubscriptionRecord(db, "42")).toBeNull();
+  });
+
+  it("по кнопке Kaspi показывает реквизиты и ждёт чек (текст)", async () => {
+    const { db, calls } = await runUpdates([cb(1, "sub:kaspi")], {
+      now: () => NOW,
+      setup: (db) => {
+        writeTariffSettings(db, {
+          kaspiPhone: "+7 700 123 45 67",
+          kaspiDetails: "В комментарии укажите Telegram ID."
+        }, NOW);
+      }
+    });
+    const edit = calls.find((c) => c.method === "editMessageText");
+    const text = String(edit!.body.text);
+    expect(text).toContain("SWEEP (24)");
+    expect(text).toContain("4 500 ₸");
+    expect(text).toContain("30 дн.");
+    expect(text).toContain("+7 700 123 45 67");
+    expect(text).toContain("В комментарии укажите Telegram ID.");
+    expect(getMeta(db, K.input)).toBe("subscription:kaspi");
+    expect(flatButtons(edit!.body.reply_markup).some((b) => b.callback_data === "subscription")).toBe(true);
+  });
+
+  it("принимает Kaspi-чек текстом, очищает ожидание и сохраняет pending-платёж", async () => {
+    const { db, calls } = await runUpdates([
+      cb(1, "sub:kaspi"),
+      msg(2, receiptText("OP123456"))
+    ], { now: () => NOW });
+    const sent = calls.find((c) => c.method === "sendMessage");
+    expect(String(sent!.body.text)).toContain("✅ Чек принят на проверку");
+    expect(getMeta(db, K.input)).toBeNull();
+    const row = db.prepare("SELECT provider, status, amount, operation_id, receipt_kind FROM payments").get() as {
+      provider: string; status: string; amount: number; operation_id: string | null; receipt_kind: string | null;
+    };
+    expect(row).toEqual({ provider: "kaspi", status: "pending", amount: 4500, operation_id: "OP123456", receipt_kind: "text" });
+  });
+
+  it("проверяет ссылку-чек через kaspiFetchImpl и не использует его для Telegram API", async () => {
+    const kaspiUrls: string[] = [];
+    const kaspiFetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      kaspiUrls.push(url);
+      return new Response(
+        `<html><body><h1>Чек Kaspi</h1><p>Номер операции: OP654321</p><p>Сумма: 4 500 ₸</p></body></html>`,
+        { status: 200, headers: { "content-type": "text/html" } }
+      );
+    }) as typeof fetch;
+    const { db, calls } = await runUpdates([
+      cb(1, "sub:kaspi"),
+      msg(2, `${receiptText("OP654321")}\nhttps://kaspi.kz/receipt/OP654321`)
+    ], { now: () => NOW, kaspiFetchImpl: kaspiFetch });
+    expect(kaspiUrls).toEqual(["https://kaspi.kz/receipt/OP654321"]);
+    const sent = calls.find((c) => c.method === "sendMessage");
+    expect(String(sent!.body.text)).toContain("✅ Чек принят на проверку");
+    const row = db.prepare("SELECT status, operation_id, public_page_status, receipt_url FROM payments").get() as {
+      status: string; operation_id: string; public_page_status: string; receipt_url: string;
+    };
+    expect(row).toEqual({
+      status: "pending",
+      operation_id: "OP654321",
+      public_page_status: "verified",
+      receipt_url: "https://kaspi.kz/receipt/OP654321"
+    });
+  });
+
+  it("принимает фото-чек (последний file_id) и PDF-документ как ручную проверку", async () => {
+    const { db, calls } = await runUpdates([
+      cb(1, "sub:kaspi"),
+      photoMessage(2, ["small-file", "large-file"]),
+      cb(3, "sub:kaspi"),
+      docMessage(4, { file_id: "pdf-file-1", file_name: "receipt.pdf", mime_type: "application/pdf" })
+    ], { now: () => NOW });
+    const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(sent).toHaveLength(2);
+    expect(sent.every((t) => t.includes("✅ Чек принят на проверку"))).toBe(true);
+    const rows = db.prepare("SELECT receipt_kind, file_id, file_name, status, risk_flags FROM payments ORDER BY id").all() as {
+      receipt_kind: string; file_id: string; file_name: string | null; status: string; risk_flags: string;
+    }[];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ receipt_kind: "photo", file_id: "large-file", status: "pending" });
+    expect(rows[1]).toMatchObject({
+      receipt_kind: "document",
+      file_id: "pdf-file-1",
+      file_name: "receipt.pdf",
+      status: "pending"
+    });
+    expect(JSON.parse(rows[0].risk_flags)).toContain("manual_review");
+    expect(getMeta(db, K.input)).toBeNull();
+  });
+
+  it("сообщает о повторной отправке того же чека и не создаёт второй платёж", async () => {
+    const { db, calls } = await runUpdates([
+      cb(1, "sub:kaspi"),
+      msg(2, receiptText("OP777777")),
+      cb(3, "sub:kaspi"),
+      msg(4, receiptText("OP777777"))
+    ], { now: () => NOW });
+    const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toContain("✅ Чек принят на проверку");
+    expect(sent[1]).toContain("уже отправлен");
+    const count = db.prepare("SELECT COUNT(*) AS n FROM payments WHERE provider = 'kaspi'").get() as { n: number };
+    expect(count.n).toBe(1);
+  });
+
+  it("сообщает об ошибке чека Kaspi (неверная сумма) и сохраняет ожидание ввода", async () => {
+    const { db, calls } = await runUpdates([
+      cb(1, "sub:kaspi"),
+      msg(2, receiptText("OP888888").replace("4 500 ₸", "1 000 ₸"))
+    ], { now: () => NOW });
+    const sent = calls.find((c) => c.method === "sendMessage");
+    expect(String(sent!.body.text)).toContain("⚠️");
+    expect(String(sent!.body.text)).toContain("не совпадает");
+    expect(getMeta(db, K.input)).toBe("subscription:kaspi");
+  });
+
+  it("не ломает импорт sweep-transfer-v1.json, пока бот ждёт чек Kaspi", async () => {
+    const transfer = JSON.stringify({
+      format: "sweep-transfer", version: 1, exportedAt: 1, mode: "olx",
+      watchlists: [{ query: "ноутбук", name: "ноут", active: true, notify: true, minDiscountPct: null }],
+      notificationSettings: { ...DEFAULT_NOTIFICATION_SETTINGS, filter: "deals" },
+      listingStates: []
+    });
+    const { db, calls } = await runUpdates([
+      cb(1, "sub:kaspi"),
+      docMessage(2, {
+        file_id: "doc-json",
+        file_name: "sweep-transfer-v1.json",
+        file_size: transfer.length
+      })
+    ], { now: () => NOW, fileJson: transfer });
+    const sent = calls.find((c) => c.method === "sendMessage");
+    expect(String(sent!.body.text)).toContain("Новых поисков: 1");
+    expect(db.prepare("SELECT COUNT(*) AS n FROM payments").get()).toEqual({ n: 0 });
+  });
+
+  it("не переключает fast-режим на бесплатном тарифе ни командой, ни кнопкой", async () => {
+    const changed = vi.fn();
+    const { db, calls } = await runUpdates([
+      msg(1, "/fast"),
+      msg(2, "/fast вкл"),
+      cb(3, "fast_mode")
+    ], { now: () => NOW, onFastModeChanged: changed });
+    const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(sent).toHaveLength(2);
+    for (const text of sent) expect(text).toContain("только на платном тарифе");
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(String(edit!.body.text)).toContain("только на платном тарифе");
+    expect(getMeta(db, "fast_mode")).toBeNull();
+    expect(getFastModeState(db).enabled).toBe(false);
+    expect(changed).not.toHaveBeenCalled();
+  });
+
+  it("импортирует модули бота и платежей без сетевых запросов", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => {
+      throw new Error("network must not be used on import");
+    });
+    try {
+      vi.resetModules();
+      const bot = await import("./telegramBot");
+      const payments = await import("./payments");
+      const subscriptions = await import("./subscriptions");
+      expect(typeof bot.createTelegramBot).toBe("function");
+      expect(typeof payments.submitKaspiReceipt).toBe("function");
+      expect(typeof subscriptions.getSubscriptionState).toBe("function");
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+      vi.resetModules();
     }
   });
 });

@@ -21,6 +21,8 @@ import { matchListing } from "../domain/matcher";
 import { DEFAULT_PROFILE_ID, resolveUserId } from "./profiles";
 import { parseQuery } from "../domain/normalize";
 import { getNotificationStatus } from "./notifications";
+import { isPaidActive } from "./subscriptions";
+import { FREE_MAX_ACTIVE_WATCHLISTS } from "../../shared/subscription";
 import { fuzzyTokenEquals, norm, translit, words } from "../domain/text";
 import type { Valuation } from "../domain/valuation";
 import { syncWatchlistKey } from "../../shared/sync";
@@ -476,6 +478,18 @@ export const MAX_WATCHLISTS = 40;
 export const MAX_WATCHLIST_QUERY_LENGTH = 240;
 export const MAX_WATCHLIST_NAME_LENGTH = 80;
 
+/** Попытка включить второй активный поиск на бесплатном тарифе (API отвечает 409). */
+export class WatchlistLimitError extends Error {
+  readonly code = "watchlist_limit";
+  readonly status = 409;
+  constructor(
+    message = "На бесплатном тарифе активен только один поиск. Поставьте другой на паузу или оформите подписку SWEEP (24)."
+  ) {
+    super(message);
+    this.name = "WatchlistLimitError";
+  }
+}
+
 /** Нормализация названия поиска: схлопнуть пробелы и обрезать края; пустое → null. */
 export function normalizeWatchlistName(raw: string): string | null {
   const clean = raw.replace(/\s+/g, " ").trim();
@@ -525,7 +539,7 @@ export function createWatchlist(
   now: number = Date.now(),
   opts: WatchlistCreateOptions = {},
   userId?: string
-): { ok: true; data: { watchlist: WatchlistDTO; retroMatched: number; checked: number } } | { ok: false; error: string } {
+): { ok: true; data: { watchlist: WatchlistDTO; retroMatched: number; checked: number; pausedByLimit?: boolean } } | { ok: false; error: string } {
   const validated = validateWatchlistQuery(query, { minLength: 3 });
   if (!validated.ok) return validated;
   const clean = validated.clean;
@@ -549,16 +563,23 @@ export function createWatchlist(
 
   // Создание поиска, точечная ретро-проверка только по нему и счётчики — одной транзакцией
   const created = withTransaction(db, () => {
+    // На бесплатном тарифе активным может быть только один поиск: новый создаётся
+    // на паузе, а пользователь сам решает, какой оставить активным.
+    const activeCount = Number(
+      (db.prepare("SELECT COUNT(*) AS n FROM watchlists WHERE user_id = ? AND active = 1").get(scope) as { n: number }).n
+    );
+    const pausedByLimit = !isPaidActive(db, scope, now) && activeCount >= FREE_MAX_ACTIVE_WATCHLISTS;
     const res = db
       .prepare(
         `INSERT INTO watchlists(user_id, query, name, parsed_json, active, notify, min_discount_pct, created_at, matches_total, updated_at)
-         VALUES (?, ?, ?, ?, 1, ?, ?, ?, 0, ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
       )
       .run(
         scope,
         clean,
         cleanName,
         JSON.stringify(parsed),
+        pausedByLimit ? 0 : 1,
         opts.notify === false ? 0 : 1,
         opts.minDiscountPct == null ? null : opts.minDiscountPct,
         now,
@@ -566,6 +587,11 @@ export function createWatchlist(
       );
     const id = Number(res.lastInsertRowid);
     db.prepare("DELETE FROM watchlist_tombstones WHERE user_id = ? AND key = ?").run(scope, syncWatchlistKey(clean));
+
+    if (pausedByLimit) {
+      const wl = getWatchlists(db, scope).find((w) => w.id === id) ?? null;
+      return { wl, retroMatched: 0, checked: 0, pausedByLimit: true };
+    }
 
     const recent = db
       .prepare("SELECT id, model_key, model_name, storage_gb, price, city, title, description, condition FROM listings WHERE caught_at >= ? ORDER BY caught_at ASC")
@@ -606,11 +632,19 @@ export function createWatchlist(
       db.prepare("UPDATE watchlists SET matches_total = matches_total + ? WHERE id = ?").run(retroMatched, id);
     }
     const wl = getWatchlists(db, scope).find((w) => w.id === id) ?? null;
-    return { wl, retroMatched, checked: recent.length };
+    return { wl, retroMatched, checked: recent.length, pausedByLimit: false };
   });
 
   if (!created.wl) return { ok: false, error: "Не удалось создать поиск" };
-  return { ok: true, data: { watchlist: created.wl, retroMatched: created.retroMatched, checked: created.checked } };
+  return {
+    ok: true,
+    data: {
+      watchlist: created.wl,
+      retroMatched: created.retroMatched,
+      checked: created.checked,
+      ...(created.pausedByLimit ? { pausedByLimit: true } : {})
+    }
+  };
 }
 
 export function setWatchlistActive(db: Db, id: number, active: boolean, userId?: string): boolean {
@@ -661,6 +695,12 @@ export function updateWatchlist(
     const existing = db.prepare("SELECT query FROM watchlists WHERE id = ? AND user_id = ?")
       .get(id, scope) as { query: string } | undefined;
     if (!existing) return false;
+    if (patch.active === true && !isPaidActive(db, scope, now)) {
+      const otherActive = db
+        .prepare("SELECT 1 AS x FROM watchlists WHERE user_id = ? AND active = 1 AND id != ? LIMIT 1")
+        .get(scope, id);
+      if (otherActive) throw new WatchlistLimitError();
+    }
     const res = db.prepare(`UPDATE watchlists SET ${sets.join(", ")} WHERE id = ? AND user_id = ?`)
       .run(...args, id, scope);
     if (Number(res.changes) <= 0) return false;

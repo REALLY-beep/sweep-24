@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react";
+﻿import { useEffect, useState } from "react";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
-import { Activity, ArrowLeft, BellRing, CircleHelp, FileText, ListFilter, Map as MapIcon } from "lucide-react";
+import { Activity, ArrowLeft, BellRing, CircleHelp, FileText, ListFilter, Map as MapIcon, ShieldCheck } from "lucide-react";
 import { api } from "../../lib/api";
 import { APP_VERSION, BUILD_CHANNEL_LABEL, IS_PERSONAL_BUILD } from "../../lib/build";
 import { hasSeenOnboarding } from "../../lib/onboarding";
@@ -9,7 +9,7 @@ import { usePolling } from "../../lib/usePolling";
 import { useNow } from "../../lib/useNow";
 import { cx, formatClock, formatDate } from "../../lib/format";
 import { Barcode, Brand, Led } from "../../components/ui";
-import { BetaBadge } from "../../components/BetaBadge";
+import { VersionBadge } from "../../components/VersionBadge";
 import { ThemeToggle } from "../../components/ThemeToggle";
 import { Onboarding } from "../../components/Onboarding";
 import { StatusModal } from "../../components/StatusModal";
@@ -84,6 +84,17 @@ export function ConsoleLayout() {
   const watchlistsPoll = usePolling(api.watchlists, 9000, []);
   // На странице покрытия журнал нужен чаще; в остальных разделах достаточно 12 секунд.
   const coveragePoll = usePolling(api.coverage, key === "coverage" ? 5000 : 12000, []);
+  // Статус подписки в каркасе: тариф в системной плате и ссылка «Админка» владельцу.
+  const subscriptionPoll = usePolling(api.subscription, 15000, []);
+  const subscription = subscriptionPoll.data;
+  const isAdmin = subscription?.isAdmin === true;
+  const subscriptionLabel = !subscription
+    ? "—"
+    : subscription.banned
+      ? "ЗАБЛОКИРОВАНА"
+      : subscription.plan === "paid"
+        ? `ПЛАТНЫЙ · ${subscription.daysLeft} ДН.`
+        : "БЕСПЛАТНЫЙ";
   const { data: stats, error: statsError, lastSuccessAt: statsAt } = statsPoll;
   const { data: watchlists, error: watchlistsError } = watchlistsPoll;
   const { data: coverage, error: coverageError } = coveragePoll;
@@ -171,6 +182,12 @@ export function ConsoleLayout() {
               {n.key === "watchlists" ? "Поиски" : n.label}
             </NavLink>
           ))}
+          {isAdmin && (
+            <NavLink to="/admin">
+              <ShieldCheck size={19} aria-hidden="true" />
+              Админ
+            </NavLink>
+          )}
         </nav>
       ) : <aside className="sidebar">
         <div className="sidebar__brand">
@@ -180,7 +197,7 @@ export function ConsoleLayout() {
           <span>
             МОДЕЛЬ SWEEP-24{IS_PERSONAL_BUILD && " · PERSONAL BUILD"} · {BUILD_CHANNEL_LABEL} {APP_VERSION}
           </span>
-          <BetaBadge size="sm" />
+          <VersionBadge size="sm" />
         </div>
 
         <nav className="nav" aria-label="Разделы пульта">
@@ -203,6 +220,16 @@ export function ConsoleLayout() {
               )}
             </NavLink>
           ))}
+          {isAdmin && (
+            <NavLink
+              to="/admin"
+              className={({ isActive }) => cx("nav__item", isActive && "is-active")}
+            >
+              <span className="nav__index">06</span>
+              <ShieldCheck size={15} strokeWidth={1.8} aria-hidden="true" />
+              <span className="nav__label">Админка</span>
+            </NavLink>
+          )}
         </nav>
 
         <div className="sidebar__spacer" />
@@ -248,6 +275,10 @@ export function ConsoleLayout() {
               <dd>{stats?.watchlistsActive ?? "—"} АКТИВНЫХ</dd>
             </div>
             <div>
+              <dt>ПОДПИСКА</dt>
+              <dd>{subscriptionLabel}</dd>
+            </div>
+            <div>
               <dt>TELEGRAM</dt>
               <dd>
                 {telegramLabel}
@@ -279,7 +310,7 @@ export function ConsoleLayout() {
           <div className="topbar__title">
             <span className="kicker-row">
               <span className="mono-label topbar__index">{meta.index}</span>
-              <BetaBadge size="sm" />
+              <VersionBadge size="sm" />
             </span>
             <h1>{mini && key === "settings" ? "Уведомления" : meta.title}</h1>
             <p className="topbar__sub">{meta.sub}</p>
@@ -334,7 +365,7 @@ export function ConsoleLayout() {
 
         <footer className="console-foot mono-label">
           <span>
-            SWEEP (24) · SWEEP-24 · {BUILD_CHANNEL_LABEL} · {APP_VERSION} <BetaBadge size="sm" />
+            SWEEP (24) · SWEEP-24 · {BUILD_CHANNEL_LABEL} · {APP_VERSION} <VersionBadge size="sm" />
           </span>
           <span>
             ИСТОЧНИК:{" "}

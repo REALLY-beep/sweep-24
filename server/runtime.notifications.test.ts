@@ -6,6 +6,7 @@ import { openDb } from "./db";
 import { seededRnd } from "./domain/demo";
 import { seedDemo } from "./domain/seed";
 import { startRadar, type RadarInstance } from "./runtime";
+import { activateSubscription } from "./services/subscriptions";
 
 const ENV_KEYS = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALLOW_DEMO"] as const;
 let savedEnv: Record<string, string | undefined> = {};
@@ -50,6 +51,8 @@ describe("runtime: жизненный цикл диспетчера уведом
 
     const seed = openDb(file);
     seedDemo(seed, now, seededRnd(24));
+    // Уведомления доставляются только на платном тарифе.
+    activateSubscription(seed, undefined, 30, { now: now - 1000 });
     const listing = seed.prepare("SELECT id FROM listings ORDER BY caught_at DESC LIMIT 1").get() as { id: string };
     seed
       .prepare(

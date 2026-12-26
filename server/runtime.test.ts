@@ -315,7 +315,7 @@ describe("встроенный сервер: статика, CSP, API и ост�
     expect(instance!.url).toBe(`http://127.0.0.1:${instance!.port}`);
     expect(instance!.channel).toBe("public");
     expect(instance!.access.level).toBe("beta");
-    expect(instance!.access.label).toBe("БЕТА");
+    expect(instance!.access.label).toBe("РЕЛИЗ");
     expect(instance!.isIngestRunning()).toBe(true);
     expect(logs.some((l) => l.includes("демо-база создана"))).toBe(true);
     expect(logs.some((l) => l.includes("[sweep] ядро запущено"))).toBe(true);

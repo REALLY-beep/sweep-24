@@ -14,8 +14,17 @@ import {
   saveQueryFrontiers
 } from "./queryWatch";
 import { OlxKzAdapter, type FetchLike, type OlxFeedBatch } from "../ingest/olx";
+import { activateSubscription } from "./subscriptions";
 
 const NOW = 1_800_000_000_000;
+
+/** База с активной подпиской владельца: сценарии проверяют платные возможности. */
+function paidDb(): Db {
+  const db = openDb(":memory:");
+  // Годовой запас: отдельные сценарии (ретеншн) прогоняют время на 30+ дней вперёд.
+  activateSubscription(db, undefined, 365, { now: NOW - 1000 });
+  return db;
+}
 const API = "https://www.olx.kz/api/v1/offers/";
 
 function count(db: Db, table: "listings" | "alerts" | "notifications"): number {
@@ -114,7 +123,7 @@ afterAll(() => {
 
 describe("queryWatch: проверка поисков без модели", () => {
   it("проверяет конкретную модель телефона за пределами суточной ленты и сохраняет только совпадения", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       const query = "айфон 13 pro 256 до 250к не битый";
       addWatchlist(db, query);
@@ -139,7 +148,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("сохраняет выдачу за первой страницей и продолжает с правильного смещения после ошибки OLX", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "playstation 5");
       const [target] = getActiveQueryWatchlists(db);
@@ -171,7 +180,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("за одну проверку дочитывает несколько страниц, дедуплицирует повторы и возвращает курсор", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "playstation 5");
       const [target] = getActiveQueryWatchlists(db);
@@ -225,7 +234,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("не начинает новые страницы после deadline и сохраняет курсор", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "playstation 5");
       const [target] = getActiveQueryWatchlists(db);
@@ -259,7 +268,7 @@ describe("queryWatch: проверка поисков без модели", () =
 
   it("останавливает глубокий обход, если deadline истёк во время паузы между страницами", async () => {
     vi.useFakeTimers();
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "playstation 5");
       const [target] = getActiveQueryWatchlists(db);
@@ -295,7 +304,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("считает заполненную страницу без links.next продолжением выдачи", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const [target] = getActiveQueryWatchlists(db);
@@ -330,7 +339,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("сохраняет и загружает курсоры глубокого обхода, игнорируя битые данные", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       expect(loadQueryDeepOffsets(db).size).toBe(0);
       saveQueryDeepOffsets(db, new Map([[7, 150], [9, 50]]));
@@ -345,7 +354,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("сохраняет и загружает границы frontier, игнорируя битые данные", () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       expect(loadQueryFrontiers(db).size).toBe(0);
       saveQueryFrontiers(db, new Map([[7, NOW - 60_000], [9, NOW - 120_000]]));
@@ -364,7 +373,7 @@ describe("queryWatch: проверка поисков без модели", () =
 
   it("цикл запоминает курсор глубокого обхода в БД и продолжает с него после перезапуска", async () => {
     vi.useFakeTimers();
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       const wl = addWatchlist(db, "ноутбук");
       const pageOffers = (offset: number) =>
@@ -423,7 +432,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("сохраняет только релевантные старые объявления как generic и дедуплицирует", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     const wl = addWatchlist(db, "ноутбук");
     const laptop = queryOffer("101", "Ноутбук ASUS Vivobook 16 512GB", 250000);
     const tv = queryOffer("102", "Телевизор Samsung 43 дюйма", 180000, { description: "Отличное состояние" });
@@ -526,7 +535,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("будущий last_refresh_time не сохраняется, а query-лот не даёт замера перехвата", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "ноутбук");
     const future = queryOffer("150", "Ноутбук ASUS Vivobook 16", 250000, {
       last_refresh_time: new Date(NOW + 60_000).toISOString()
@@ -554,7 +563,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("локально применяет цену, город и ключевые слова", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "ноутбук до 150к Алматы");
     const offers = [
       queryOffer("201", "Ноутбук ASUS Vivobook 16", 250000),
@@ -571,7 +580,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("существующему объявлению создаёт алерт новому поиску без Telegram (queue:false)", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "ноутбук");
     const offers = [queryOffer("301", "Ноутбук ASUS Vivobook 16", 250000)];
     const { adapter } = adapterWith(() => offers);
@@ -589,7 +598,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("queue:false при доборе не ставит Telegram, queue:true ставит только для нового лота", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     const wl = addWatchlist(db, "ноутбук");
     const offer1 = queryOffer("401", "Ноутбук ASUS Vivobook 16", 250000);
     const offer2 = queryOffer("402", "Ноутбук Lenovo IdeaPad 3", 180000);
@@ -613,7 +622,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("снижение цены существующего query-лота пишет историю и шлёт price_drop только с queue:true", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     const wl = addWatchlist(db, "ноутбук");
     const offerAt = (price: number) => queryOffer("501", "Ноутбук ASUS Vivobook 16", price);
     let current = offerAt(250_000);
@@ -701,7 +710,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("снижение цены на глубокой странице обновляет историю, но не ставит price_drop в очередь", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const target = getActiveQueryWatchlists(db)[0];
@@ -767,7 +776,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("снижение цены на странице overflow добора ставит price_drop в очередь", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const target = getActiveQueryWatchlists(db)[0];
@@ -823,7 +832,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("проверяет только активные поиски без модели и последовательно", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "ноутбук");
     addWatchlist(db, "телевизор", { active: false });
     addWatchlist(db, "iphone 13 pro 256");
@@ -857,7 +866,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("блокировка OLX возвращает status blocked и retryAfterMs без исключения", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "ноутбук");
     const adapter = new OlxKzAdapter({
       apiUrl: API,
@@ -870,7 +879,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("ретеншн: история виденных OLX-лотов не даёт повторно вставить и уведомить старый лот", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     const wl = addWatchlist(db, "ноутбук");
     const oldOffer = queryOffer("601", "Ноутбук ASUS Vivobook 16", 200000);
     const newOffer = queryOffer("602", "Ноутбук Lenovo IdeaPad 3", 150000);
@@ -904,7 +913,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("URL произвольного поиска сохраняет значимые числа, а матчер отсекает неверные варианты", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "playstation 5");
     addWatchlist(db, "ноутбук ASUS Vivobook 16 до 250к");
     const psOffers = [
@@ -944,7 +953,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("ошибка одного независимого поиска не останавливает остальные, но проход получает status error", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "ноутбук");
     addWatchlist(db, "монитор");
     const monitor = queryOffer("951", "Монитор Dell 24", 50000);
@@ -964,7 +973,7 @@ describe("queryWatch: проверка поисков без модели", () =
 
   it("цикл: частичный сбой стартового добора не блокирует другие поиски и переводит завершённый добор в плановый режим", async () => {
     vi.useFakeTimers();
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const monitorId = addWatchlist(db, "монитор");
@@ -1042,7 +1051,7 @@ describe("queryWatch: проверка поисков без модели", () =
 
   it("цикл уважает длинный Retry-After (3600 с) как минимальную паузу после блокировки", async () => {
     vi.useFakeTimers();
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const { adapter, calls } = responseAdapter((_url, call) =>
@@ -1073,7 +1082,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("цикл: добор queue:false, затем плановая проверка queue:true только для нового лота", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     addWatchlist(db, "ноутбук");
     const offer1 = queryOffer("501", "Ноутбук ASUS Vivobook 16", 250000);
     const offer2 = queryOffer("502", "Ноутбук Lenovo IdeaPad 3", 180000);
@@ -1107,7 +1116,7 @@ describe("queryWatch: проверка поисков без модели", () =
   it("fast-цикл: стартовый глубокий проход, затем лёгкие только по первой странице и полный обход по расписанию", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       const wl = addWatchlist(db, "ноутбук");
       const calls: number[] = [];
@@ -1200,7 +1209,7 @@ describe("queryWatch: проверка поисков без модели", () =
 
   it("fast-цикл: wake сразу запускает проход и переключает интервал на лету", async () => {
     vi.useFakeTimers();
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       let fast = false;
@@ -1234,7 +1243,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("frontier: переполнение первой страницы дочитывает страницы до границы и ставит новые лоты в очередь", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const target = getActiveQueryWatchlists(db)[0];
@@ -1300,7 +1309,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("frontier: без overflowPages граница не сдвигается, а дошедшая до границы страница не вызывает добор", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const target = getActiveQueryWatchlists(db)[0];
@@ -1390,7 +1399,7 @@ describe("queryWatch: проверка поисков без модели", () =
   });
 
   it("frontier: ошибка страницы добора оставляет границу прежней и статус ok, следующий проход повторяет добор", async () => {
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       addWatchlist(db, "ноутбук");
       const target = getActiveQueryWatchlists(db)[0];
@@ -1458,7 +1467,7 @@ describe("queryWatch: проверка поисков без модели", () =
   it("fast-цикл: лёгкий проход добирает переполненную первую страницу до границы и уведомляет о вытесненных лотах", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       const wl = addWatchlist(db, "ноутбук");
       const at = (id: string, title: string, refreshMs: number, price: number) =>
@@ -1541,7 +1550,7 @@ describe("queryWatch: проверка поисков без модели", () =
   it("fast-цикл: граница frontier сохраняется в БД и используется после перезапуска", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(NOW);
-    const db = openDb(":memory:");
+    const db = paidDb();
     try {
       const wl = addWatchlist(db, "ноутбук");
       const at = (id: string, title: string, refreshMs: number, price: number) =>

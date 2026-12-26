@@ -13,6 +13,7 @@ import { parseQuery } from "../domain/normalize";
 import { buildValuation } from "../domain/valuation";
 import { seededRnd } from "../domain/demo";
 import { seedDemo } from "../domain/seed";
+import { activateSubscription } from "./subscriptions";
 import {
   NOTIFICATION_LAST_DIGEST_META_KEY,
   NOTIFICATION_LIMITS,
@@ -31,6 +32,10 @@ import {
 const NOW = 1_800_000_000_000;
 const ENV_KEYS = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "TELEGRAM_ALLOW_DEMO"] as const;
 let savedEnv: Record<string, string | undefined> = {};
+
+function activatePaid(db: Db, userId?: string): void {
+  activateSubscription(db, userId, 30, { now: NOW - 1000 });
+}
 
 function setTelegramEnv(): void {
   process.env.TELEGRAM_BOT_TOKEN = "test-token";
@@ -147,6 +152,8 @@ it("ставит один общий лот в две личные очеред�
     setMeta(db, TELEGRAM_META.chat, "101");
     registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
     ensureUserProfile(db, "202", { chatId: 202 }, NOW);
+    activatePaid(db);
+    activatePaid(db, "202");
     const owner = createWatchlist(db, "iphone 13 pro", NOW);
     const friend = createWatchlist(db, "iphone 13 pro", NOW, {}, "202");
     if (!owner.ok || !friend.ok) throw new Error("Не создались тестовые поиски");
@@ -397,6 +404,7 @@ describe("миграция схемы уведомлений", () => {
   it("служебные ключи уведомлений не мешают считать пустую базу пустой, а seedDemo чистит очередь", () => {
     const db = openDb(":memory:");
     setTelegramEnv();
+    activatePaid(db);
     insertWatchlist(db);
     insertLot(db, { id: "old-demo" });
     expect(enqueueListingNotification(db, snapshot("old-demo"), [1], NOW)).toBe(true);
@@ -451,6 +459,7 @@ describe("настройки и статус уведомлений", () => {
   it("статус учитывает настройку канала, тихие часы и счётчики", () => {
     const db = openDb(":memory:");
     setTelegramEnv();
+    activatePaid(db);
     const status0 = getNotificationStatus(db, "olx", NOW);
     expect(status0).toMatchObject({
       configured: true,
@@ -507,6 +516,7 @@ describe("постановка в очередь", () => {
 
   beforeEach(() => {
     db = openDb(":memory:");
+    activatePaid(db);
   });
 
   afterEach(() => {
@@ -631,6 +641,7 @@ describe("постановка в очередь", () => {
     setMeta(db, TELEGRAM_META.chat, "101");
     registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
     ensureUserProfile(db, "202", { chatId: 202 }, NOW);
+    activatePaid(db, "202");
     const owner = createWatchlist(db, "iphone 13 pro", NOW);
     const friend = createWatchlist(db, "iphone 13 pro", NOW, {}, "202");
     if (!owner.ok || !friend.ok) throw new Error("Не создались тестовые поиски");
@@ -691,6 +702,7 @@ describe("снижение цены (price-drop)", () => {
 
   beforeEach(() => {
     db = openDb(":memory:");
+    activatePaid(db);
   });
 
   afterEach(() => {
@@ -822,6 +834,8 @@ describe("снижение цены (price-drop)", () => {
     registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
     ensureUserProfile(db, "202", { chatId: 202 }, NOW);
     ensureUserProfile(db, "303", { chatId: 303 }, NOW);
+    activatePaid(db, "202");
+    activatePaid(db, "303");
     const owner = createWatchlist(db, "iphone 13 pro до 250к Алматы", NOW);
     const friend = createWatchlist(db, "iphone 13 pro до 250к Алматы", NOW, {}, "202");
     const bystander = createWatchlist(db, "iphone 13 pro до 250к Алматы", NOW, {}, "303");
@@ -861,6 +875,7 @@ describe("снижение цены (price-drop)", () => {
     setMeta(db, TELEGRAM_META.chat, "101");
     registerTelegramCipher(db, { encrypt: () => "fixture", decrypt: () => "0:faketesttoken" });
     ensureUserProfile(db, "202", { chatId: 202 }, NOW);
+    activatePaid(db, "202");
     const owner = createWatchlist(db, "iphone 13 pro", NOW);
     const friend = createWatchlist(db, "iphone 13 pro", NOW, {}, "202");
     if (!owner.ok || !friend.ok) throw new Error("Не создались тестовые поиски");
@@ -907,6 +922,7 @@ describe("диспетчер очереди", () => {
   beforeEach(() => {
     db = openDb(":memory:");
     setTelegramEnv();
+    activatePaid(db);
   });
 
   afterEach(() => {
@@ -1197,6 +1213,7 @@ describe("диспетчер очереди", () => {
 describe("тестовая отправка", () => {
   it("возвращает 409 без настроенного Telegram", async () => {
     const db = openDb(":memory:");
+    activatePaid(db);
     const res = await sendTestNotification(db, "olx", NOW);
     expect(res).toMatchObject({ ok: false, status: 409 });
     db.close();
@@ -1213,6 +1230,7 @@ describe("тестовая отправка", () => {
       })
     );
     const db = openDb(":memory:");
+    activatePaid(db);
     expect(await sendTestNotification(db, "olx", NOW)).toEqual({ ok: true });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toContain("https://api.telegram.org/bot");
@@ -1234,6 +1252,7 @@ describe("тестовая отправка", () => {
       vi.fn(async () => new Response(JSON.stringify({ ok: false, description: "Bad Request: chat not found" }), { status: 400 }))
     );
     const db = openDb(":memory:");
+    activatePaid(db);
     const res = await sendTestNotification(db, "olx", NOW);
     expect(res).toMatchObject({ ok: false, status: 502 });
     if (!res.ok) {

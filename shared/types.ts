@@ -183,6 +183,11 @@ export interface CreateWatchlistResponse {
   checked: number;
   /** Сколько совпадений дала немедленная проверка запроса (для обычных телефонных поисков — 0). */
   matched: number;
+  /**
+   * Поиск создан на паузе, потому что на бесплатном тарифе уже активен другой поиск.
+   * Пользователь сам выбирает, какой поиск оставить активным.
+   */
+  pausedByLimit?: boolean;
 }
 
 export interface AlertDTO {

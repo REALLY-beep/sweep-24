@@ -20,6 +20,7 @@ import {
   watchlistDisplayName
 } from "./queries";
 import { applyListingPrice } from "./priceHistory";
+import { activateSubscription } from "./subscriptions";
 
 const NOW = 1_800_000_000_000;
 
@@ -99,6 +100,8 @@ describe("поиск по ленте", () => {
   beforeEach(() => {
     db = openDb(":memory:");
     seedDemo(db, NOW);
+    // Платный профиль владельца: сценарии создают несколько активных поисков.
+    activateSubscription(db, undefined, 365, { now: NOW - 1000 });
   });
 
   it("находит iPhone по русскому слову «айфон» и не зависит от регистра", () => {
@@ -376,6 +379,7 @@ describe("поиск по ленте", () => {
 
   it("создание поиска делает ретро-проверку только по новому поиску и откатывается при сбое", () => {
     const fresh = openDb(":memory:");
+    activateSubscription(fresh, undefined, 365, { now: NOW - 1000 });
     insertCustomListing(fresh, {
       id: "r-1",
       caughtAt: NOW - 60_000,
@@ -524,6 +528,7 @@ describe("поиск по ленте", () => {
 
   it("название поиска попадает в алерты и карточку лота и обновляется через updateWatchlist", () => {
     const fresh = openDb(":memory:");
+    activateSubscription(fresh, undefined, 365, { now: NOW - 1000 });
     insertCustomListing(fresh, { id: "named-lot", caughtAt: NOW - 1000, price: 150000, modelKey: "iphone-13", storageGb: 128 });
     const created = createWatchlist(fresh, "iphone 13 128", NOW, { name: "Мой iPhone" });
     expect(created.ok).toBe(true);
@@ -645,6 +650,7 @@ describe("поиск по ленте", () => {
 
   it("пауза поиска скрывает его лоты из ленты, журнала и деталей до возобновления", () => {
     const fresh = openDb(":memory:");
+    activateSubscription(fresh, undefined, 365, { now: NOW - 1000 });
     insertCustomListing(fresh, { id: "p-1", caughtAt: NOW - 3000, price: 150000, modelKey: "iphone-13", storageGb: 128 });
     insertCustomListing(fresh, { id: "p-2", caughtAt: NOW - 2000, price: 160000, modelKey: "iphone-13", storageGb: 128 });
     fresh

@@ -57,7 +57,7 @@ describe("getDiagnostics", () => {
       expect(dto.version).toBe("0.6.0");
       expect(dto.channel).toBe("public");
       expect(dto.access.level).toBe("beta");
-      expect(dto.access.label).toBe("БЕТА");
+      expect(dto.access.label).toBe("РЕЛИЗ");
       expect(dto.access.version).toBe("0.6.0");
       expect(dto.uptimeSec).toBe(42);
       expect(dto.status).toBe("ok");
@@ -93,18 +93,18 @@ describe("getDiagnostics", () => {
 
       const access = check(dto, "access");
       expect(access.status).toBe("info");
-      expect(access.summary).toBe("БЕТА · ПУБЛИЧНАЯ СБОРКА");
+      expect(access.summary).toBe("РЕЛИЗ · ПУБЛИЧНАЯ СБОРКА");
       expect(access.detail).toContain("Версия 0.6.0, канал public");
       expect(access.detail).toContain("Включено возможностей: 14 из 17 (запланировано: 3)");
 
       expect(dto.report).toContain("SWEEP (24) — статус работы");
       expect(dto.report).toContain("Версия: 0.6.0");
       expect(dto.report).toContain("Канал сборки: public (ПУБЛИЧНАЯ СБОРКА)");
-      expect(dto.report).toContain("Доступ: БЕТА — Бета-версия.");
+      expect(dto.report).toContain("Доступ: РЕЛИЗ — Релиз 1.0.");
       expect(dto.report).toContain("Итог: ВСЁ РАБОТАЕТ");
       expect(dto.report).toContain("[OK] Ядро пульта и API: API отвечает");
       expect(dto.report).toContain("[ИНФО] Telegram-уведомления");
-      expect(dto.report).toContain("[ИНФО] Режим доступа и сборка: БЕТА · ПУБЛИЧНАЯ СБОРКА");
+      expect(dto.report).toContain("[ИНФО] Режим доступа и сборка: РЕЛИЗ · ПУБЛИЧНАЯ СБОРКА");
       expect(dto.report).toContain("Режим: demo (синтетический стенд)");
     } finally {
       db.close();

@@ -4,6 +4,7 @@ import { buildApp } from "./app";
 import { openDb, type Db } from "./db";
 import { seededRnd } from "./domain/demo";
 import { seedDemo } from "./domain/seed";
+import { activateSubscription } from "./services/subscriptions";
 import { getDiagnostics } from "./services/diagnostics";
 import type { WatchlistDTO } from "../shared/types";
 import type { NotificationStateDTO } from "../shared/notifications";
@@ -15,6 +16,8 @@ let savedEnv: Record<string, string | undefined> = {};
 async function makeDemoApp(opts: { now?: () => number } = {}): Promise<{ app: FastifyInstance; db: Db }> {
   const db = openDb(":memory:");
   seedDemo(db, NOW, seededRnd(24));
+  // Платный тариф владельца: сценарии проверяют уведомления, тестовую отправку и несколько активных поисков.
+  activateSubscription(db, undefined, 365, { now: NOW - 1000 });
   const app = buildApp({ db, mode: "demo", version: "0.7.0", now: opts.now ?? (() => NOW) });
   await app.ready();
   return { app, db };

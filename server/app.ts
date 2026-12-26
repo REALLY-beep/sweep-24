@@ -50,8 +50,12 @@ import {
   sendTestNotification
 } from "./services/notifications";
 import { getFastModeState, setFastModeEnabled } from "./services/fastMode";
+import { isPaidActive } from "./services/subscriptions";
+import { registerSubscriptionRoutes } from "./routes/subscriptionRoutes";
+import { registerAdminRoutes } from "./routes/adminRoutes";
 import {
   MAX_WATCHLIST_QUERY_LENGTH,
+  WatchlistLimitError,
   createWatchlist,
   deleteWatchlist,
   getAlerts,
@@ -82,9 +86,13 @@ export interface AppOptions {
   telegramFetchImpl?: typeof fetch;
   /** Сетевой стек для клиента синхронизации с удалённым сервером (в тестах — подмена). */
   syncFetchImpl?: typeof fetch;
+  /** Сетевой стек для проверки публичной страницы чека Kaspi (в тестах — подмена). */
+  kaspiFetchImpl?: typeof fetch;
   onTelegramConfigChanged?: () => void | Promise<void>;
   /** Вызывается после сохранения переключателя fast-режима (runtime будит циклы и диспетчер). */
   onFastModeChanged?: () => void | Promise<void>;
+  /** Вызывается после изменения подписки/бана из админ-API (runtime будит циклы, диспетчер и синк). */
+  onSubscriptionChanged?: () => void | Promise<void>;
   db: Db;
   mode: "demo" | "olx";
   /**
@@ -635,7 +643,7 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       }
     }
     const scope = requestUserId(req, db);
-    const res = createWatchlist(db, validated.clean, Date.now(), {
+    const res = createWatchlist(db, validated.clean, now(), {
       name,
       notify: req.body.notify as boolean | undefined,
       minDiscountPct: req.body.minDiscountPct as number | null | undefined
@@ -647,7 +655,12 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     );
     let matched = 0;
     let watchlist = res.data.watchlist;
-    if (opts.checkQueryWatchlists && Array.isArray(watchlist.parsed.models) && watchlist.parsed.models.length <= 1) {
+    if (
+      !res.data.pausedByLimit &&
+      opts.checkQueryWatchlists &&
+      Array.isArray(watchlist.parsed.models) &&
+      watchlist.parsed.models.length <= 1
+    ) {
       try {
         const checked = await opts.checkQueryWatchlists({ watchlistId: watchlist.id, queue: false });
         const n = Number(checked?.matched ?? 0);
@@ -704,11 +717,22 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (Object.keys(patch).length === 0) {
       return reply.code(400).send({ error: "Укажите хотя бы одно поле: name, active, notify или minDiscountPct" });
     }
-    if (!updateWatchlist(db, id, patch, requestUserId(req, db))) return reply.code(404).send({ error: "Поиск не найден" });
+    try {
+      if (!updateWatchlist(db, id, patch, requestUserId(req, db), now())) {
+        return reply.code(404).send({ error: "Поиск не найден" });
+      }
+    } catch (err) {
+      if (err instanceof WatchlistLimitError) {
+        return reply.code(409).send({ error: err.message, code: err.code });
+      }
+      throw err;
+    }
     return { ok: true };
   });
 
-  app.get("/api/fast-mode", async () => getFastModeState(db));
+  app.get("/api/fast-mode", async req =>
+    getFastModeState(db, process.env, requestUserId(req, db), now())
+  );
 
   app.patch("/api/fast-mode", async (req, reply) => {
     if (!isRecord(req.body)) {
@@ -721,9 +745,13 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     if (typeof req.body.enabled !== "boolean") {
       return reply.code(400).send({ error: "Поле enabled должно быть boolean" });
     }
+    const scope = requestUserId(req, db);
+    if (!isPaidActive(db, scope, now())) {
+      return reply.code(402).send({ error: "Fast-режим доступен на платном тарифе" });
+    }
     setFastModeEnabled(db, req.body.enabled);
     await opts.onFastModeChanged?.();
-    return getFastModeState(db);
+    return getFastModeState(db, process.env, scope, now());
   });
 
   app.get("/api/notifications", async req => getNotificationState(db, mode, opts.now?.(), requestUserId(req, db)));
@@ -885,6 +913,9 @@ export function buildApp(opts: AppOptions): FastifyInstance {
       return reply.code(403).send({ error: "Доступно только привязанному устройству" });
     }
     const at = now();
+    if (!isPaidActive(db, req.telegramUserId, at)) {
+      return reply.code(402).send({ error: "Синхронизация доступна на платном тарифе" });
+    }
     return {
       revision: getSyncRevision(db, req.telegramUserId),
       snapshot: exportSyncSnapshot(db, req.telegramUserId, at)
@@ -894,6 +925,9 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   app.post("/api/sync", { bodyLimit: SYNC_MAX_BYTES }, async (req, reply) => {
     if (!req.sweepDeviceId) {
       return reply.code(403).send({ error: "Доступно только привязанному устройству" });
+    }
+    if (!isPaidActive(db, req.telegramUserId, now())) {
+      return reply.code(402).send({ error: "Синхронизация доступна на платном тарифе" });
     }
     if (!isRecord(req.body) || Object.keys(req.body).length !== 1 || !Object.hasOwn(req.body, "snapshot")) {
       return reply.code(400).send({ error: "Тело запроса должно содержать только поле snapshot" });
@@ -1053,6 +1087,17 @@ export function buildApp(opts: AppOptions): FastifyInstance {
     } catch (err) {
       return sendLocalSyncError(reply, err);
     }
+  });
+
+  registerSubscriptionRoutes(app, {
+    db,
+    now,
+    kaspiFetchImpl: opts.kaspiFetchImpl
+  });
+  registerAdminRoutes(app, {
+    db,
+    now,
+    onSubscriptionChanged: opts.onSubscriptionChanged
   });
 
   return app;

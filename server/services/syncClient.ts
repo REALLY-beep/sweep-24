@@ -27,6 +27,7 @@ import {
 } from "../../shared/sync";
 import { getMeta, setMeta, type Db } from "../db";
 import type { SecretCipher } from "./telegramConnection";
+import { isPaidActive } from "./subscriptions";
 import { mergeAndApplySyncSnapshot } from "./sync";
 
 export class SyncClientError extends Error {
@@ -633,6 +634,11 @@ async function remoteSyncCall(
 }
 
 async function runSyncNowInternal(db: Db, opts: SyncClientOptions): Promise<SyncRunResponseDTO> {
+  const now = opts.now ?? Date.now;
+  const startedAt = now();
+  if (!isPaidActive(db, undefined, startedAt)) {
+    throw new SyncClientError(402, "Синхронизация доступна на платном тарифе");
+  }
   const cipher = opts.cipher;
   if (!cipher) {
     throw new SyncClientError(409, "Защищённое хранилище недоступно: синхронизация невозможна");
@@ -648,8 +654,6 @@ async function runSyncNowInternal(db: Db, opts: SyncClientOptions): Promise<Sync
   } catch {
     throw new SyncClientError(409, "Сохранённый адрес сервера синхронизации некорректен — сохраните его заново");
   }
-  const now = opts.now ?? Date.now;
-  const startedAt = now();
   setMeta(db, M.lastAttemptAt, String(startedAt));
 
   const ctx: CallContext & { cipher: SecretCipher } = {
@@ -762,7 +766,7 @@ export function createSyncScheduler(db: Db, opts: SyncSchedulerOptions = {}): Sy
 
   const run = (): void => {
     if (stopped || inFlight) return;
-    if (!hasLinkedDevice(db, opts.cipher)) {
+    if (!isPaidActive(db, undefined, now()) || !hasLinkedDevice(db, opts.cipher)) {
       schedule(intervalMs);
       return;
     }

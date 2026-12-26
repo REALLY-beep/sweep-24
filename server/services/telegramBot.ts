@@ -7,6 +7,7 @@ import {
 } from "../../shared/devices";
 import { CITIES, cityBySlug } from "../../shared/cities";
 import { NOTIFICATION_LIMITS } from "../../shared/notifications";
+import type { KaspiReceiptInput } from "../../shared/subscription";
 import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../shared/telegram";
 import { getMeta, setMeta, withTransaction, type Db } from "../db";
 import {
@@ -19,8 +20,20 @@ import {
 } from "./deviceAuth";
 import { getFastModeState, setFastModeEnabled } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
+import {
+  completeStarsPayment,
+  createStarsInvoice,
+  submitKaspiReceipt,
+  verifyStarsPreCheckout
+} from "./payments";
 import { DEFAULT_PROFILE_ID, ensureUserProfile, resolveUserId } from "./profiles";
 import { getAlerts, getStats, getWatchlists, searchListings } from "./queries";
+import {
+  getOwnerUserId,
+  getSubscriptionState,
+  isAdminTelegramUser,
+  isPaidActive
+} from "./subscriptions";
 import { consumeTelegramPairingCode, fingerprint, getTelegramToken, type SecretCipher } from "./telegramConnection";
 import {
   exportTelegramTransfer, importTelegramTransfer, previewTelegramTransfer, TRANSFER_FILENAME, validateTelegramTransfer
@@ -30,6 +43,8 @@ interface BotOptions {
   mode: "demo" | "olx";
   secretCipher?: SecretCipher;
   fetchImpl?: typeof fetch;
+  /** Сетевой стек проверки публичной страницы Kaspi; не подменяется вместе с Telegram API. */
+  kaspiFetchImpl?: typeof fetch;
   now?: () => number;
   log?: (message: string) => void;
   /** Вызывается после переключения fast-режима из бота (runtime будит циклы и диспетчер). */
@@ -43,11 +58,31 @@ interface TelegramSender {
   first_name?: string;
 }
 
+interface SuccessfulPayment {
+  currency: string;
+  total_amount: number;
+  invoice_payload: string;
+  telegram_payment_charge_id: string;
+  provider_payment_charge_id?: string;
+  /** Необязательно: используется только для top-level successful_payment в тестах/прокси. */
+  from?: TelegramSender;
+}
+
+interface PreCheckoutQuery {
+  id: string;
+  from?: TelegramSender;
+  currency?: string;
+  total_amount?: number;
+  invoice_payload?: string;
+}
+
 interface Message {
   from?: TelegramSender;
   chat?: { type: string; id: number };
   text?: string;
-  document?: { file_id: string; file_size?: number; file_name?: string };
+  photo?: { file_id: string; file_size?: number }[];
+  document?: { file_id: string; file_size?: number; file_name?: string; mime_type?: string };
+  successful_payment?: SuccessfulPayment;
 }
 interface CallbackQuery {
   id: string;
@@ -58,7 +93,13 @@ interface CallbackQuery {
     chat?: { type: string; id: number };
   };
 }
-interface Update { update_id: number; message?: Message; callback_query?: CallbackQuery }
+interface Update {
+  update_id: number;
+  message?: Message;
+  callback_query?: CallbackQuery;
+  pre_checkout_query?: PreCheckoutQuery;
+  successful_payment?: SuccessfulPayment;
+}
 
 class TelegramError extends Error {
   constructor(readonly status: number, readonly retryAfter?: number, readonly description?: string) {
@@ -79,6 +120,7 @@ const COMMANDS = [
   { command: "favorites", description: "Избранное" },
   { command: "settings", description: "Настройки уведомлений" },
   { command: "devices", description: "Подключенные устройства" },
+  { command: "subscription", description: "Подписка и оплата" },
   { command: "fast", description: "Переключить Fast-режим" },
   { command: "help", description: "Меню и команды" }
 ];
@@ -291,8 +333,9 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     await api("deleteMessage", { chat_id: chatId, message_id: messageId }, false).catch(() => undefined);
   }
 
-  function fastModeLine(): string {
-    return `Fast-режим: ${getFastModeState(db).enabled ? "вкл" : "выкл"} (общий для пульта и бота)`;
+  function fastModeLine(scope: string): string {
+    const enabled = getFastModeState(db, process.env, scope, now()).enabled;
+    return `Fast-режим: ${enabled ? "вкл" : "выкл"} (общий для пульта и бота)`;
   }
 
   async function applyFastMode(enabled: boolean): Promise<void> {
@@ -318,6 +361,21 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return url?.startsWith("https://") ? url : null;
   };
 
+  function adminAppUrl(): string | null {
+    const base = miniAppUrl();
+    if (!base) return null;
+    try {
+      return new URL("/admin", base).toString();
+    } catch {
+      return null;
+    }
+  }
+
+  function isAdminScope(scope: string): boolean {
+    const telegramId = scope === DEFAULT_PROFILE_ID ? getOwnerUserId(db) : scope;
+    return isAdminTelegramUser(db, telegramId);
+  }
+
   function navRow(refresh: string) {
     return [
       { text: "🔄 Обновить", callback_data: refresh },
@@ -332,21 +390,23 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     ];
   }
 
-  function menuKeyboard() {
+  function menuKeyboard(scope = DEFAULT_PROFILE_ID) {
     const url = miniAppUrl();
     const rows: unknown[][] = [
       [{ text: "📊 Статус", callback_data: "status" }, { text: "🔔 Сигналы", callback_data: "alerts" }],
       [{ text: "🔎 Поиски", callback_data: "searches" }, { text: "⭐ Избранное", callback_data: "favorites" }],
-      [{ text: "⚙️ Настройки", callback_data: "settings" }],
+      [{ text: "💳 Подписка", callback_data: "subscription" }, { text: "⚙️ Настройки", callback_data: "settings" }],
       [{ text: "💻 Подключенные устройства", callback_data: "devices" }]
     ];
     if (url) rows.push([{ text: "🚀 Открыть пульт", web_app: { url } }]);
+    const adminUrl = adminAppUrl();
+    if (adminUrl && isAdminScope(scope)) rows.push([{ text: "🛠 Админка", web_app: { url: adminUrl } }]);
     return { inline_keyboard: rows };
   }
 
   function settingsKeyboard(scope: string) {
     const s = getNotificationSettings(db, scope);
-    const fast = getFastModeState(db).enabled;
+    const fast = getFastModeState(db, process.env, scope, now()).enabled;
     const q = s.quietHours;
     return {
       inline_keyboard: [
@@ -489,16 +549,79 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
   const listText = (items: { title: string; price: number; city: string; previousPrice?: number | null }[]) =>
     items.map(formatListingLine).join("\n") || "Пока пусто";
 
+  function subscriptionText(scope: string): string {
+    const state = getSubscriptionState(db, scope, now());
+    const lines = [
+      "💳 Подписка SWEEP (24)",
+      `Тариф: ${state.plan === "paid" ? "платный (paid)" : "бесплатный (free)"}`
+    ];
+    if (state.banned) {
+      lines.push(`Доступ ограничен: ${state.banReason ?? "аккаунт заблокирован"}`);
+    }
+    if (state.plan === "paid" && state.expiresAt != null) {
+      lines.push(`Срок: действует до ${formatDeviceDate(state.expiresAt)} (осталось ${state.daysLeft} дн.)`);
+    } else if (state.expiresAt != null) {
+      lines.push(`Срок: истёк ${formatDeviceDate(state.expiresAt)}`);
+    } else {
+      lines.push("Срок: подписка не активна");
+    }
+    lines.push(
+      `Цена: ${state.price.stars} ⭐ или ${formatPrice(state.price.kzt)} ₸ за ${state.price.durationDays} дн.`
+    );
+    if (state.plan === "free") {
+      const maxActive = state.limits.maxActiveWatchlists ?? 1;
+      lines.push(
+        `Бесплатный тариф: активен ${state.limits.activeWatchlists} из ${maxActive} поиска. ` +
+        "На платном — безлимит поисков, синхронизация, Telegram-уведомления, дайджест и fast-режим."
+      );
+    }
+    lines.push("Оплата Stars продлевает подписку сразу, Kaspi — после проверки чека.");
+    return lines.join("\n");
+  }
+
+  function subscriptionKeyboard(scope: string) {
+    const state = getSubscriptionState(db, scope, now());
+    const rows: unknown[][] = [
+      [{ text: `⭐ Telegram Stars: ${state.price.stars} ⭐`, callback_data: "sub:stars" }],
+      [{ text: "💳 Оплатить Kaspi", callback_data: "sub:kaspi" }],
+      [{ text: "🔄 Обновить", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]
+    ];
+    const adminUrl = adminAppUrl();
+    if (adminUrl && isAdminScope(scope)) rows.push([{ text: "🛠 Админка", web_app: { url: adminUrl } }]);
+    return { inline_keyboard: rows };
+  }
+
+  function kaspiPromptText(scope: string): string {
+    const state = getSubscriptionState(db, scope, now());
+    const tariff = state.tariff;
+    const lines = [
+      "💳 Оплата Kaspi",
+      `Сумма: ${formatPrice(state.price.kzt)} ₸ за ${state.price.durationDays} дн.`,
+      `Получатель: ${tariff.kaspiRecipient || "не указан"}`,
+      `Телефон: ${tariff.kaspiPhone || "не указан"}`
+    ];
+    if (tariff.kaspiDetails) lines.push(tariff.kaspiDetails);
+    lines.push(
+      "После перевода пришлите сюда чек Kaspi: текст с номером операции, ссылку, фото или PDF-документ.",
+      "«отмена» — вернуться к подписке."
+    );
+    return lines.join("\n");
+  }
+
   function statusText(scope: string) {
     const s = getStats(db, mode, now(), scope);
     return `📊 Статус мониторинга\n${mode.toUpperCase()} · Объявлений: ${s.listingsTotal}, активных поисков: ${s.watchlistsActive}, ` +
-      `сигналов за сутки: ${s.alerts24h}, в очереди: ${s.notificationsPending}\n${fastModeLine()}`;
+      `сигналов за сутки: ${s.alerts24h}, в очереди: ${s.notificationsPending}\n${fastModeLine(scope)}`;
   }
 
   function searchesText(scope: string) {
     const items = getWatchlists(db, scope);
     const lines = items.map(w => `${w.active ? "●" : "○"} ${w.name}`).join("\n");
-    return `🔎 Мои поиски\n${lines || "Поисков пока нет — добавьте их в веб-пульте или Mini App."}`;
+    const state = getSubscriptionState(db, scope, now());
+    const paused = state.plan === "free"
+      ? "\nНа бесплатном тарифе активен только один поиск; остальные создаются на паузе."
+      : "";
+    return `🔎 Мои поиски\n${lines || "Поисков пока нет — добавьте их в веб-пульте или Mini App."}${paused}`;
   }
 
   function alertsText(scope: string) {
@@ -543,7 +666,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       `Цена: ${priceRangeText(s)}\n` +
       `Скидка: ${s.minDiscountPct == null ? "без порога" : `от ${formatPercent(s.minDiscountPct)}`}\n` +
       `Тихие часы: ${quietHoursText(q)}\n` +
-      fastModeLine();
+      fastModeLine(scope);
   }
 
   function discountText(scope: string) {
@@ -646,18 +769,89 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       case "favorites": return { text: favoritesText(scope), reply_markup: sectionKeyboard("favorites", scope) };
       case "settings": return { text: settingsText(scope), reply_markup: sectionKeyboard("settings", scope) };
       case "devices": return { text: devicesText(scope), reply_markup: sectionKeyboard("devices", scope) };
+      case "subscription": return { text: subscriptionText(scope), reply_markup: subscriptionKeyboard(scope) };
       case "notify_filter": return { text: filterText(scope), reply_markup: filterKeyboard(scope) };
       case "city": return { text: cityText(scope), reply_markup: cityKeyboard(scope) };
       case "price": return { text: priceText(scope), reply_markup: priceKeyboard(scope) };
       case "delivery": return { text: deliveryText(scope), reply_markup: deliveryKeyboard(scope) };
       case "discount": return { text: discountText(scope), reply_markup: discountKeyboard(scope) };
       case "quiet": return { text: quietText(scope), reply_markup: quietKeyboard(scope) };
-      default: return { text: MAIN_TEXT, reply_markup: menuKeyboard() };
+      default: return { text: MAIN_TEXT, reply_markup: menuKeyboard(scope) };
     }
   }
 
   function clearInput(scope: string) {
     db.prepare("DELETE FROM meta WHERE key=?").run(profileKey(K.input, scope));
+  }
+
+  type ReplyFn = (text: string, reply_markup?: unknown) => Promise<unknown>;
+
+  function replyTo(id: number, scope: string, text: string, reply_markup?: unknown): Promise<unknown> {
+    const payload = {
+      chat_id: id, text: text.slice(0, 4000), disable_web_page_preview: true, reply_markup
+    };
+    enqueue(async () => {
+      try {
+        // Сначала отправляем новый экран, и только после успешной отправки убираем
+        // предыдущий экран бота: в чате остаётся одна актуальная карточка меню.
+        const sent = await api<{ message_id?: number } | boolean>("sendMessage", payload);
+        const newId = typeof sent === "object" && sent !== null &&
+          typeof sent.message_id === "number" && Number.isSafeInteger(sent.message_id) && sent.message_id > 0
+          ? sent.message_id
+          : null;
+        if (newId == null) return;
+        const previous = readScreenIds(scope).filter((messageId) => messageId !== newId);
+        for (const messageId of previous) await deleteScreenMessage(id, messageId);
+        writeScreenIds(scope, [newId]);
+      } catch {
+        // Оставляем прежний экран, если новый не удалось отправить.
+      }
+    });
+    return Promise.resolve();
+  }
+
+  async function handleKaspiReceipt(scope: string, input: KaspiReceiptInput, reply: ReplyFn) {
+    const res = await submitKaspiReceipt(db, scope, input, {
+      now: now(),
+      fetchImpl: opts.kaspiFetchImpl
+    });
+    if (res.ok) {
+      clearInput(scope);
+      const view = screen("subscription", scope);
+      const head = res.duplicate
+        ? `ℹ️ ${res.message}`
+        : "✅ Чек принят на проверку. Администратор проверит его, после одобрения подписка продлится автоматически.";
+      return reply(`${head}\n\n${view.text}`, view.reply_markup);
+    }
+    return reply(`⚠️ ${res.error}`, {
+      inline_keyboard: [
+        [{ text: "⬅️ Назад к подписке", callback_data: "subscription" }],
+        [{ text: "🏠 В меню", callback_data: "menu" }]
+      ]
+    });
+  }
+
+  async function handleKaspiInput(scope: string, m: Message, reply: ReplyFn) {
+    const text = (m.text ?? "").trim();
+    if (["отмена", "отменить", "назад"].includes(text.toLowerCase())) {
+      clearInput(scope);
+      const view = screen("subscription", scope);
+      return reply(`Ввод отменён.\n\n${view.text}`, view.reply_markup);
+    }
+    if (m.photo?.length) {
+      const fileId = m.photo[m.photo.length - 1]?.file_id;
+      if (!fileId) return reply("Пришлите чек Kaspi текстом, ссылкой, фото или PDF-документом.");
+      return handleKaspiReceipt(scope, { kind: "photo", fileId }, reply);
+    }
+    if (!text) {
+      return reply("Пришлите чек Kaspi текстом, ссылкой, фото или PDF-документом.");
+    }
+    const onlyUrl = /^https?:\/\/\S+$/i.test(text);
+    const hasUrl = /https?:\/\//i.test(text);
+    const input: KaspiReceiptInput = onlyUrl
+      ? { url: text, kind: "url" }
+      : { text, kind: hasUrl ? "url" : "text" };
+    return handleKaspiReceipt(scope, input, reply);
   }
 
   async function handlePriceInput(
@@ -793,6 +987,56 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     }
   }
 
+  async function handlePreCheckout(q: PreCheckoutQuery) {
+    if (stop.signal.aborted) return;
+    const answer = (ok: boolean, error?: string) => {
+      const payload: Record<string, unknown> = { pre_checkout_query_id: q.id, ok };
+      if (!ok) payload.error_message = (error || "Не удалось проверить счёт").slice(0, 200);
+      return track(api("answerPreCheckoutQuery", payload).catch(() => undefined));
+    };
+    const fromId = q.from?.id;
+    if (!fromId || !Number.isSafeInteger(fromId) || fromId <= 0) {
+      await answer(false, "Некорректный пользователь");
+      return;
+    }
+    const res = verifyStarsPreCheckout(db, {
+      payload: q.invoice_payload,
+      amount: q.total_amount,
+      currency: q.currency,
+      telegramUserId: String(fromId)
+    }, { now: now() });
+    if (res.ok) await answer(true);
+    else await answer(false, res.error);
+  }
+
+  async function handleSuccessfulPayment(sp: SuccessfulPayment, id?: number, from?: TelegramSender) {
+    if (!id || !Number.isSafeInteger(id) || id <= 0 || stop.signal.aborted) return;
+    const scope = recordContact(id, from ?? sp.from);
+    const res = completeStarsPayment(db, {
+      payload: sp.invoice_payload,
+      telegramPaymentChargeId: sp.telegram_payment_charge_id,
+      providerPaymentChargeId: sp.provider_payment_charge_id,
+      amount: sp.total_amount,
+      currency: sp.currency,
+      telegramUserId: String(id)
+    }, { now: now() });
+    if (res.ok) {
+      const expires = res.expiresAt != null
+        ? `\nПодписка действует до ${formatDeviceDate(res.expiresAt)}.`
+        : "";
+      const text = res.alreadyProcessed
+        ? `✅ Платёж Telegram Stars уже был учтён.${expires}`
+        : `✅ Оплата Telegram Stars получена: ${formatPrice(sp.total_amount)} ⭐.${expires}\n\nСпасибо! Подписка продлена.`;
+      return replyTo(id, scope, text, menuKeyboard(scope));
+    }
+    return replyTo(
+      id,
+      scope,
+      `⚠️ Не удалось учесть оплату Stars: ${res.error}`,
+      menuKeyboard(scope)
+    );
+  }
+
   async function handle(m: Message) {
     const id = m.from?.id;
     if (!id || !Number.isSafeInteger(id) || id <= 0 || m.from?.is_bot ||
@@ -806,29 +1050,10 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     const previewKey = profileKey(K.preview, scope);
     const inputKey = profileKey(K.input, scope);
     const isCurrent = () => !stop.signal.aborted && resolveUserId(db, id) === scope;
-    const reply = (text: string, reply_markup?: unknown) => {
-      const payload = {
-        chat_id: id, text: text.slice(0, 4000), disable_web_page_preview: true, reply_markup
-      };
-      enqueue(async () => {
-        try {
-          // Сначала отправляем новый экран, и только после успешной отправки убираем
-          // предыдущий экран бота: в чате остаётся одна актуальная карточка меню.
-          const sent = await api<{ message_id?: number } | boolean>("sendMessage", payload);
-          const newId = typeof sent === "object" && sent !== null &&
-            typeof sent.message_id === "number" && Number.isSafeInteger(sent.message_id) && sent.message_id > 0
-            ? sent.message_id
-            : null;
-          if (newId == null) return;
-          const previous = readScreenIds(scope).filter((messageId) => messageId !== newId);
-          for (const messageId of previous) await deleteScreenMessage(id, messageId);
-          writeScreenIds(scope, [newId]);
-        } catch {
-          // Оставляем прежний экран, если новый не удалось отправить.
-        }
-      });
-      return Promise.resolve();
-    };
+    const reply: ReplyFn = (text, reply_markup) => replyTo(id, scope, text, reply_markup);
+    if (m.successful_payment) {
+      return handleSuccessfulPayment(m.successful_payment, id, m.from);
+    }
     if (cmd === "/start" && code && code.startsWith(DEVICE_LINK_START_PREFIX) && !extra) {
       const inspected = inspectDeviceLinkCode(db, code.slice(DEVICE_LINK_START_PREFIX.length), now());
       if (inspected.status === "pending") {
@@ -854,15 +1079,29 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         : inspected.status === "processed"
           ? "Эта заявка на привязку уже обработана. Если нужно привязать устройство заново, создайте новую ссылку в пульте."
           : "Ссылка привязки устройства недействительна. Создайте новую ссылку в пульте.";
-      return reply(message, menuKeyboard());
+      return reply(message, menuKeyboard(scope));
     }
     if (m.document) {
       const waiting = getMeta(db, previewKey) === "waiting";
       const doc = m.document;
       const looksLikeJson = !!doc.file_name?.toLowerCase().endsWith(".json") && (doc.file_size ?? 0) <= MAX;
+      const waitingKaspi = getMeta(db, inputKey) === "subscription:kaspi";
+      const isPdf = !!doc.mime_type?.toLowerCase().includes("pdf") ||
+        !!doc.file_name?.toLowerCase().endsWith(".pdf");
+      // Во время ожидания Kaspi-чека PDF уходит в платёжный сервис, а JSON-перенос
+      // по-прежнему обрабатывается как импорт настроек.
+      if (!looksLikeJson && waitingKaspi) {
+        if (!isPdf) return reply("Пришлите PDF-чек Kaspi, фото или ссылку/текст.");
+        return handleKaspiReceipt(scope, {
+          kind: "document",
+          fileId: doc.file_id,
+          fileName: doc.file_name,
+          mimeType: doc.mime_type
+        }, reply);
+      }
       // Файл настроек можно просто прислать в чат, без предварительного /import.
       if (!waiting && !looksLikeJson) {
-        return reply("Чтобы продолжить, напишите /start — открою меню.", menuKeyboard());
+        return reply("Чтобы продолжить, напишите /start — открою меню.", menuKeyboard(scope));
       }
       try {
         if (!looksLikeJson) throw new Error();
@@ -883,13 +1122,16 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
           return waiting
             ? reply("Не удалось проверить JSON SWEEP (до 1 МиБ). /cancel_import")
             : reply("Не удалось прочитать настройки из файла. Пришлите sweep-transfer-v1.json до 1 МиБ " +
-                "или напишите /start — открою меню.", menuKeyboard());
+                "или напишите /start — открою меню.", menuKeyboard(scope));
         }
         return;
       }
     }
     if (!command.startsWith("/")) {
       const pending = getMeta(db, inputKey);
+      if (pending === "subscription:kaspi") {
+        return handleKaspiInput(scope, m, reply);
+      }
       if (pending === "price:min" || pending === "price:max") {
         return handlePriceInput(scope, pending, m.text ?? "", reply);
       }
@@ -903,13 +1145,13 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         return handleQuietInput(scope, pending, m.text ?? "", reply);
       }
       // На любое обычное сообщение отвечаем подсказкой, чтобы бот не выглядел молчащим.
-      return reply("Чтобы продолжить, напишите /start — открою меню.", menuKeyboard());
+      return reply("Чтобы продолжить, напишите /start — открою меню.", menuKeyboard(scope));
     }
     if (getMeta(db, inputKey)) clearInput(scope);
     switch (cmd) {
       case "/start":
       case "/menu":
-      case "/help": return reply(MAIN_TEXT, menuKeyboard());
+      case "/help": return reply(MAIN_TEXT, menuKeyboard(scope));
       case "/status": {
         const view = screen("status", scope);
         return reply(view.text, view.reply_markup);
@@ -929,16 +1171,24 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       case "/pause":
       case "/resume": {
         patchNotificationSettings(db, { enabled: cmd === "/resume" }, scope);
-        return reply(cmd === "/resume" ? "Уведомления включены" : "Уведомления приостановлены", menuKeyboard());
+        return reply(
+          cmd === "/resume" ? "Уведомления включены" : "Уведомления приостановлены",
+          menuKeyboard(scope)
+        );
       }
       case "/fast": {
         const arg = (code ?? "").toLowerCase();
-        const current = getFastModeState(db).enabled;
         let next: boolean;
-        if (!arg) next = !current;
+        if (!arg) next = !getFastModeState(db, process.env, scope, now()).enabled;
         else if (["вкл", "on", "1"].includes(arg)) next = true;
         else if (["выкл", "off", "0"].includes(arg)) next = false;
         else return reply("Напишите /fast, чтобы переключить fast-режим, или /fast вкл и /fast выкл.");
+        if (!isPaidActive(db, scope, now())) {
+          return reply(
+            "⚡ Fast-режим доступен только на платном тарифе. Откройте раздел «Подписка», чтобы оформить подписку.",
+            menuKeyboard(scope)
+          );
+        }
         await applyFastMode(next);
         const view = screen("settings", scope);
         return reply(`${next ? "Fast-режим включён" : "Fast-режим выключен"}.\n\n${view.text}`, view.reply_markup);
@@ -949,6 +1199,10 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       }
       case "/devices": {
         const view = screen("devices", scope);
+        return reply(view.text, view.reply_markup);
+      }
+      case "/subscription": {
+        const view = screen("subscription", scope);
         return reply(view.text, view.reply_markup);
       }
       case "/app": {
@@ -990,7 +1244,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         }
       }
       default:
-        return reply("Неизвестная команда. Напишите /start — открою меню.", menuKeyboard());
+        return reply("Неизвестная команда. Напишите /start — открою меню.", menuKeyboard(scope));
     }
   }
 
@@ -1121,6 +1375,46 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       }
       return;
     }
+    if (action === "sub:stars") {
+      const invoice = createStarsInvoice(db, scope, { now: now() });
+      if (!invoice.ok) {
+        const view = screen("subscription", scope);
+        answer(invoice.error);
+        edit(`⚠️ ${invoice.error}\n\n${view.text}`, view.reply_markup);
+        return;
+      }
+      answer("Счёт Stars отправлен");
+      enqueue(async () => {
+        try {
+          await api("sendInvoice", {
+            chat_id: id,
+            title: invoice.invoice.title,
+            description: invoice.invoice.description,
+            payload: invoice.invoice.payload,
+            provider_token: "",
+            currency: invoice.invoice.currency,
+            prices: [{ label: "Подписка SWEEP (24)", amount: invoice.invoice.amount }]
+          });
+        } catch {
+          await api("sendMessage", {
+            chat_id: id,
+            text: "Не удалось отправить счёт Telegram Stars. Попробуйте ещё раз из раздела «Подписка»."
+          }).catch(() => undefined);
+        }
+      });
+      return;
+    }
+    if (action === "sub:kaspi") {
+      setMeta(db, profileKey(K.input, scope), "subscription:kaspi");
+      answer("Жду чек Kaspi");
+      edit(kaspiPromptText(scope), {
+        inline_keyboard: [
+          [{ text: "⬅️ Назад", callback_data: "subscription" }],
+          [{ text: "🏠 В меню", callback_data: "menu" }]
+        ]
+      });
+      return;
+    }
     if (action === "price:min" || action === "price:max") {
       setMeta(db, profileKey(K.input, scope), action);
       answer("Жду число");
@@ -1186,7 +1480,14 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       return;
     }
     if (action === "fast_mode") {
-      const next = !getFastModeState(db).enabled;
+      if (!isPaidActive(db, scope, now())) {
+        const text = "⚡ Fast-режим доступен только на платном тарифе. Оформите подписку в разделе «Подписка».";
+        const view = screen("settings", scope);
+        answer("Нужен платный тариф");
+        edit(`${text}\n\n${view.text}`, view.reply_markup);
+        return;
+      }
+      const next = !getFastModeState(db, process.env, scope, now()).enabled;
       await applyFastMode(next);
       const text = next ? "Fast-режим включён" : "Fast-режим выключен";
       const view = screen("settings", scope);
@@ -1249,7 +1550,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     }
     if (action === "menu") {
       answer();
-      edit(MAIN_TEXT, menuKeyboard());
+      edit(MAIN_TEXT, menuKeyboard(scope));
       return;
     }
     const view = screen(action, scope);
@@ -1267,7 +1568,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       // коротких опросов каждые полсекунды — меньше нагрузки на сеть и никаких
       // ложных таймаутов на медленном мобильном соединении.
       const updates = await api<Update[]>("getUpdates", {
-        offset, timeout: 25, allowed_updates: ["message", "callback_query"]
+        offset, timeout: 25, allowed_updates: ["message", "callback_query", "pre_checkout_query"]
       });
       // Пустой ответ, пришедший почти мгновенно (например, прокси/сеть вернули
       // ответ раньше сервера), не должен превращаться в плотный цикл запросов.
@@ -1278,7 +1579,14 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         if (!Number.isSafeInteger(update.update_id) || update.update_id < offset) continue;
         try {
           if (update.message) await handle(update.message);
-          else if (update.callback_query) await handleCallback(update.callback_query);
+          else if (update.pre_checkout_query) await handlePreCheckout(update.pre_checkout_query);
+          else if (update.successful_payment) {
+            await handleSuccessfulPayment(
+              update.successful_payment,
+              update.successful_payment.from?.id,
+              update.successful_payment.from
+            );
+          } else if (update.callback_query) await handleCallback(update.callback_query);
         } catch (error) {
           if (stop.signal.aborted) return;
           if (error instanceof TelegramError && [401, 409, 429].includes(error.status)) {

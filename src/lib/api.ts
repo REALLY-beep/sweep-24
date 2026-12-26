@@ -17,6 +17,20 @@ import type {
 import type { NotificationSettingsPatch, NotificationStateDTO } from "../../shared/notifications";
 import type { TelegramConnectionDTO, TelegramLinkDTO, TelegramTransferFile } from "../../shared/telegram";
 import type {
+  AdminMeDTO,
+  AdminPaymentDTO,
+  AdminPaymentListDTO,
+  AdminSettingsDTO,
+  AdminStatsDTO,
+  AdminUserDTO,
+  AdminUserListDTO,
+  KaspiReceiptInput,
+  KaspiSubmitResponseDTO,
+  SubscriptionInfoDTO,
+  TariffSettings,
+  UserPaymentsDTO
+} from "../../shared/subscription";
+import type {
   SyncLinkPollDTO,
   SyncLinkStartDTO,
   SyncLocalStatusDTO,
@@ -253,7 +267,87 @@ export const api = {
     request<TickResponse>("/demo/tick", {
       method: "POST",
       body: JSON.stringify({ count })
+    }),
+
+  /* ─────────── Подписка SWEEP (24) ─────────── */
+  /** Состояние тарифа профиля, срок, лимиты, цены и признак владельца (`isAdmin`). */
+  subscription: (signal?: AbortSignal) => request<SubscriptionInfoDTO>("/subscription", { signal }),
+  subscriptionPayments: (signal?: AbortSignal) =>
+    request<UserPaymentsDTO>("/subscription/payments", { signal }),
+  submitKaspiReceipt: (input: KaspiReceiptInput) =>
+    request<KaspiSubmitResponseDTO>("/subscription/kaspi", {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+
+  /* ─────────── Админ-панель (/admin), только владелец бота ─────────── */
+  adminMe: (signal?: AbortSignal) => request<AdminMeDTO>("/admin/me", { signal }),
+  adminStats: (signal?: AbortSignal) => request<AdminStatsDTO>("/admin/stats", { signal }),
+  adminSettings: (signal?: AbortSignal) => request<AdminSettingsDTO>("/admin/settings", { signal }),
+  updateAdminSettings: (patch: Partial<TariffSettings>) =>
+    request<AdminSettingsDTO & { changed: (keyof TariffSettings)[] }>("/admin/settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  adminUsers: (
+    params: { query?: string; limit?: number; offset?: number } = {},
+    signal?: AbortSignal
+  ) => request<AdminUserListDTO>(`/admin/users${adminQuery(params)}`, { signal }),
+  adminGrantSubscription: (userId: string, days: number, note?: string) =>
+    request<{ user: AdminUserDTO; payment: AdminPaymentDTO }>(
+      `/admin/users/${encodeURIComponent(userId)}/subscription`,
+      {
+        method: "POST",
+        body: JSON.stringify({ days, ...(note ? { note } : {}) })
+      }
+    ),
+  adminRevokeSubscription: (userId: string) =>
+    request<{ user: AdminUserDTO }>(`/admin/users/${encodeURIComponent(userId)}/subscription`, {
+      method: "DELETE"
+    }),
+  adminBanUser: (userId: string, reason: string) =>
+    request<{ user: AdminUserDTO }>(`/admin/users/${encodeURIComponent(userId)}/ban`, {
+      method: "POST",
+      body: JSON.stringify({ reason })
+    }),
+  adminUnbanUser: (userId: string) =>
+    request<{ user: AdminUserDTO }>(`/admin/users/${encodeURIComponent(userId)}/unban`, {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+  adminPayments: (
+    params: {
+      status?: string;
+      provider?: string;
+      query?: string;
+      limit?: number;
+      offset?: number;
+    } = {},
+    signal?: AbortSignal
+  ) => request<AdminPaymentListDTO>(`/admin/payments${adminQuery(params)}`, { signal }),
+  adminApprovePayment: (id: number, note?: string) =>
+    request<{ payment: AdminPaymentDTO }>(`/admin/payments/${id}/approve`, {
+      method: "POST",
+      body: JSON.stringify(note ? { note } : {})
+    }),
+  adminRejectPayment: (id: number, note?: string) =>
+    request<{ payment: AdminPaymentDTO }>(`/admin/payments/${id}/reject`, {
+      method: "POST",
+      body: JSON.stringify(note ? { note } : {})
     })
 };
+
+/** Строка query-параметров для админ-списков: пустые значения опускаются. */
+function adminQuery(params: Record<string, string | number | undefined>): string {
+  const qs = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined || value === "") continue;
+    const text = String(value);
+    if (!text || text === "all") continue;
+    qs.set(key, text);
+  }
+  const query = qs.toString();
+  return query ? `?${query}` : "";
+}
 
 type ListingStatusPatch = "new" | "contacted" | "bought" | "declined";

@@ -226,6 +226,83 @@ CREATE TABLE IF NOT EXISTS olx_seen_offers (
   first_seen_at INTEGER NOT NULL,
   last_seen_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+  user_id TEXT PRIMARY KEY,
+  started_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL,
+  last_payment_id INTEGER,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subscriptions_expires ON subscriptions(expires_at);
+
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  telegram_user_id TEXT,
+  provider TEXT NOT NULL CHECK (provider IN ('stars', 'kaspi', 'admin')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+  amount INTEGER NOT NULL,
+  currency TEXT NOT NULL CHECK (currency IN ('XTR', 'KZT')),
+  days INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  invoice_payload TEXT,
+  telegram_payment_charge_id TEXT,
+  provider_payment_charge_id TEXT,
+  operation_id TEXT,
+  receipt_url TEXT,
+  receipt_kind TEXT,
+  raw_text TEXT,
+  file_id TEXT,
+  file_name TEXT,
+  mime_type TEXT,
+  fingerprint TEXT,
+  public_page_status TEXT,
+  risk_flags TEXT NOT NULL DEFAULT '[]',
+  receipt_date INTEGER,
+  note TEXT,
+  reviewed_by TEXT,
+  reviewed_at INTEGER,
+  paid_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payments(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payments_status_created ON payments(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payments_provider_status ON payments(provider, status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_invoice_payload
+  ON payments(invoice_payload) WHERE invoice_payload IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_stars_charge
+  ON payments(telegram_payment_charge_id) WHERE telegram_payment_charge_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_active_operation
+  ON payments(operation_id) WHERE operation_id IS NOT NULL AND status IN ('pending', 'approved');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_active_fingerprint
+  ON payments(fingerprint) WHERE fingerprint IS NOT NULL AND status IN ('pending', 'approved');
+
+CREATE TABLE IF NOT EXISTS subscription_reminders (
+  user_id TEXT NOT NULL,
+  period_end INTEGER NOT NULL,
+  sent_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, period_end)
+);
+CREATE INDEX IF NOT EXISTS idx_subscription_reminders_sent ON subscription_reminders(sent_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_bans (
+  user_id TEXT PRIMARY KEY,
+  reason TEXT NOT NULL,
+  banned_at INTEGER NOT NULL,
+  banned_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS admin_audit (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  admin_user_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  details TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit(created_at DESC);
 `;
 
 /**

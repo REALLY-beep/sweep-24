@@ -5,6 +5,7 @@ import { getMeta, openDb, setMeta, type Db } from "./db";
 import { seededRnd } from "./domain/demo";
 import { DB_MODE_META_KEY, DemoWriteBlockedError, inspectDatabase, seedDemo } from "./domain/seed";
 import { tickOnce } from "./ingest/simulator";
+import { activateSubscription } from "./services/subscriptions";
 import type { AlertDTO, ListingDTO, ListingDetailDTO, ListingsResponse, StatsDTO } from "../shared/types";
 
 interface DemoCtx {
@@ -16,6 +17,8 @@ interface DemoCtx {
 async function createDemoApp(): Promise<DemoCtx> {
   const db = openDb(":memory:");
   seedDemo(db, Date.now(), seededRnd(24));
+  // Платный тариф владельца: сценарии создают несколько поисков и проверяют прежнее поведение.
+  activateSubscription(db, undefined, 365, { now: Date.now() - 1000 });
   const app = buildApp({ db, mode: "demo" });
   await app.ready();
   return { app, db };

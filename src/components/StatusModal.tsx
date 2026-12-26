@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
+﻿import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   Check,
@@ -22,7 +22,7 @@ import { api } from "../lib/api";
 import { APP_VERSION, REPO_URL } from "../lib/build";
 import { cx, formatDateTime, formatTimeSec } from "../lib/format";
 import type { useDesktopUpdater } from "../lib/useDesktopUpdater";
-import { BetaBadge } from "./BetaBadge";
+import { VersionBadge } from "./VersionBadge";
 import { Led, Screw } from "./ui";
 
 type DesktopUpdater = ReturnType<typeof useDesktopUpdater>;
@@ -657,7 +657,7 @@ export function StatusModal({
           <div className="onboarding__heading">
             <span className="kicker-row">
               <span className="mono-label onboarding__kicker">СЕРВИС · САМОДИАГНОСТИКА И ОБНОВЛЕНИЯ</span>
-              <BetaBadge size="sm" />
+              <VersionBadge size="sm" />
             </span>
             <h2 id="status-title" className="onboarding__title">
               <Info size={22} aria-hidden="true" />

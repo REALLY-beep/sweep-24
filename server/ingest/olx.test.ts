@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { openDb, type Db } from "../db";
 import { parseQuery } from "../domain/normalize";
 import { checkQueryWatchlists } from "../services/queryWatch";
+import { activateSubscription } from "../services/subscriptions";
 import {
   OlxBlockedError,
   OlxKzAdapter,
@@ -559,7 +560,10 @@ describe("произвольный query-поиск OLX (не телефоны)"
 
 describe("pollOlxOnce: частичные обходы и журнал", () => {
   function memoryDb(): Db {
-    return openDb(":memory:");
+    const db = openDb(":memory:");
+    // Платный тариф владельца: прежние сценарии очереди уведомлений и query-поисков.
+    activateSubscription(db, undefined, 365, { now: NOW - 1000 });
+    return db;
   }
 
   type CallPlan = (offset: number) => Response | Promise<Response>;

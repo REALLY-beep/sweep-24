@@ -1,0 +1,356 @@
+import { createHash } from "node:crypto";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_TARIFF_SETTINGS,
+  type PaymentDTO,
+  type SubscriptionInfoDTO,
+  type TariffSettings
+} from "../../shared/subscription";
+import { TELEGRAM_OFFICIAL_BOT_USERNAME } from "../../shared/telegram";
+import {
+  SubscriptionPanel,
+  buildKaspiReceiptInput,
+  receiptKindForFile,
+  type PickedReceiptFile
+} from "./SubscriptionPanel";
+
+const NOW = 1_800_000_000_000;
+const DAY = 24 * 3600 * 1000;
+
+const polling = vi.hoisted(() => ({
+  index: 0,
+  results: [] as unknown[],
+  empty: () => ({
+    data: null,
+    error: null,
+    lastSuccessAt: null,
+    loading: true,
+    refresh: () => undefined,
+    setData: () => undefined
+  })
+}));
+
+vi.mock("../lib/usePolling", () => ({
+  usePolling: vi.fn(() => polling.results[polling.index++] ?? polling.empty())
+}));
+
+vi.mock("../lib/telegram", () => ({
+  openExternalUrl: vi.fn()
+}));
+
+function poll(data: unknown, overrides: Record<string, unknown> = {}) {
+  return {
+    data,
+    error: null,
+    lastSuccessAt: data == null ? null : NOW,
+    loading: data == null,
+    refresh: () => undefined,
+    setData: () => undefined,
+    ...overrides
+  };
+}
+
+function tariff(overrides: Partial<TariffSettings> = {}): TariffSettings {
+  return {
+    ...DEFAULT_TARIFF_SETTINGS,
+    kaspiPhone: "+7 700 123 45 67",
+    ...overrides
+  };
+}
+
+function freeInfo(overrides: Partial<SubscriptionInfoDTO> = {}): SubscriptionInfoDTO {
+  return {
+    plan: "free",
+    active: false,
+    banned: false,
+    banReason: null,
+    startedAt: null,
+    expiresAt: null,
+    remainingMs: 0,
+    daysLeft: 0,
+    price: { stars: 600, kzt: 4500, durationDays: 30 },
+    tariff: tariff(),
+    limits: { maxActiveWatchlists: 1, activeWatchlists: 1, totalWatchlists: 3 },
+    features: {
+      unlimitedWatchlists: false,
+      sync: false,
+      telegramNotifications: false,
+      digest: false,
+      fastMode: false
+    },
+    isAdmin: false,
+    ...overrides
+  };
+}
+
+function paidInfo(overrides: Partial<SubscriptionInfoDTO> = {}): SubscriptionInfoDTO {
+  return freeInfo({
+    plan: "paid",
+    active: true,
+    startedAt: NOW - 15 * DAY,
+    expiresAt: NOW + 15 * DAY,
+    remainingMs: 15 * DAY,
+    daysLeft: 15,
+    limits: { maxActiveWatchlists: null, activeWatchlists: 4, totalWatchlists: 5 },
+    features: {
+      unlimitedWatchlists: true,
+      sync: true,
+      telegramNotifications: true,
+      digest: true,
+      fastMode: true
+    },
+    ...overrides
+  });
+}
+
+function payment(overrides: Partial<PaymentDTO> = {}): PaymentDTO {
+  return {
+    id: 7,
+    provider: "stars",
+    status: "approved",
+    amount: 600,
+    currency: "XTR",
+    days: 30,
+    createdAt: NOW - 2 * DAY,
+    updatedAt: NOW - 2 * DAY,
+    paidAt: NOW - 2 * DAY,
+    reviewedAt: NOW - 2 * DAY,
+    note: null,
+    operationId: null,
+    receiptUrl: null,
+    receiptKind: null,
+    riskFlags: [],
+    ...overrides
+  };
+}
+
+function renderPanel(infoResult: unknown, paymentsResult: unknown = poll({ items: [] })): string {
+  polling.index = 0;
+  polling.results = [infoResult, paymentsResult];
+  return renderToStaticMarkup(
+    createElement(MemoryRouter, { initialEntries: ["/console/settings"] }, createElement(SubscriptionPanel))
+  ).replace(/\u00a0/g, " ");
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe("SubscriptionPanel: бесплатный и платный тариф", () => {
+  it("показывает бесплатный тариф, цену, лимит поисков, выключенные функции и форму Kaspi", () => {
+    const html = renderPanel(poll(freeInfo()));
+    expect(html).toContain("Подписка SWEEP (24)");
+    expect(html).toContain("БЕСПЛАТНЫЙ ТАРИФ");
+    expect(html).toContain("Бесплатный · активен только 1 поиск");
+    expect(html).toContain("подписка не активна");
+    expect(html).toContain("1 из 1 · всего 3");
+    expect(html).toContain("600 ⭐ или 4 500 ₸ за 30 дн.");
+    expect(html).toContain("только вручную · автопродления нет");
+    expect(html).toContain("На бесплатном тарифе работает локальный пульт и лента");
+    expect(html).toContain("Безлимит активных поисков");
+    expect(html).toContain("Синхронизация ПК ↔ сервер");
+    expect(html).toContain("Telegram-уведомления");
+    expect(html).toContain("Дайджест");
+    expect(html).toContain("Fast-режим");
+    expect(html).toContain("выкл");
+    expect(html).not.toContain(">вкл<");
+    expect(html).toContain(`@${TELEGRAM_OFFICIAL_BOT_USERNAME}`);
+    expect(html).toContain("ОТКРЫТЬ БОТА И ОПЛАТИТЬ STARS");
+    expect(html).toContain('id="sub-kaspi-text"');
+    expect(html).toContain('id="sub-kaspi-url"');
+    expect(html).toContain('id="sub-kaspi-file"');
+    expect(html).toContain("SWEEP (24)");
+    expect(html).toContain("+7 700 123 45 67");
+    expect(html).toContain(DEFAULT_TARIFF_SETTINGS.kaspiDetails);
+    expect(html).toContain("ОТПРАВИТЬ ЧЕК KASPI");
+    expect(html).toContain("Платежей пока нет.");
+    expect(html).not.toContain('href="/admin"');
+    expect(html).not.toContain("ОТКРЫТЬ АДМИН-ПАНЕЛЬ");
+  });
+
+  it("показывает активный платный тариф, включённые функции, историю платежей и ссылку в админку владельцу", () => {
+    const info = paidInfo({ isAdmin: true });
+    const items = [
+      payment({ id: 9, provider: "kaspi", status: "pending", amount: 4500, currency: "KZT", paidAt: null, days: 30, operationId: "OP-12345", note: "Ждёт сверки", riskFlags: ["manual_review"] }),
+      payment({ id: 8, provider: "stars", status: "approved", amount: 600, currency: "XTR", days: 30 })
+    ];
+    const html = renderPanel(poll(info), poll({ items }));
+    expect(html).toContain("ПЛАТНЫЙ ТАРИФ");
+    expect(html).toContain("Платный · безлимит поисков и все функции");
+    expect(html).toContain("4 из ∞ · всего 5");
+    expect(html).toContain("осталось 15 дн.");
+    expect(html).toContain("Платный тариф активен: безлимит активных поисков");
+    expect(html).toContain(">вкл<");
+    expect(html).not.toContain(">выкл<");
+    expect(html).toMatch(/class="subchip subchip--paid"/);
+    expect(html).toContain('href="/admin"');
+    expect(html).toContain("ОТКРЫТЬ АДМИН-ПАНЕЛЬ");
+
+    expect(html).toContain("Kaspi · 4 500 ₸ · 30 дн.");
+    expect(html).toContain("На проверке");
+    expect(html).toContain("операция OP-12345");
+    expect(html).toContain("Ждёт сверки");
+    expect(html).toContain("Ручная проверка (фото/PDF без OCR)");
+    expect(html).toContain("Telegram Stars · 600 ⭐ · 30 дн.");
+    expect(html).toContain("Одобрен");
+    expect(html).toContain("№9");
+    expect(html).toContain("№8");
+  });
+
+  it("показывает бан и истёкший срок отдельно от активного тарифа", () => {
+    const html = renderPanel(
+      poll(
+        freeInfo({
+          banned: true,
+          banReason: "Поддельный чек Kaspi",
+          expiresAt: NOW - DAY,
+          startedAt: NOW - 31 * DAY
+        })
+      )
+    );
+    expect(html).toContain("Доступ к платным функциям ограничен: Поддельный чек Kaspi.");
+    expect(html).toContain("Причина — в админ-панели или у владельца бота @sweep24_kz_bot.");
+    expect(html).toContain("истёк");
+    expect(html).toContain("БЕСПЛАТНЫЙ ТАРИФ");
+  });
+});
+
+describe("SubscriptionPanel: загрузка, ошибка и история платежей", () => {
+  it("показывает загрузку подписки без цены и упоминания бота", () => {
+    const html = renderPanel(poll(null, { loading: true }), poll(null, { loading: true }));
+    expect(html).toContain("ЗАГРУЗКА ПОДПИСКИ…");
+    expect(html).not.toContain("ОТКРЫТЬ БОТА И ОПЛАТИТЬ STARS");
+    expect(html).not.toContain("@sweep24_kz_bot");
+    expect(html).not.toContain("sub-kaspi-text");
+  });
+
+  it("показывает ошибку загрузки подписки с кнопкой повтора", () => {
+    const html = renderPanel(poll(null, { loading: false, error: "API недоступен" }));
+    expect(html).toContain("ПОДПИСКА НЕДОСТУПНА");
+    expect(html).toContain("API недоступен");
+    expect(html).toContain("ПОВТОРИТЬ");
+  });
+
+  it("показывает загрузку, ошибку и пустую историю платежей", () => {
+    const loading = renderPanel(poll(freeInfo()), poll(null, { loading: true }));
+    expect(loading).toContain("Загружаем историю платежей…");
+
+    const failed = renderPanel(poll(freeInfo()), poll(null, { loading: false, error: "История недоступна" }));
+    expect(failed).toContain("История недоступна");
+
+    const empty = renderPanel(poll(freeInfo()), poll({ items: [] }));
+    expect(empty).toContain("Платежей пока нет.");
+  });
+});
+
+describe("Kaspi-чек: подготовка запроса из формы", () => {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+
+  function file(overrides: Partial<PickedReceiptFile> = {}): PickedReceiptFile {
+    return {
+      name: "receipt.png",
+      type: "image/png",
+      size: bytes.byteLength,
+      lastModified: 1_700_000_000_000,
+      arrayBuffer: async () => bytes.buffer.slice(0) as ArrayBuffer,
+      ...overrides
+    };
+  }
+
+  it("определяет вид чека по MIME-типу файла", () => {
+    expect(receiptKindForFile({ name: "a.png", type: "image/png" })).toBe("photo");
+    expect(receiptKindForFile({ name: "a.jpg", type: "IMAGE/JPEG" })).toBe("photo");
+    expect(receiptKindForFile({ name: "a.pdf", type: "application/pdf" })).toBe("document");
+    expect(receiptKindForFile({ name: "a.bin", type: "" })).toBe("document");
+  });
+
+  it("отклоняет пустую форму", async () => {
+    const res = await buildKaspiReceiptInput({ text: "  ", url: "\n", file: null });
+    expect(res).toEqual({ ok: false, error: "Пришлите текст, ссылку или файл чека Kaspi." });
+  });
+
+  it("собирает текст чека, ссылку и пару текст+ссылка", async () => {
+    const text = await buildKaspiReceiptInput({ text: "  Чек №123, сумма 4500 ₸  ", url: "", file: null });
+    expect(text).toEqual({
+      ok: true,
+      input: { kind: "text", text: "Чек №123, сумма 4500 ₸" }
+    });
+
+    const url = await buildKaspiReceiptInput({ text: "", url: " https://kaspi.kz/receipt/abc ", file: null });
+    expect(url).toEqual({
+      ok: true,
+      input: { kind: "url", url: "https://kaspi.kz/receipt/abc" }
+    });
+
+    const textUrl = await buildKaspiReceiptInput({ text: "https://kaspi.kz/receipt/abc", url: "", file: null });
+    expect(textUrl).toEqual({
+      ok: true,
+      input: { kind: "url", text: "https://kaspi.kz/receipt/abc" }
+    });
+
+    const both = await buildKaspiReceiptInput({
+      text: "Номер операции 123",
+      url: "https://kaspi.kz/receipt/abc",
+      file: null
+    });
+    expect(both).toEqual({
+      ok: true,
+      input: { kind: "text", text: "Номер операции 123", url: "https://kaspi.kz/receipt/abc" }
+    });
+  });
+
+  it("передаёт файл без загрузки: вид, имя, MIME, SHA-256 и manual=true", async () => {
+    const expected = createHash("sha256").update(bytes).digest("hex");
+    const res = await buildKaspiReceiptInput({ text: "  чек ", url: " https://kaspi.kz/r/1 ", file: file() });
+    expect(res).toEqual({
+      ok: true,
+      input: {
+        kind: "photo",
+        fileName: "receipt.png",
+        mimeType: "image/png",
+        fingerprint: expected,
+        manual: true,
+        text: "чек",
+        url: "https://kaspi.kz/r/1"
+      }
+    });
+  });
+
+  it("для PDF без MIME подставляет application/pdf и не добавляет пустые text/url", async () => {
+    const res = await buildKaspiReceiptInput({
+      text: "",
+      url: "",
+      file: file({ name: "receipt.pdf", type: "" })
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.input.kind).toBe("document");
+      expect(res.input.mimeType).toBe("application/pdf");
+      expect(res.input.manual).toBe(true);
+      expect("text" in res.input).toBe(false);
+      expect("url" in res.input).toBe(false);
+    }
+  });
+
+  it("без WebCrypto использует резервный отпечаток по метаданным файла", async () => {
+    vi.stubGlobal("crypto", {});
+    const res = await buildKaspiReceiptInput({
+      text: "",
+      url: "",
+      file: file({ name: "receipt.pdf", type: "application/pdf", size: 4096, lastModified: 12345 })
+    });
+    expect(res).toEqual({
+      ok: true,
+      input: {
+        kind: "document",
+        fileName: "receipt.pdf",
+        mimeType: "application/pdf",
+        fingerprint: "local:receipt.pdf:4096:12345",
+        manual: true
+      }
+    });
+  });
+});

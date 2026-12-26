@@ -7,6 +7,7 @@ import { WatchlistsView } from "./pages/console/WatchlistsView";
 import { CoverageView } from "./pages/console/CoverageView";
 import { SettingsView } from "./pages/console/SettingsView";
 import { ManualView } from "./pages/console/ManualView";
+import { AdminPage } from "./pages/AdminPage";
 
 const LandingPage = lazy(async () => ({ default: (await import("./pages/LandingPage")).LandingPage }));
 
@@ -39,6 +40,7 @@ export default function App() {
             <Route path="settings" element={<SettingsView />} />
             <Route path="manual" element={<ManualView />} />
           </Route>
+          <Route path="/admin" element={<AdminPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </Suspense>

@@ -56,7 +56,26 @@ export function installApiAuth(app: FastifyInstance, db: Db, cipher?: SecretCiph
     const path = req.routeOptions.url;
     if (!path?.startsWith("/api/")) return;
     reply.header("Cache-Control", "no-store");
-    if (isDirectLocalRequest(req)) return;
+    // Прямой локальный запрос обычно идёт без Telegram-заголовков (владелец `default`).
+    // Если клиент прислал валидные initData/сессию, учитываем его личность (например,
+    // чтобы локальный пульт мог открыть /admin под владельцем); невалидные заголовки
+    // локальный запрос не блокируют.
+    if (isDirectLocalRequest(req)) {
+      const at = now();
+      const session = req.headers["x-sweep-session"];
+      const data = req.headers["x-telegram-init-data"];
+      const signedId = typeof data === "string" ? telegramMiniUserId(db, data, cipher, at) : null;
+      const directUser = signedId !== null
+        ? String(signedId)
+        : typeof session === "string" ? verifyTelegramMiniSessionUser(db, session, cipher, at) : null;
+      if (directUser !== null) {
+        req.telegramUserId = directUser;
+        if (signedId !== null) ensureUserProfile(db, String(signedId), { chatId: null }, at);
+        const refreshed = issueTelegramMiniSession(db, cipher, at, directUser);
+        if (refreshed) reply.header("X-Sweep-Session", refreshed);
+      }
+      return;
+    }
     // Публичная привязка устройства: обмен одноразового кода на device-токен.
     if (PUBLIC_DEVICE_LINK_PATHS.has(path)) return;
     // Локальные маршруты управления синхронизацией не должны быть доступны удалённо.

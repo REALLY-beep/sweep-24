@@ -26,6 +26,7 @@ import { getNotificationSettings, patchNotificationSettings } from "./services/n
 import { createWatchlist, getWatchlists } from "./services/queries";
 import { ensureUserProfile } from "./services/profiles";
 import { getSyncDeviceToken } from "./services/syncClient";
+import { activateSubscription } from "./services/subscriptions";
 import type { SecretCipher } from "./services/telegramConnection";
 
 const NOW = 1_800_000_000_000;
@@ -67,6 +68,11 @@ afterEach(async () => {
 
 function makeRemote(opts: { configured?: boolean; owner?: string } = {}) {
   const db = openDb(":memory:");
+  // Платный тариф: синхронизация и устройства доступны только paid-профилям
+  // (владелец 42 → default; отдельный платный профиль 43 для проверки изоляции).
+  activateSubscription(db, undefined, 30, { now: NOW - 1000 });
+  activateSubscription(db, "42", 30, { now: NOW - 1000 });
+  activateSubscription(db, "43", 30, { now: NOW - 1000 });
   if (opts.configured !== false) {
     setMeta(db, K.provider, "personal");
     setMeta(db, K.username, USERNAME);
@@ -166,6 +172,7 @@ async function injectLocal(app: FastifyInstance, method: string, url: string, op
 
 function makeLocal(fetchImpl?: typeof fetch) {
   const db = openDb(":memory:");
+  activateSubscription(db, undefined, 30, { now: NOW - 1000 });
   let clock = NOW;
   const app = buildApp({
     db,

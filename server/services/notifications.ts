@@ -32,6 +32,7 @@ import {
 } from "../domain/telegram";
 import type { SecretCipher } from "./telegramConnection";
 import { isDefaultUser, resolveUserId } from "./profiles";
+import { isPaidActive, skipPendingNotificationsForUser } from "./subscriptions";
 
 const DAY = 24 * 3600 * 1000;
 
@@ -226,10 +227,12 @@ function qualifyListingNotification(
   listing: ListingNotificationSnapshot,
   watchlistIds: number[],
   secretCipher: SecretCipher | undefined,
-  userId: string | number | null | undefined
+  userId: string | number | null | undefined,
+  now: number
 ): QualifiedListingNotification | null {
   if (watchlistIds.length === 0) return null;
   const scope = resolveUserId(db, userId);
+  if (!isPaidActive(db, scope, now)) return null;
   const settings = getNotificationSettings(db, scope);
   if (!settings.enabled) return null;
   const demo = listing.source === "demo";
@@ -267,7 +270,7 @@ export function enqueueListingNotification(
   secretCipher?: SecretCipher,
   userId?: string | number | null
 ): boolean {
-  const qualified = qualifyListingNotification(db, listing, watchlistIds, secretCipher, userId);
+  const qualified = qualifyListingNotification(db, listing, watchlistIds, secretCipher, userId, now);
   if (!qualified) return false;
   const { scope, demo, priority } = qualified;
   const text = formatAlertMessage(
@@ -346,7 +349,7 @@ export function enqueuePriceDropNotification(
   userId?: string | number | null
 ): boolean {
   if (!(oldPrice > listing.price)) return false;
-  const qualified = qualifyListingNotification(db, listing, watchlistIds, secretCipher, userId);
+  const qualified = qualifyListingNotification(db, listing, watchlistIds, secretCipher, userId, now);
   if (!qualified) return false;
   const { scope, demo, priority } = qualified;
   const text = formatPriceDropMessage(
@@ -520,6 +523,10 @@ export function createNotificationDispatcher(
   let inFlight: Promise<void> | null = null;
 
   const pumpUser = async (userId: string, now: number, signal: AbortSignal): Promise<void> => {
+    if (!isPaidActive(db, userId, now)) {
+      skipPendingNotificationsForUser(db, userId);
+      return;
+    }
     const settings = getNotificationSettings(db, userId);
     if (!settings.enabled) return;
     if (!resolveTelegramTarget(db, mode, opts.secretCipher, userId)) return;
@@ -674,8 +681,11 @@ export async function sendTestNotification(
   secretCipher?: SecretCipher,
   fetchImpl?: typeof fetch,
   userId?: string
-): Promise<{ ok: true } | { ok: false; status: 409 | 429 | 502; error: string }> {
+): Promise<{ ok: true } | { ok: false; status: 402 | 409 | 429 | 502; error: string }> {
   const scope = resolveUserId(db, userId);
+  if (!isPaidActive(db, scope, now)) {
+    return { ok: false, status: 402, error: "Проверка уведомлений доступна на платном тарифе" };
+  }
   const target = resolveTelegramTarget(db, mode, secretCipher, scope);
   if (!target) {
     return { ok: false, status: 409, error: "Telegram не настроен" };

@@ -3,6 +3,7 @@ import { BellRing, Check, Monitor, RefreshCw, Save, TriangleAlert } from "lucide
 import { useOutletContext } from "react-router-dom";
 import { TelegramConnect } from "../../components/TelegramConnect";
 import { DataTransfer } from "../../components/DataTransfer";
+import { SubscriptionPanel } from "../../components/SubscriptionPanel";
 import { CITIES } from "../../../shared/cities";
 import { isTelegramMiniApp } from "../../lib/telegram";
 import {
@@ -364,6 +365,8 @@ export function SettingsView() {
 
   return (
     <div className="settings">
+      <SubscriptionPanel />
+
       {notifications.error && notifications.data && (
         <div className="notice notice--err feed__stale" role="status">
           <TriangleAlert size={15} aria-hidden="true" />

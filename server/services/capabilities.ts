@@ -8,7 +8,7 @@ import {
 } from "../../shared/capabilities";
 
 export interface AccessOptions {
-  /** Явный режим доступа; по умолчанию BETA (публичная бета, все реализованные возможности открыты). */
+  /** Явный режим доступа; по умолчанию beta (публичный релиз, метка «РЕЛИЗ»). */
   level?: AccessLevel | string | null;
   /** Канал сборки: public или personal; по умолчанию из package.json. */
   channel?: string | null;

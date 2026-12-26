@@ -25,8 +25,17 @@ import {
   FAST_OLX_POLL_MS,
   FAST_QUERY_FULL_MS,
   FAST_QUERY_POLL_MS,
-  isFastModeEnabled
+  isFastModeEffective
 } from "./services/fastMode";
+import { sendTelegramMessage } from "./domain/telegram";
+import {
+  getDueSubscriptionReminders,
+  getTariffSettings,
+  markSubscriptionReminderSent,
+  runSubscriptionMaintenance,
+  type DueSubscriptionReminder
+} from "./services/subscriptions";
+import type { TariffSettings } from "../shared/subscription";
 import {
   QUERY_CREATE_SCAN_MAX_PAGES,
   QUERY_WATCH_DEFAULT_INTERVAL_MS,
@@ -68,6 +77,10 @@ export interface StartRadarOptions {
   telegramFetchImpl?: typeof fetch;
   /** Сетевой стек для синхронизации с удалённым сервером (в тестах — подмена). */
   syncFetchImpl?: typeof fetch;
+  /** Сетевой стек для проверки публичной страницы чека Kaspi; по умолчанию opts.fetchImpl или fetch Node.js. */
+  kaspiFetchImpl?: typeof fetch;
+  /** Интервал обслуживания подписок (напоминания, лимиты), мс; по умолчанию 60 000. */
+  subscriptionMaintenanceMs?: number;
   /** Папка с .env и data/ по умолчанию (для настольного приложения — userData) */
   root?: string;
   /** Готовая сборка фронтенда; null — не раздавать статику */
@@ -354,6 +367,28 @@ export function createOlxLoop(
   };
 }
 
+const SUBSCRIPTION_MAINTENANCE_INTERVAL_MS = 60_000;
+
+function formatKztAmount(value: number): string {
+  return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+}
+
+/** Текст напоминания об окончании подписки (цены и срок — из актуального тарифа). */
+function formatSubscriptionReminder(reminder: DueSubscriptionReminder, tariff: TariffSettings): string {
+  // Казахстан — UTC+5 круглый год: дата окончания не зависит от часового пояса машины.
+  const date = new Date(reminder.expiresAt + 5 * 3600 * 1000);
+  const day = String(date.getUTCDate()).padStart(2, "0");
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  const until = `${day}.${month}.${date.getUTCFullYear()}`;
+  return [
+    "⏳ <b>Подписка SWEEP (24) скоро закончится</b>",
+    "",
+    `Осталось дней: <b>${reminder.daysLeft}</b> · до ${until}.`,
+    `Продление вручную: ${tariff.starsAmount} ⭐ или ${formatKztAmount(tariff.kaspiAmountKzt)} ₸ за ${tariff.durationDays} дн.`,
+    "Автопродления нет. После окончания данные сохранятся, платные функции отключатся, а активным останется один поиск."
+  ].join("\n");
+}
+
 /**
  * Запускает ядро SWEEP (24): SQLite, API, раздачу интерфейса и конвейер ingest.
  * Используется и CLI-сервером (server/index.ts), и настольным приложением (desktop/main.cjs).
@@ -432,7 +467,15 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     }
   }
 
+  // Стартовое обслуживание подписок: лишние активные поиски free-профилей ставятся
+  // на паузу, зависшие pending-уведомления без оплаты переводятся в skipped.
+  runSubscriptionMaintenance(db, Date.now());
+
   const olxAdapter = mode === "olx" ? new OlxKzAdapter({ fetchImpl: opts.fetchImpl }) : null;
+  // Проверка публичной страницы Kaspi идёт через сетевой стек приложения (в настольном —
+  // Chromium net.fetch из opts.fetchImpl), а без него — обычным fetch Node.js.
+  const kaspiFetchImpl: typeof fetch =
+    opts.kaspiFetchImpl ?? (opts.fetchImpl as unknown as typeof fetch | undefined) ?? fetch;
 
   let bot: ReturnType<typeof createTelegramBot> | undefined;
   let notifications: NotificationDispatcher | null = null;
@@ -444,13 +487,24 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     wakeLoops?.();
     notifications?.wake();
   };
+  const onSubscriptionChanged = () => {
+    // После ручной выдачи/отзыва/бана/одобрения чека будим все фоновые контуры.
+    wakeLoops?.();
+    notifications?.wake();
+    syncScheduler?.wake();
+  };
   const restartBot = async () => {
     const current = ++generation;
     bot?.stop();
     await bot?.whenIdle();
     if (closed || current !== generation) return;
     bot = createTelegramBot(db, {
-      mode, log, secretCipher: opts.secretCipher, fetchImpl: opts.telegramFetchImpl, onFastModeChanged
+      mode,
+      log,
+      secretCipher: opts.secretCipher,
+      fetchImpl: opts.telegramFetchImpl,
+      kaspiFetchImpl,
+      onFastModeChanged
     });
     bot.start();
   };
@@ -458,8 +512,10 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     secretCipher: opts.secretCipher,
     telegramFetchImpl: opts.telegramFetchImpl,
     syncFetchImpl: opts.syncFetchImpl,
+    kaspiFetchImpl,
     onTelegramConfigChanged: restartBot,
     onFastModeChanged,
+    onSubscriptionChanged,
     db,
     mode,
     demoIngestAllowed,
@@ -605,7 +661,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     let loop: OlxLoopHandle | null = null;
     let queryLoop: QueryWatchLoopHandle | null = null;
     ingestStart = () => {
-      const isFastMode = () => isFastModeEnabled(db);
+      const isFastMode = () => isFastModeEffective(db);
       loop = createOlxLoop(db, adapter, pollMs, log, 1200, {
         isFastMode,
         fastPollMs: FAST_OLX_POLL_MS
@@ -657,12 +713,93 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     if (ingestSettle) await ingestSettle();
   };
 
+  // Периодическое обслуживание подписок: лимиты free-профилей, истечение доступа
+  // и напоминания об окончании (Telegram). Таймер не держит процесс; close() отменяет
+  // текущую отправку и дожидается её до закрытия базы.
+  const maintenanceIntervalMs = Math.max(
+    1000,
+    Number.isFinite(opts.subscriptionMaintenanceMs) && (opts.subscriptionMaintenanceMs ?? 0) > 0
+      ? Math.trunc(opts.subscriptionMaintenanceMs as number)
+      : SUBSCRIPTION_MAINTENANCE_INTERVAL_MS
+  );
+  let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  let maintenanceTask: Promise<void> | null = null;
+  let maintenanceAbort: AbortController | null = null;
+  let maintenanceClosed = false;
+  const failedReminders = new Set<string>();
+
+  const dispatchSubscriptionReminders = async (at: number, signal: AbortSignal): Promise<void> => {
+    const due = getDueSubscriptionReminders(db, at);
+    if (due.length === 0) return;
+    const tariff = getTariffSettings(db);
+    for (const reminder of due) {
+      if (signal.aborted) return;
+      const key = `${reminder.userId}:${reminder.periodEnd}`;
+      if (failedReminders.has(key)) continue;
+      const result = await sendTelegramMessage(formatSubscriptionReminder(reminder, tariff), {
+        db,
+        demo: mode === "demo",
+        secretCipher: opts.secretCipher,
+        fetchImpl: opts.telegramFetchImpl,
+        userId: reminder.userId,
+        maxAttempts: 1,
+        signal
+      });
+      if (result.ok) {
+        markSubscriptionReminderSent(db, reminder.userId, reminder.periodEnd, at);
+        continue;
+      }
+      // Постоянная ошибка (например, пользователь заблокировал бота) не должна
+      // превращаться в вечный цикл отправок; временную ошибку повторим на следующем тике.
+      if (!result.retryable) failedReminders.add(key);
+      log(`[sweep] напоминание о подписке не отправлено (${reminder.userId}): ${result.error ?? "ошибка Telegram"}`);
+    }
+  };
+
+  const runSubscriptionTick = (): void => {
+    if (closed || maintenanceClosed || maintenanceTask) return;
+    const abort = new AbortController();
+    maintenanceAbort = abort;
+    const task = (async () => {
+      try {
+        const at = Date.now();
+        runSubscriptionMaintenance(db, at);
+        await dispatchSubscriptionReminders(at, abort.signal);
+      } catch (err) {
+        log(`[sweep] обслуживание подписок: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    })().finally(() => {
+      if (maintenanceAbort === abort) maintenanceAbort = null;
+      if (maintenanceTask === task) maintenanceTask = null;
+    });
+    maintenanceTask = task;
+  };
+
+  const startSubscriptionMaintenance = (): void => {
+    if (maintenanceClosed) return;
+    runSubscriptionTick();
+    maintenanceTimer = setInterval(runSubscriptionTick, maintenanceIntervalMs);
+    maintenanceTimer.unref?.();
+  };
+
+  const stopSubscriptionMaintenance = async (): Promise<void> => {
+    maintenanceClosed = true;
+    if (maintenanceTimer) {
+      clearInterval(maintenanceTimer);
+      maintenanceTimer = null;
+    }
+    maintenanceAbort?.abort();
+    await maintenanceTask?.catch(() => undefined);
+    maintenanceTask = null;
+  };
+
   const close = async () => {
     if (closed) return;
     closed = true;
     bot?.stop();
     notifications?.stop();
     syncScheduler?.stop();
+    await stopSubscriptionMaintenance();
     await bot?.whenIdle();
     await notifications?.whenIdle();
     await syncScheduler?.whenIdle();
@@ -705,7 +842,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     log,
     secretCipher: opts.secretCipher,
     fetchImpl: opts.telegramFetchImpl,
-    isFastMode: () => isFastModeEnabled(db),
+    isFastMode: () => isFastModeEffective(db),
     fastIntervalMs: FAST_NOTIFICATION_POLL_MS
   });
   notifications.start();
@@ -717,6 +854,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     log
   });
   syncScheduler.start();
+  startSubscriptionMaintenance();
   log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
 
   return {

@@ -8,7 +8,7 @@ Thanks for your interest! Issues and pull requests are welcome.
 - Report security problems privately as described in [SECURITY.md](SECURITY.md), not in public issues.
 - Never commit personal data: databases (`data/`, `*.db`), logs, `.env` files, real OLX listings, real-data screenshots, tokens or personal absolute paths. The landing screenshot must be taken in **demo mode** with synthetic data.
 - Keep the project independent: no OLX branding/logos in new assets; OLX is referenced only as a data source with the disclaimer.
-- Do not add CAPTCHA bypassing, automatic messages to sellers, scraping of private data, access restrictions or gating of implemented features. Access state stays neutral (`shared/capabilities.ts`): the public repository remains fully functional under the MIT license, every implemented capability is enabled, and there are no accounts or payments.
+- Do not add CAPTCHA bypassing, automatic messages to sellers or scraping of private data. Release 1.0 runs on two tiers: the free console (feed, valuation, risk flags, searches with one active search, in-app signals) and the paid SWEEP (24) subscription (unlimited active searches, PC ↔ server sync, Telegram notifications, digest, fast mode; manual renewal only, no auto-renewal or trial). Actual tier limits live in the subscription layer (`server/services/subscriptions.ts`, `payments.ts`), while the neutral capability contract (`shared/capabilities.ts`) keeps 17 capabilities (14 implemented + 3 planned) and enables only implemented ones (the `beta` key is shown as «РЕЛИЗ» / «Релиз 1.0»). Do not add ways to bypass payment checks, bans or admin-only authorization (all `/api/admin/*` routes require the bot owner's Telegram identity even from the local console).
 
 ## Development setup
 
@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # offline Vitest suite (604 tests in 46 files on Windows); report the totals from your run
+npm test           # offline Vitest suite (785 tests in 59 files on Windows); report the totals from your run
 npm run typecheck
 npm run build
 ```
@@ -36,6 +36,11 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - arbitrary query-search checks, backfill/queue isolation and loop → `server/services/queryWatch.test.ts` and `server/app.query.test.ts`;
    - server lifecycle/static/CSP and ingest start/stop → `server/runtime.test.ts`;
    - capability contract and access state → `shared/capabilities.ts`, `server/services/capabilities.test.ts`;
+   - subscription tariff contract, normalization and settings patch → `shared/subscription.test.ts`;
+   - subscription state, search limit, maintenance, reminders and bans → `server/services/subscriptions.test.ts`, `server/runtime.subscription.test.ts`, `server/routes/subscriptionGates.test.ts`;
+   - Telegram Stars and Kaspi payments, receipt parsing and anti-fraud checks → `server/services/payments.test.ts`, `server/services/kaspiReceipt.test.ts`;
+   - subscription/admin HTTP routes and admin services/audit → `server/routes/subscriptionRoutes.test.ts`, `server/routes/adminRoutes.test.ts`, `server/services/admin.test.ts`;
+   - subscription panel, admin UI and tariff forms → `src/components/SubscriptionPanel.test.ts`, `src/lib/adminForm.test.ts`, `src/pages/AdminPage.test.ts`, `src/pages/admin/AdminPanels.test.ts`, `src/pages/console/SettingsView.test.ts`;
    - notification settings, queue, dispatcher, price history and price-drop rules → `shared/notifications.test.ts`, `server/services/notifications.test.ts`, `server/services/priceHistory.test.ts`, `server/app.notifications.test.ts`, `server/runtime.notifications.test.ts`;
    - fast mode settings, API, bot switch and wake behavior → `server/services/fastMode.test.ts`, `server/app.fastMode.test.ts`, `server/services/telegramBot.test.ts`, plus query-watch/runtime/notification and SettingsView tests;
    - bot/Mini App display of old price and drops → `server/services/telegramBot.test.ts`, `src/lib/format.test.ts`, `src/pages/console/WatchlistsView.test.ts`;
@@ -44,8 +49,8 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - CLI scripts → `server/scripts/seed.test.ts`.
 
    Keep tests offline: no real OLX/Telegram requests, use temporary or in-memory databases and clean up environment variables (`SWEEP_DB`, `SWEEP_DEMO_DB`, `TELEGRAM_*`, etc.) in tests.
-   For Telegram changes, mock the Bot API, SDK and secret storage. Check local-only administration, pairing expiry, owner verification, transfer preview and mobile layout at 390 px. Never include credentials, init data or pairing links in fixtures, screenshots or logs.
-5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR. Changes in `desktop/main.cjs` and `desktop/preload.cjs` have no automated tests — smoke-test them in a packaged Windows build (background mode default-on with missing/invalid `desktop-settings.json` and respected `background:false`, close `×` and minimize `—` to tray, one-time hint with persisted `hintShown`, tray open/Exit, explicit exit bypassing hide, autostart, settings persisted in `desktop-settings.json`) and describe what you checked in the PR.
+   For Telegram changes, mock the Bot API, SDK and secret storage. Check local-only administration, pairing expiry, owner verification, transfer preview and mobile layout at 390 px. All `/api/admin/*` routes require the owner's Telegram identity even from the local console, and admin changes are written to `admin_audit`; never include credentials, init data, pairing links, real receipts or payment data in fixtures, screenshots or logs.
+5. Run `npm run typecheck`, `npm test` and `npm run build` before opening a PR. Changes in `desktop/main.cjs` and `desktop/preload.cjs` have no automated tests — smoke-test them in a packaged Windows build (`npm run desktop:package`) (background mode default-on with missing/invalid `desktop-settings.json` and respected `background:false`, close `×` and minimize `—` to tray, one-time hint with persisted `hintShown`, tray open/Exit, explicit exit bypassing hide, autostart, settings persisted in `desktop-settings.json`) and describe what you checked in the PR.
 6. If your change affects test counts, version references or features, update `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx` and `CHANGELOG.md`.
 7. Keep UI changes accessible: keyboard reachable, `aria-label`s on icon-only controls, no horizontal overflow at 390 px, check both light and dark themes.
 

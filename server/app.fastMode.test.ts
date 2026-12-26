@@ -5,6 +5,7 @@ import { buildApp } from "./app";
 import { getMeta, openDb, setMeta, type Db } from "./db";
 import { TELEGRAM_META } from "../shared/telegram";
 import type { SecretCipher } from "./services/telegramConnection";
+import { activateSubscription } from "./services/subscriptions";
 import type { FastModeDTO } from "../shared/types";
 
 const NOW = 1_800_000_000_000;
@@ -30,13 +31,18 @@ function signInitData(userId: number): string {
     .join("&");
 }
 
-async function makeSecureApp(onFastModeChanged?: () => void | Promise<void>) {
+async function makeSecureApp(
+  onFastModeChanged?: () => void | Promise<void>,
+  opts: { paid?: boolean } = {}
+) {
   const db = openDb(":memory:");
   setMeta(db, TELEGRAM_META.provider, "personal");
   setMeta(db, TELEGRAM_META.token, CIPHER_FIXTURE);
   setMeta(db, TELEGRAM_META.owner, "101");
   setMeta(db, TELEGRAM_META.chat, "101");
   setMeta(db, TELEGRAM_META.mini, "https://console.example.test/panel");
+  // По умолчанию владелец 101 (профиль default) — на платном тарифе.
+  if (opts.paid !== false) activateSubscription(db, undefined, 30, { now: NOW - 1000 });
   const app = buildApp({
     db, mode: "olx", version: "0.8.7", secretCipher: cipher, now: () => NOW, onFastModeChanged
   });
@@ -104,6 +110,8 @@ describe("API fast-режима", () => {
   it("PATCH включает и выключает fast-режим, сохраняет его и будит runtime", async () => {
     const changed = vi.fn();
     const { app, db } = await makeApp(changed);
+    // Включаем платный тариф владельца: только на нём переключение fast-режима доступно.
+    activateSubscription(db, undefined, 30, { now: NOW - 1000 });
     try {
       const on = await app.inject({ method: "PATCH", url: "/api/fast-mode", payload: { enabled: true } });
       expect(on.statusCode).toBe(200);
@@ -124,6 +132,7 @@ describe("API fast-режима", () => {
   it("учитывает OLX_FAST_MODE, пока значение не сохранено явно", async () => {
     process.env.OLX_FAST_MODE = "1";
     const { app, db } = await makeApp();
+    activateSubscription(db, undefined, 30, { now: NOW - 1000 });
     try {
       expect((await app.inject({ method: "GET", url: "/api/fast-mode" })).json()).toEqual({ enabled: true });
       const off = await app.inject({ method: "PATCH", url: "/api/fast-mode", payload: { enabled: false } });
@@ -170,9 +179,10 @@ describe("API fast-режима", () => {
     }
   });
 
-  it("Mini App двух пользователей видит общий fast-режим, а локальный пульт переключает его без initData", async () => {
+  it("Mini App двух платных пользователей видит общий fast-режим, а локальный пульт переключает его без initData", async () => {
     const changed = vi.fn();
     const { app, db } = await makeSecureApp(changed);
+    activateSubscription(db, "202", 30, { now: NOW - 1000 });
     try {
       const owner = { ...REMOTE.headers, "x-telegram-init-data": signInitData(101) };
       const friend = { ...REMOTE.headers, "x-telegram-init-data": signInitData(202) };
@@ -203,6 +213,77 @@ describe("API fast-режима", () => {
       expect(local.statusCode).toBe(200);
       expect(local.json()).toEqual({ enabled: true });
       expect(changed).toHaveBeenCalledTimes(3);
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it("на бесплатном тарифе GET всегда false, а PATCH отвечает 402 и не меняет настройку", async () => {
+    process.env.OLX_FAST_MODE = "1";
+    const changed = vi.fn();
+    const { app, db } = await makeApp(changed);
+    try {
+      // Сырая настройка включена переменной окружения, но без подписки не действует.
+      expect((await app.inject({ method: "GET", url: "/api/fast-mode" })).json()).toEqual({ enabled: false });
+      const denied = await app.inject({ method: "PATCH", url: "/api/fast-mode", payload: { enabled: true } });
+      expect(denied.statusCode).toBe(402);
+      expect(denied.json()).toEqual({ error: "Fast-режим доступен на платном тарифе" });
+      expect(changed).not.toHaveBeenCalled();
+      expect(getMeta(db, "fast_mode")).toBeNull();
+
+      const deniedOff = await app.inject({ method: "PATCH", url: "/api/fast-mode", payload: { enabled: false } });
+      expect(deniedOff.statusCode).toBe(402);
+      expect(getMeta(db, "fast_mode")).toBeNull();
+
+      // После активации подписки тот же PATCH проходит и сохраняет настройку.
+      activateSubscription(db, undefined, 30, { now: NOW - 1000 });
+      expect((await app.inject({ method: "GET", url: "/api/fast-mode" })).json()).toEqual({ enabled: true });
+      const off = await app.inject({ method: "PATCH", url: "/api/fast-mode", payload: { enabled: false } });
+      expect(off.statusCode).toBe(200);
+      expect(off.json()).toEqual({ enabled: false });
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect(getMeta(db, "fast_mode")).toBe("0");
+    } finally {
+      await app.close();
+      db.close();
+    }
+  });
+
+  it("в Telegram бесплатный пользователь не видит общий fast-режим включённым и получает 402 на переключение", async () => {
+    const changed = vi.fn();
+    const { app, db } = await makeSecureApp(changed);
+    try {
+      const owner = { ...REMOTE.headers, "x-telegram-init-data": signInitData(101) };
+      const friend = { ...REMOTE.headers, "x-telegram-init-data": signInitData(202) };
+      // Владелец на платном тарифе включает общую настройку fast-режима.
+      const on = await app.inject({
+        ...REMOTE, method: "PATCH", url: "/api/fast-mode", headers: owner, payload: { enabled: true }
+      });
+      expect(on.statusCode).toBe(200);
+      expect(on.json()).toEqual({ enabled: true });
+
+      // Друг 202 без подписки видит fast-режим выключенным и не может его менять.
+      const friendGet = await app.inject({ ...REMOTE, url: "/api/fast-mode", headers: friend });
+      expect(friendGet.statusCode).toBe(200);
+      expect(friendGet.json()).toEqual({ enabled: false });
+      const friendPatch = await app.inject({
+        ...REMOTE, method: "PATCH", url: "/api/fast-mode", headers: friend, payload: { enabled: true }
+      });
+      expect(friendPatch.statusCode).toBe(402);
+      expect(friendPatch.json()).toEqual({ error: "Fast-режим доступен на платном тарифе" });
+      expect(changed).toHaveBeenCalledTimes(1);
+      expect((await app.inject({ ...REMOTE, url: "/api/fast-mode", headers: owner })).json()).toEqual({ enabled: true });
+
+      // После оплаты подписки другу доступен тот же общий fast-режим.
+      activateSubscription(db, "202", 30, { now: NOW - 1000 });
+      expect((await app.inject({ ...REMOTE, url: "/api/fast-mode", headers: friend })).json()).toEqual({ enabled: true });
+      const friendOff = await app.inject({
+        ...REMOTE, method: "PATCH", url: "/api/fast-mode", headers: friend, payload: { enabled: false }
+      });
+      expect(friendOff.statusCode).toBe(200);
+      expect(friendOff.json()).toEqual({ enabled: false });
+      expect(changed).toHaveBeenCalledTimes(2);
     } finally {
       await app.close();
       db.close();
