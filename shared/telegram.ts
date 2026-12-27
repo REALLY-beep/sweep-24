@@ -3,6 +3,8 @@ import type { ListingStatus } from "./types";
 
 export const TELEGRAM_OFFICIAL_BOT_USERNAME = "sweep24_kz_bot";
 export const TELEGRAM_OFFICIAL_BOT_URL = `https://t.me/${TELEGRAM_OFFICIAL_BOT_USERNAME}`;
+/** Deep link: открывает бота и сразу присылает счёт Telegram Stars. */
+export const TELEGRAM_OFFICIAL_BOT_STARS_URL = `${TELEGRAM_OFFICIAL_BOT_URL}?start=stars`;
 export const TELEGRAM_PAIRING_TTL_MS = 10 * 60_000;
 export const TELEGRAM_TRANSFER_MAX_BYTES = 1_048_576;
 /** Допустимое опережение часов устройства при проверке auth_date (сек). */

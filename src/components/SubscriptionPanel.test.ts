@@ -141,14 +141,31 @@ afterEach(() => {
 });
 
 describe("SubscriptionPanel: бесплатный и платный тариф", () => {
-  it("показывает бесплатный тариф, цену, лимит поисков, выключенные функции и форму Kaspi", () => {
+  it("показывает бесплатный тариф, крупную цену Stars, шаги оплаты и выключенные функции без USDT/Kaspi", () => {
     const html = renderPanel(poll(freeInfo()));
     expect(html).toContain("Подписка SWEEP (24)");
     expect(html).toContain("БЕСПЛАТНЫЙ ТАРИФ");
     expect(html).toContain("Бесплатный · активен только 1 поиск");
     expect(html).toContain("подписка не активна");
     expect(html).toContain("1 из 1 · всего 3");
-    expect(html).toContain("600 ⭐ или 4 500 ₸ за 30 дн.");
+    expect(html).toContain("TELEGRAM STARS · РАЗОВЫЙ ПЛАТЁЖ");
+    expect(html).toContain("subhero__amount");
+    expect(html).toContain('class="subhero"');
+    expect(html).toContain("subhero__stage");
+    expect(html).toContain("subhero__signal");
+    expect(html).toContain("suborbit__core");
+    expect(html).toContain("suborbit__orbit--a");
+    expect(html).toContain("suborbit__orbit--b");
+    expect(html).toContain("subhero__burst");
+    expect(html).toContain("subchip__dot");
+    expect(html).toContain("subprogress--idle");
+    expect(html).toContain("subcta__star");
+    expect(html).toContain("subcta__arrow");
+    expect(html).not.toContain("subhero--celebrate");
+    expect(html).not.toContain("subcelebrate");
+    expect(html).toContain(">600<");
+    expect(html).toContain("за 30 дн.");
+    expect(html).toContain("без автопродления");
     expect(html).toContain("только вручную · автопродления нет");
     expect(html).toContain("На бесплатном тарифе работает локальный пульт и лента");
     expect(html).toContain("Безлимит активных поисков");
@@ -159,24 +176,27 @@ describe("SubscriptionPanel: бесплатный и платный тариф",
     expect(html).toContain("выкл");
     expect(html).not.toContain(">вкл<");
     expect(html).toContain(`@${TELEGRAM_OFFICIAL_BOT_USERNAME}`);
-    expect(html).toContain("ОТКРЫТЬ БОТА И ОПЛАТИТЬ STARS");
-    expect(html).toContain('id="sub-kaspi-text"');
-    expect(html).toContain('id="sub-kaspi-url"');
-    expect(html).toContain('id="sub-kaspi-file"');
-    expect(html).toContain("SWEEP (24)");
-    expect(html).toContain("+7 700 123 45 67");
-    expect(html).toContain(DEFAULT_TARIFF_SETTINGS.kaspiDetails);
-    expect(html).toContain("ОТПРАВИТЬ ЧЕК KASPI");
-    expect(html).toContain("USDT · сеть TON");
-    expect(html).toContain("10 USDT");
-    expect(html).toContain("СОЗДАТЬ СЧЁТ USDT");
-    expect(html).toContain("class=\"subcard subcard--usdt\"");
-    expect(html).toContain("Платежей пока нет.");
+    expect(html).toContain("ОПЛАТИТЬ 600 ⭐ В TELEGRAM");
+    expect(html).toContain("Нажмите кнопку — бот пришлёт счёт");
+    expect(html).toContain("Подтвердите 600 ⭐ в окне Telegram");
+    expect(html).toContain("Нужно пополнить Stars?");
+    expect(html).toContain("Платежей Stars пока нет.");
+    expect(html).not.toContain("sub-kaspi-text");
+    expect(html).not.toContain("sub-kaspi-url");
+    expect(html).not.toContain("sub-kaspi-file");
+    expect(html).not.toContain("ОТПРАВИТЬ ЧЕК KASPI");
+    expect(html).not.toContain("USDT");
+    expect(html).not.toContain("Kaspi");
+    expect(html).not.toContain("₸");
+    expect(html).not.toContain("4 500");
+    expect(html).not.toContain("10 USDT");
+    expect(html).not.toContain("СОЗДАТЬ СЧЁТ USDT");
+    expect(html).not.toContain("subcard--usdt");
     expect(html).not.toContain('href="/admin"');
     expect(html).not.toContain("ОТКРЫТЬ АДМИН-ПАНЕЛЬ");
   });
 
-  it("показывает активный платный тариф, включённые функции, историю платежей и ссылку в админку владельцу", () => {
+  it("показывает активный платный тариф, остаток периода, историю Stars и ссылку в админку владельцу", () => {
     const info = paidInfo({ isAdmin: true });
     const items = [
       payment({ id: 9, provider: "kaspi", status: "pending", amount: 4500, currency: "KZT", paidAt: null, days: 30, operationId: "OP-12345", note: "Ждёт сверки", riskFlags: ["manual_review"] }),
@@ -188,27 +208,35 @@ describe("SubscriptionPanel: бесплатный и платный тариф",
     expect(html).toContain("Платный · безлимит поисков и все функции");
     expect(html).toContain("4 из ∞ · всего 5");
     expect(html).toContain("осталось 15 дн.");
+    expect(html).toContain("действует до");
     expect(html).toContain("Платный тариф активен: безлимит активных поисков");
+    expect(html).toContain("ПРОДЛИТЬ НА 30 ДН. · 600 ⭐");
+    expect(html).toContain('role="progressbar"');
+    expect(html).toContain('aria-valuenow="50"');
+    expect(html).toContain("осталось 50% периода");
     expect(html).toContain(">вкл<");
     expect(html).not.toContain(">выкл<");
     expect(html).toMatch(/class="subchip subchip--paid"/);
+    expect(html).toContain('class="subhero subhero--paid"');
+    expect(html).not.toContain("subprogress--idle");
+    expect(html).not.toContain("subhero--celebrate");
+    expect(html).not.toContain("subcelebrate");
+    expect(html).toContain("suborbit__core");
     expect(html).toContain('href="/admin"');
     expect(html).toContain("ОТКРЫТЬ АДМИН-ПАНЕЛЬ");
 
-    expect(html).toContain("Kaspi · 4 500 ₸ · 30 дн.");
-    expect(html).toContain("На проверке");
-    expect(html).toContain("операция OP-12345");
-    expect(html).toContain("Ждёт сверки");
-    expect(html).toContain("Ручная проверка (фото/PDF без OCR)");
     expect(html).toContain("Telegram Stars · 600 ⭐ · 30 дн.");
-    expect(html).toContain("USDT (TON) · 10.01 USDT · 30 дн.");
-    expect(html).toContain("операция evt-1");
     expect(html).toContain("Одобрен");
-    expect(html).toContain("№9");
     expect(html).toContain("№8");
+    expect(html).not.toContain("Kaspi ·");
+    expect(html).not.toContain("USDT (TON)");
+    expect(html).not.toContain("операция OP-12345");
+    expect(html).not.toContain("операция evt-1");
+    expect(html).not.toContain("№9");
+    expect(html).not.toContain("№10");
   });
 
-  it("показывает активный счёт USDT: точную сумму, адрес, комментарий, сеть и кнопки проверки", () => {
+  it("не показывает USDT и Kaspi, даже если сервер вернул старый pending-счёт USDT", () => {
     const html = renderPanel(
       poll(
         freeInfo({
@@ -224,14 +252,14 @@ describe("SubscriptionPanel: бесплатный и платный тариф",
         })
       )
     );
-    expect(html).toContain("10.01 USDT");
-    expect(html).toContain("за 30 дн.");
-    expect(html).toContain("TON · USDT (jetton)");
-    expect(html).toContain("UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5");
-    expect(html).toContain("sw24-usdt-abc123");
-    expect(html).toContain("ПРОВЕРИТЬ ОПЛАТУ");
-    expect(html).toContain("НОВЫЙ СЧЁТ");
+    expect(html).not.toContain("10.01 USDT");
+    expect(html).not.toContain("UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5");
+    expect(html).not.toContain("sw24-usdt-abc123");
+    expect(html).not.toContain("ПРОВЕРИТЬ ОПЛАТУ");
+    expect(html).not.toContain("НОВЫЙ СЧЁТ");
     expect(html).not.toContain("СОЗДАТЬ СЧЁТ USDT");
+    expect(html).not.toContain("Kaspi");
+    expect(html).toContain("ОПЛАТИТЬ 600 ⭐ В TELEGRAM");
   });
 
   it("показывает бан и истёкший срок отдельно от активного тарифа", () => {
@@ -239,15 +267,16 @@ describe("SubscriptionPanel: бесплатный и платный тариф",
       poll(
         freeInfo({
           banned: true,
-          banReason: "Поддельный чек Kaspi",
+          banReason: "Нарушение правил",
           expiresAt: NOW - DAY,
           startedAt: NOW - 31 * DAY
         })
       )
     );
-    expect(html).toContain("Доступ к платным функциям ограничен: Поддельный чек Kaspi.");
+    expect(html).toContain("Доступ к платным функциям ограничен: Нарушение правил.");
     expect(html).toContain("Причина — в админ-панели или у владельца бота @sweep24_kz_bot.");
     expect(html).toContain("истёк");
+    expect(html).toContain("Подписка истекла");
     expect(html).toContain("БЕСПЛАТНЫЙ ТАРИФ");
   });
 });
@@ -256,7 +285,7 @@ describe("SubscriptionPanel: загрузка, ошибка и история п
   it("показывает загрузку подписки без цены и упоминания бота", () => {
     const html = renderPanel(poll(null, { loading: true }), poll(null, { loading: true }));
     expect(html).toContain("ЗАГРУЗКА ПОДПИСКИ…");
-    expect(html).not.toContain("ОТКРЫТЬ БОТА И ОПЛАТИТЬ STARS");
+    expect(html).not.toContain("ОПЛАТИТЬ 600 ⭐ В TELEGRAM");
     expect(html).not.toContain("@sweep24_kz_bot");
     expect(html).not.toContain("sub-kaspi-text");
   });
@@ -276,7 +305,7 @@ describe("SubscriptionPanel: загрузка, ошибка и история п
     expect(failed).toContain("История недоступна");
 
     const empty = renderPanel(poll(freeInfo()), poll({ items: [] }));
-    expect(empty).toContain("Платежей пока нет.");
+    expect(empty).toContain("Платежей Stars пока нет.");
   });
 });
 

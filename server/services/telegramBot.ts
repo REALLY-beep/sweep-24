@@ -20,6 +20,7 @@ import {
   type UsdtInvoiceDTO
 } from "../../shared/subscription";
 import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../shared/telegram";
+import { buildUsdtWalletLinks } from "../../shared/usdtLinks";
 import { getListingRow, getMeta, setMeta, withTransaction, type Db } from "../db";
 import {
   listingReportCommentCallback,
@@ -75,6 +76,8 @@ interface BotOptions {
   onFastModeChanged?: () => void | Promise<void>;
   /** Вызывается после создания счёта USDT или подтверждения оплаты. */
   onSubscriptionChanged?: () => void | Promise<void>;
+  /** Показывать USDT (TON) и Kaspi в интерфейсе бота; по умолчанию скрыты — только Telegram Stars. */
+  legacyPayments?: boolean;
 }
 
 interface TelegramSender {
@@ -276,6 +279,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
   const request = opts.fetchImpl ?? fetch;
   const now = opts.now ?? Date.now;
   const { mode } = opts;
+  const legacyPayments = opts.legacyPayments === true;
   const stop = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let task: Promise<void> | undefined;
@@ -592,7 +596,9 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       lines.push("Срок: подписка не активна");
     }
     lines.push(
-      `Цена: ${state.price.stars} ⭐, ${formatPrice(state.price.kzt)} ₸ или ${formatUsdtAmount(state.price.usdt)} за ${state.price.durationDays} дн.`
+      legacyPayments
+        ? `Цена: ${state.price.stars} ⭐, ${formatPrice(state.price.kzt)} ₸ или ${formatUsdtAmount(state.price.usdt)} за ${state.price.durationDays} дн.`
+        : `Цена: ${state.price.stars} ⭐ за ${state.price.durationDays} дн. · только Telegram Stars`
     );
     if (state.plan === "free") {
       const maxActive = state.limits.maxActiveWatchlists ?? 1;
@@ -602,22 +608,60 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       );
     }
     lines.push(
-      "Оплата Stars продлевает подписку сразу, USDT (TON) — автоматически после перевода, Kaspi — после проверки чека."
+      legacyPayments
+        ? "Оплата Stars продлевает подписку сразу, USDT (TON) — автоматически после перевода, Kaspi — после проверки чека."
+        : "Оплата: Telegram Stars — счёт приходит в этот чат, подписка активируется сразу после подтверждения. Продление ручное, автопродления нет."
     );
+    if (!legacyPayments) {
+      lines.push("Нужно пополнить Stars? Откройте в Telegram «Настройки → Telegram Stars» или официальный @PremiumBot.");
+    }
     return lines.join("\n");
   }
 
   function subscriptionKeyboard(scope: string) {
     const state = getSubscriptionState(db, scope, now());
-    const rows: unknown[][] = [
-      [{ text: `⭐ Telegram Stars: ${state.price.stars} ⭐`, callback_data: "sub:stars" }],
-      [{ text: `💵 Оплатить USDT (TON): ${formatUsdtAmount(state.price.usdt)}`, callback_data: "sub:usdt" }],
-      [{ text: "💳 Оплатить Kaspi", callback_data: "sub:kaspi" }],
-      [{ text: "🔄 Обновить", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]
-    ];
+    const rows: unknown[][] = legacyPayments
+      ? [
+          [{ text: `⭐ Telegram Stars: ${state.price.stars} ⭐`, callback_data: "sub:stars" }],
+          [{ text: `💵 Оплатить USDT (TON): ${formatUsdtAmount(state.price.usdt)}`, callback_data: "sub:usdt" }],
+          [{ text: "💳 Оплатить Kaspi", callback_data: "sub:kaspi" }]
+        ]
+      : [
+          [{
+            text: state.plan === "paid"
+              ? `⭐ Продлить ${state.price.stars} ⭐ · ${state.price.durationDays} дн.`
+              : `⭐ Оплатить ${state.price.stars} ⭐ · ${state.price.durationDays} дн.`,
+            callback_data: "sub:stars"
+          }]
+        ];
+    rows.push([{ text: "🔄 Обновить", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]);
     const adminUrl = adminAppUrl();
     if (adminUrl && isAdminScope(scope)) rows.push([{ text: "🛠 Админка", web_app: { url: adminUrl } }]);
     return { inline_keyboard: rows };
+  }
+
+  function sendStarsInvoiceMessage(
+    chatId: number,
+    invoice: { title: string; description: string; payload: string; currency: string; amount: number }
+  ) {
+    enqueue(async () => {
+      try {
+        await api("sendInvoice", {
+          chat_id: chatId,
+          title: invoice.title,
+          description: invoice.description,
+          payload: invoice.payload,
+          provider_token: "",
+          currency: invoice.currency,
+          prices: [{ label: "Подписка SWEEP (24)", amount: invoice.amount }]
+        });
+      } catch {
+        await api("sendMessage", {
+          chat_id: chatId,
+          text: "Не удалось отправить счёт Telegram Stars. Попробуйте ещё раз из раздела «Подписка»."
+        }).catch(() => undefined);
+      }
+    });
   }
 
   function usdtPromptText(invoice: UsdtInvoiceDTO, statusMessage?: string): string {
@@ -630,6 +674,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       `Срок подписки: ${invoice.days} дн.`,
       "",
       `Отправьте ровно ${formatUsdtAmount(invoice.amount)} в сети TON на указанный адрес и укажите комментарий ${invoice.memo}.`,
+      "Нажмите кнопку кошелька ниже — сумма и комментарий подставятся автоматически, останется подтвердить перевод. Для перевода нужен небольшой запас TON на комиссию.",
       "Без комментария или с другой суммой платёж может не определиться автоматически. После перевода нажмите «Проверить оплату» — подписка продлится сразу.",
       "Счёт действует, пока не создан новый; при изменении тарифа старые счета отменяются."
     ];
@@ -637,9 +682,13 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     return lines.join("\n");
   }
 
-  function usdtKeyboard(): unknown {
+  function usdtKeyboard(invoice: UsdtInvoiceDTO): unknown {
+    const walletRows = buildUsdtWalletLinks(invoice).map((link) => [
+      { text: `👛 Открыть в ${link.label}`, url: link.url }
+    ]);
     return {
       inline_keyboard: [
+        ...walletRows,
         [{ text: "🔄 Проверить оплату", callback_data: "sub:usdt:check" }],
         [{ text: "🆕 Новый счёт (другая сумма)", callback_data: "sub:usdt:new" }],
         [{ text: "⬅️ Назад к подписке", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]
@@ -1176,12 +1225,18 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       telegramUserId: String(id)
     }, { now: now() });
     if (res.ok) {
-      const expires = res.expiresAt != null
-        ? `\nПодписка действует до ${formatDeviceDate(res.expiresAt)}.`
+      const state = getSubscriptionState(db, scope, now());
+      const active = state.plan === "paid";
+      const expires = state.expiresAt != null
+        ? `\nПодписка действует до ${formatDeviceDate(state.expiresAt)}${active ? ` (осталось ${state.daysLeft} дн.)` : ""}.`
+        : "";
+      const features = active
+        ? "\n\nОткрыты: безлимит активных поисков, синхронизация ПК ↔ сервер, Telegram-уведомления, дайджест и fast-режим." +
+          "\nПродление ручное — автопродления нет."
         : "";
       const text = res.alreadyProcessed
         ? `✅ Платёж Telegram Stars уже был учтён.${expires}`
-        : `✅ Оплата Telegram Stars получена: ${formatPrice(sp.total_amount)} ⭐.${expires}\n\nСпасибо! Подписка продлена.`;
+        : `✅ Оплата Telegram Stars получена: ${formatPrice(sp.total_amount)} ⭐.${expires}${features}\n\nСпасибо! Подписка продлена.`;
       return replyTo(id, scope, text, menuKeyboard(scope));
     }
     return replyTo(
@@ -1240,7 +1295,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       const waiting = getMeta(db, previewKey) === "waiting";
       const doc = m.document;
       const looksLikeJson = !!doc.file_name?.toLowerCase().endsWith(".json") && (doc.file_size ?? 0) <= MAX;
-      const waitingKaspi = getMeta(db, inputKey) === "subscription:kaspi";
+      const waitingKaspi = legacyPayments && getMeta(db, inputKey) === "subscription:kaspi";
       const isPdf = !!doc.mime_type?.toLowerCase().includes("pdf") ||
         !!doc.file_name?.toLowerCase().endsWith(".pdf");
       // Во время ожидания Kaspi-чека PDF уходит в платёжный сервис, а JSON-перенос
@@ -1284,7 +1339,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     }
     if (!command.startsWith("/")) {
       const pending = getMeta(db, inputKey);
-      if (pending === "subscription:kaspi") {
+      if (legacyPayments && pending === "subscription:kaspi") {
         return handleKaspiInput(scope, m, reply);
       }
       if (pending === "price:min" || pending === "price:max") {
@@ -1307,7 +1362,24 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     }
     if (getMeta(db, inputKey)) clearInput(scope);
     switch (cmd) {
-      case "/start":
+      case "/start": {
+        if (!extra && (code === "stars" || code === "sub" || code === "subscription")) {
+          if (code === "stars") {
+            const invoice = createStarsInvoice(db, scope, { now: now() });
+            if (!invoice.ok) {
+              const view = screen("subscription", scope);
+              return reply(`⚠️ ${invoice.error}\n\n${view.text}`, view.reply_markup);
+            }
+            const view = screen("subscription", scope);
+            await reply(view.text, view.reply_markup);
+            sendStarsInvoiceMessage(id, invoice.invoice);
+            return;
+          }
+          const view = screen("subscription", scope);
+          return reply(view.text, view.reply_markup);
+        }
+        return reply(MAIN_TEXT, menuKeyboard(scope));
+      }
       case "/menu":
       case "/help": return reply(MAIN_TEXT, menuKeyboard(scope));
       case "/status": {
@@ -1444,6 +1516,13 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     };
     clearInput(scope);
     const action = q.data ?? "";
+    if (!legacyPayments &&
+        (action === "sub:usdt" || action === "sub:usdt:new" || action === "sub:usdt:check" || action === "sub:kaspi")) {
+      answer("Доступна оплата Telegram Stars");
+      const view = screen("subscription", scope);
+      edit(`ℹ️ Оплата доступна через Telegram Stars.\n\n${view.text}`, view.reply_markup);
+      return;
+    }
     const reportCallback = parseListingReportCallback(action);
     if (reportCallback || action.startsWith("rpt:") || action.startsWith("rptc:")) {
       if (!reportCallback) {
@@ -1592,7 +1671,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       }
       return;
     }
-    if (action === "sub:usdt" || action === "sub:usdt:new") {
+    if (legacyPayments && (action === "sub:usdt" || action === "sub:usdt:new")) {
       const rotate = action === "sub:usdt:new";
       const res = createUsdtInvoice(db, scope, { now: now(), rotate });
       if (!res.ok) {
@@ -1609,10 +1688,10 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         }
       }
       answer(rotate ? "Новый счёт USDT создан" : "Счёт USDT готов");
-      edit(usdtPromptText(res.invoice), usdtKeyboard());
+      edit(usdtPromptText(res.invoice), usdtKeyboard(res.invoice));
       return;
     }
-    if (action === "sub:usdt:check") {
+    if (legacyPayments && action === "sub:usdt:check") {
       answer("Проверяю оплату USDT…");
       try {
         const res = await checkUsdtPayment(db, scope, {
@@ -1633,7 +1712,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         }
         if (res.invoice) {
           answer(res.status === "pending" ? "Перевод пока не найден" : "Счёт не активен");
-          edit(usdtPromptText(res.invoice, res.message), usdtKeyboard());
+          edit(usdtPromptText(res.invoice, res.message), usdtKeyboard(res.invoice));
           return;
         }
         answer("Активного счёта нет");
@@ -1664,27 +1743,10 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         return;
       }
       answer("Счёт Stars отправлен");
-      enqueue(async () => {
-        try {
-          await api("sendInvoice", {
-            chat_id: id,
-            title: invoice.invoice.title,
-            description: invoice.invoice.description,
-            payload: invoice.invoice.payload,
-            provider_token: "",
-            currency: invoice.invoice.currency,
-            prices: [{ label: "Подписка SWEEP (24)", amount: invoice.invoice.amount }]
-          });
-        } catch {
-          await api("sendMessage", {
-            chat_id: id,
-            text: "Не удалось отправить счёт Telegram Stars. Попробуйте ещё раз из раздела «Подписка»."
-          }).catch(() => undefined);
-        }
-      });
+      sendStarsInvoiceMessage(id, invoice.invoice);
       return;
     }
-    if (action === "sub:kaspi") {
+    if (legacyPayments && action === "sub:kaspi") {
       setMeta(db, profileKey(K.input, scope), "subscription:kaspi");
       answer("Жду чек Kaspi");
       edit(kaspiPromptText(scope), {

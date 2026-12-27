@@ -5,6 +5,33 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.6] — 2026-12-27
+
+### Changed
+
+- **Telegram Stars-only user payments:** the console, Mini App and bot now offer only Telegram Stars. `SubscriptionPanel` was redesigned as a focused Stars checkout: a large price hero (`600` + ★, term and no auto-renewal), plan status with days left and a period progress bar, a prominent CTA «ОПЛАТИТЬ 600 ⭐ В TELEGRAM» / «ПРОДЛИТЬ НА 30 ДН. · 600 ⭐» opening `https://t.me/sweep24_kz_bot?start=stars` (`TELEGRAM_OFFICIAL_BOT_STARS_URL` in `shared/telegram.ts`), three payment steps, a Stars top-up hint (@PremiumBot / «Настройки → Telegram Stars»), plan facts and feature checklist, and the latest 20 Stars payments. Legacy USDT/Kaspi rows and `usdtInvoice` are not rendered in the panel; Kaspi helper exports remain for tests/future use.
+- **Animated Stars hero:** the `SubscriptionPanel` price stage is now a dark carbon instrument panel with a pure CSS/SVG Stars orbit (instrument ticks, rotating sweep arc, two counter-orbiting particles, pulsing red core), a sweeping sheen, a pulsing price star, status LED and animated period progress fill, a sheen CTA with arrow hover, and a sequential highlight cycling through the three payment steps. When the plan flips `free → paid` (e.g. after Stars payment on the next poll), a one-shot celebration plays: expanding orbit rings, a red frame pulse, a price pop and a «Подписка активирована — платные функции включены» toast (`role="status"`). No raster assets; animations respect the global `prefers-reduced-motion` rule and were checked at 390 px in light and dark themes.
+- **Stars-only bot screen and deep link:** `/subscription`, `/start sub` and `/start subscription` show the Stars-only subscription screen with a single Stars button «⭐ Оплатить N ⭐ · N дн.» / «⭐ Продлить N ⭐ · N дн.», «🔄 Обновить» and «🏠 В меню»; `/start stars` sends the screen and the one-time XTR invoice immediately, so the user only confirms payment. The success reply shows the paid amount, new term, days left, unlocked features and manual renewal. Old `sub:usdt`, `sub:usdt:new`, `sub:usdt:check` and `sub:kaspi` callbacks answer «Доступна оплата Telegram Stars», redirect to the Stars screen and create no payments by default. The previous USDT (TON) invoice/check/wallet-link screen and Kaspi receipt input stay available in the bot only with `createTelegramBot({ legacyPayments: true })`.
+- **Backend preserved:** USDT (TON) and Kaspi APIs, TON API request/parsing, background watcher, receipt anti-fraud checks, admin review/stats and tariff fields remain in the server and `/admin`; all existing backend tests stay.
+- **Landing, manual and docs:** `LandingPage.tsx` and `ManualView.tsx` describe the Stars-only flow and the reserved USDT/Kaspi backend; `README.md`, `README.ru.md`, `AGENTS.md`, `CONTRIBUTING.md`, `COMPARISON.md` and `COMPARISON.ru.md` are updated. Version bumped to 1.0.6 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release artifacts are `SWEEP-24-Setup-1.0.6.exe` and `SWEEP-24-1.0.6-win32-x64.zip`.
+
+### Tests
+
+- `server/services/telegramBot.test.ts` (64) covers Stars-only screens, `/start stars`/`/start sub`, redirects of legacy callbacks and the legacy USDT/Kaspi flows behind `legacyPayments: true`; `src/components/SubscriptionPanel.test.ts` (13) and `src/pages/console/SettingsView.test.ts` assert the Stars-only UI and hidden legacy data. The suite is **871 tests in 68 files** (working tree with 3 foreign uncommitted tests reports 874).
+
+## [1.0.5] — 2026-12-27
+
+### Added
+
+- **One-click USDT (TON) wallet links:** a new pure shared module `shared/usdtLinks.ts` builds HTTPS wallet deep links (`buildUsdtWalletLinks`: Tonkeeper `https://app.tonkeeper.com/transfer/…`, MyTonWallet `https://my.tt/transfer/…`, Tonhub `https://tonhub.com/transfer/…`) with the normalized recipient, official USDT jetton master, exact micro-USDT amount (`usdtAmountToMicro`, 6 decimals — e.g. `10.01 → 10010000`) and mandatory memo as `text`. Telegram URL buttons allow only http/https/tg, so `ton://` is not used.
+- **Bot USDT screen:** the «💵 Оплата USDT в сети TON» message now shows «👛 Открыть в Tonkeeper», «👛 Открыть в MyTonWallet» and «👛 Открыть в Tonhub» URL buttons (ahead of «🔄 Проверить оплату» / «🆕 Новый счёт…»), plus a hint that the amount and comment are pre-filled and only confirmation in the wallet remains (a small TON balance is required for gas).
+- **Mini App / console USDT card:** `SubscriptionPanel` adds «ОТКРЫТЬ В TONKEEPER / MYTONWALLET / TONHUB» buttons for the active invoice, opening the same pre-filled transfer links via `openExternalUrl`; the existing amount/address/memo and check/new flow is unchanged.
+- **Tests:** new `shared/usdtLinks.test.ts` (3 tests: micro-unit conversion, HTTPS links/parameters, invalid input); `server/services/telegramBot.test.ts` and `src/components/SubscriptionPanel.test.ts` now assert the wallet buttons and their pre-filled parameters. The suite is now **869 tests in 68 files**.
+
+### Changed
+
+- **Docs and version (1.0.5):** bumped to 1.0.5 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release artifacts are now `SWEEP-24-Setup-1.0.5.exe` and `SWEEP-24-1.0.5-win32-x64.zip`. `README.md`, `README.ru.md`, `src/pages/console/ManualView.tsx`, `AGENTS.md`, `CONTRIBUTING.md`, `COMPARISON.md` and `COMPARISON.ru.md` describe the USDT wallet buttons and updated test counts.
+
 ## [1.0.4] — 2026-12-27
 
 ### Added

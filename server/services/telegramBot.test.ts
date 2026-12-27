@@ -30,7 +30,7 @@ interface Call {
 }
 
 type Update = Record<string, unknown>;
-type Button = { text: string; callback_data?: string; web_app?: { url: string } };
+type Button = { text: string; callback_data?: string; url?: string; web_app?: { url: string } };
 type Markup = { inline_keyboard: Button[][] };
 
 function msg(id: number, text: string, userId = 42): Update {
@@ -61,6 +61,7 @@ async function runUpdates(
     usdtApiKey?: string;
     onFastModeChanged?: () => void | Promise<void>;
     onSubscriptionChanged?: () => void | Promise<void>;
+    legacyPayments?: boolean;
   } = {}
 ) {
   const db = openDb(":memory:");
@@ -130,7 +131,8 @@ async function runUpdates(
     usdtApiKey: opts.usdtApiKey,
     now: opts.now,
     onFastModeChanged: opts.onFastModeChanged,
-    onSubscriptionChanged: opts.onSubscriptionChanged
+    onSubscriptionChanged: opts.onSubscriptionChanged,
+    legacyPayments: opts.legacyPayments
   });
   bot.start();
   await Promise.race([
@@ -801,7 +803,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
     }
   });
 
-  it("показывает экран подписки free/paid, цены и кнопки Stars/Kaspi; админка только владельцу", async () => {
+  it("показывает экран подписки free/paid только с Telegram Stars; админка только владельцу", async () => {
     const { calls } = await runUpdates([
       cb(1, "subscription"),
       cb(2, "subscription", 43),
@@ -812,31 +814,93 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
     });
     const edits = calls.filter((c) => c.method === "editMessageText");
     expect(edits).toHaveLength(2);
-    expect(String(edits[0].body.text)).toContain("платный (paid)");
-    expect(String(edits[0].body.text)).toContain("осталось 30 дн.");
-    expect(String(edits[0].body.text)).toContain("600 ⭐");
-    expect(String(edits[0].body.text)).toContain("4 500 ₸");
-    expect(String(edits[0].body.text)).toContain("10 USDT");
+    const ownerText = String(edits[0].body.text);
+    expect(ownerText).toContain("платный (paid)");
+    expect(ownerText).toContain("осталось 30 дн.");
+    expect(ownerText).toContain("600 ⭐ за 30 дн. · только Telegram Stars");
+    expect(ownerText).toContain("Продление ручное");
+    expect(ownerText).toContain("@PremiumBot");
+    expect(ownerText).not.toContain("4 500 ₸");
+    expect(ownerText).not.toContain("USDT");
+    expect(ownerText).not.toContain("Kaspi");
     const ownerButtons = flatButtons(edits[0].body.reply_markup);
-    expect(ownerButtons.find((b) => b.callback_data === "sub:stars")?.text).toContain("600 ⭐");
-    expect(ownerButtons.find((b) => b.callback_data === "sub:usdt")?.text).toBe("💵 Оплатить USDT (TON): 10 USDT");
-    expect(ownerButtons.find((b) => b.callback_data === "sub:kaspi")?.text).toContain("Kaspi");
+    expect(ownerButtons.find((b) => b.callback_data === "sub:stars")?.text).toBe("⭐ Продлить 600 ⭐ · 30 дн.");
+    expect(ownerButtons.some((b) => b.callback_data === "sub:usdt")).toBe(false);
+    expect(ownerButtons.some((b) => b.callback_data === "sub:kaspi")).toBe(false);
     expect(ownerButtons.some((b) => b.web_app?.url === "https://example.test/admin")).toBe(true);
 
     const friendText = String(edits[1].body.text);
     expect(friendText).toContain("бесплатный (free)");
     expect(friendText).toContain("поиска");
-    expect(friendText).toContain("10 USDT");
+    expect(friendText).toContain("600 ⭐ за 30 дн. · только Telegram Stars");
+    expect(friendText).not.toContain("USDT");
+    expect(friendText).not.toContain("Kaspi");
     const friendButtons = flatButtons(edits[1].body.reply_markup);
-    expect(friendButtons.some((b) => b.callback_data === "sub:stars")).toBe(true);
-    expect(friendButtons.some((b) => b.callback_data === "sub:usdt")).toBe(true);
-    expect(friendButtons.some((b) => b.callback_data === "sub:kaspi")).toBe(true);
+    expect(friendButtons.find((b) => b.callback_data === "sub:stars")?.text).toBe("⭐ Оплатить 600 ⭐ · 30 дн.");
+    expect(friendButtons.some((b) => b.callback_data === "sub:usdt")).toBe(false);
+    expect(friendButtons.some((b) => b.callback_data === "sub:kaspi")).toBe(false);
     expect(friendButtons.some((b) => b.web_app?.url === "https://example.test/admin")).toBe(false);
 
     const sent = calls.filter((c) => c.method === "sendMessage");
     expect(sent).toHaveLength(1);
     expect(String(sent[0].body.text)).toContain("💳 Подписка SWEEP (24)");
+    expect(String(sent[0].body.text)).not.toContain("USDT");
+    expect(String(sent[0].body.text)).not.toContain("Kaspi");
     expect(calls.some((c) => c.method === "answerCallbackQuery" && String(c.body.text).includes("Подписка"))).toBe(false);
+  });
+
+  it("старые кнопки USDT/Kaspi перенаправляют на Stars и не создают платежи", async () => {
+    const { db, calls } = await runUpdates([
+      cb(1, "sub:usdt"),
+      cb(2, "sub:usdt:new"),
+      cb(3, "sub:usdt:check"),
+      cb(4, "sub:kaspi")
+    ], { now: () => NOW });
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(4);
+    for (const edit of edits) {
+      const text = String(edit.body.text);
+      expect(text).toContain("Оплата доступна через Telegram Stars");
+      expect(text).toContain("💳 Подписка SWEEP (24)");
+      const buttons = flatButtons(edit.body.reply_markup);
+      expect(buttons.some((b) => b.callback_data === "sub:stars")).toBe(true);
+      expect(buttons.some((b) => b.callback_data === "sub:usdt" || b.callback_data === "sub:kaspi")).toBe(false);
+    }
+    const answers = calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(answers).toEqual([
+      "Доступна оплата Telegram Stars",
+      "Доступна оплата Telegram Stars",
+      "Доступна оплата Telegram Stars",
+      "Доступна оплата Telegram Stars"
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM payments").get()).toEqual({ n: 0 });
+    expect(calls.some((c) => c.method === "sendInvoice")).toBe(false);
+  });
+
+  it("/start stars присылает экран подписки и счёт XTR, /start sub — только экран подписки", async () => {
+    const { db, calls } = await runUpdates([msg(1, "/start stars"), msg(2, "/start sub")], { now: () => NOW });
+    const invoices = calls.filter((c) => c.method === "sendInvoice");
+    expect(invoices).toHaveLength(1);
+    const row = db.prepare("SELECT invoice_payload, amount, currency, status FROM payments WHERE provider = 'stars'").get() as {
+      invoice_payload: string; amount: number; currency: string; status: string;
+    };
+    expect(row).toMatchObject({ amount: 600, currency: "XTR", status: "pending" });
+    expect(row.invoice_payload).toMatch(/^sw24_[0-9a-f]+$/);
+    expect(invoices[0].body).toMatchObject({
+      chat_id: 42,
+      currency: "XTR",
+      provider_token: "",
+      payload: row.invoice_payload,
+      prices: [{ label: "Подписка SWEEP (24)", amount: 600 }]
+    });
+    const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
+    expect(sent).toHaveLength(2);
+    for (const text of sent) {
+      expect(text).toContain("💳 Подписка SWEEP (24)");
+      expect(text).toContain("600 ⭐ за 30 дн. · только Telegram Stars");
+    }
   });
 
   it("создаёт счёт Stars и отправляет sendInvoice с XTR, payload и ценой 600", async () => {
@@ -971,6 +1035,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
   it("по кнопке Kaspi показывает реквизиты и ждёт чек (текст)", async () => {
     const { db, calls } = await runUpdates([cb(1, "sub:kaspi")], {
       now: () => NOW,
+      legacyPayments: true,
       setup: (db) => {
         writeTariffSettings(db, {
           kaspiPhone: "+7 700 123 45 67",
@@ -993,7 +1058,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
     const { db, calls } = await runUpdates([
       cb(1, "sub:kaspi"),
       msg(2, receiptText("OP123456"))
-    ], { now: () => NOW });
+    ], { now: () => NOW, legacyPayments: true });
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(String(sent!.body.text)).toContain("✅ Чек принят на проверку");
     expect(getMeta(db, K.input)).toBeNull();
@@ -1016,7 +1081,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
     const { db, calls } = await runUpdates([
       cb(1, "sub:kaspi"),
       msg(2, `${receiptText("OP654321")}\nhttps://kaspi.kz/receipt/OP654321`)
-    ], { now: () => NOW, kaspiFetchImpl: kaspiFetch });
+    ], { now: () => NOW, kaspiFetchImpl: kaspiFetch, legacyPayments: true });
     expect(kaspiUrls).toEqual(["https://kaspi.kz/receipt/OP654321"]);
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(String(sent!.body.text)).toContain("✅ Чек принят на проверку");
@@ -1037,7 +1102,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
       photoMessage(2, ["small-file", "large-file"]),
       cb(3, "sub:kaspi"),
       docMessage(4, { file_id: "pdf-file-1", file_name: "receipt.pdf", mime_type: "application/pdf" })
-    ], { now: () => NOW });
+    ], { now: () => NOW, legacyPayments: true });
     const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
     expect(sent).toHaveLength(2);
     expect(sent.every((t) => t.includes("✅ Чек принят на проверку"))).toBe(true);
@@ -1062,7 +1127,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
       msg(2, receiptText("OP777777")),
       cb(3, "sub:kaspi"),
       msg(4, receiptText("OP777777"))
-    ], { now: () => NOW });
+    ], { now: () => NOW, legacyPayments: true });
     const sent = calls.filter((c) => c.method === "sendMessage").map((c) => String(c.body.text));
     expect(sent).toHaveLength(2);
     expect(sent[0]).toContain("✅ Чек принят на проверку");
@@ -1075,7 +1140,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
     const { db, calls } = await runUpdates([
       cb(1, "sub:kaspi"),
       msg(2, receiptText("OP888888").replace("4 500 ₸", "1 000 ₸"))
-    ], { now: () => NOW });
+    ], { now: () => NOW, legacyPayments: true });
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(String(sent!.body.text)).toContain("⚠️");
     expect(String(sent!.body.text)).toContain("не совпадает");
@@ -1096,7 +1161,7 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
         file_name: "sweep-transfer-v1.json",
         file_size: transfer.length
       })
-    ], { now: () => NOW, fileJson: transfer });
+    ], { now: () => NOW, fileJson: transfer, legacyPayments: true });
     const sent = calls.find((c) => c.method === "sendMessage");
     expect(String(sent!.body.text)).toContain("Новых поисков: 1");
     expect(db.prepare("SELECT COUNT(*) AS n FROM payments").get()).toEqual({ n: 0 });
@@ -1187,6 +1252,7 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
     const changed = vi.fn();
     const { db, calls } = await runUpdates([cb(1, "sub:usdt"), cb(2, "sub:usdt")], {
       now: () => NOW,
+      legacyPayments: true,
       onSubscriptionChanged: changed
     });
     const row = db
@@ -1219,9 +1285,25 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
     expect(text).toContain(`Комментарий (обязательно): ${row.invoice_payload}`);
     expect(text).toContain("Срок подписки: 30 дн.");
     expect(text).toContain(`Отправьте ровно 10.01 USDT в сети TON на указанный адрес и укажите комментарий ${row.invoice_payload}.`);
+    expect(text).toContain("Нажмите кнопку кошелька ниже");
     expect(text).toContain("нажмите «Проверить оплату» — подписка продлится сразу");
     const buttons = flatButtons(edits[0].body.reply_markup);
     expect(buttons.find((b) => b.callback_data === "sub:usdt:check")?.text).toBe("🔄 Проверить оплату");
+    const walletLinks = [
+      { label: "Tonkeeper", base: "https://app.tonkeeper.com/transfer/" },
+      { label: "MyTonWallet", base: "https://my.tt/transfer/" },
+      { label: "Tonhub", base: "https://tonhub.com/transfer/" }
+    ].map(({ label, base }) => {
+      const button = buttons.find((b) => b.text === `👛 Открыть в ${label}`);
+      expect(button?.url?.startsWith(base)).toBe(true);
+      const parsed = new URL(String(button?.url));
+      expect(parsed.pathname).toBe(`/transfer/${WALLET}`);
+      expect(parsed.searchParams.get("amount")).toBe("10010000");
+      expect(parsed.searchParams.get("jetton")).toBe(USDT_TON_MASTER_ADDRESS);
+      expect(parsed.searchParams.get("text")).toBe(row.invoice_payload);
+      return button?.url;
+    });
+    expect(new Set(walletLinks).size).toBe(3);
     expect(buttons.find((b) => b.callback_data === "sub:usdt:new")?.text).toBe("🆕 Новый счёт (другая сумма)");
     expect(buttons.some((b) => b.callback_data === "subscription")).toBe(true);
     expect(buttons.some((b) => b.callback_data === "menu")).toBe(true);
@@ -1241,6 +1323,7 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
     const changed = vi.fn();
     const { db, calls } = await runUpdates([cb(1, "sub:usdt"), cb(2, "sub:usdt:new")], {
       now: () => NOW,
+      legacyPayments: true,
       onSubscriptionChanged: changed
     });
     const rows = db
@@ -1271,6 +1354,7 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
     const changed = vi.fn();
     const pendingRun = await runUpdates([cb(1, "sub:usdt"), cb(2, "sub:usdt:check")], {
       now: () => NOW,
+      legacyPayments: true,
       usdtFetchImpl: pendingFetch as unknown as typeof fetch,
       usdtApiKey: "bot-ton-key",
       onSubscriptionChanged: changed
@@ -1287,6 +1371,9 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
     expect(String(pendingEdit.body.text)).toContain("Сумма: 10.01 USDT");
     expect(String(pendingEdit.body.text)).toContain("Комментарий (обязательно): sw24-usdt-");
     expect(flatButtons(pendingEdit.body.reply_markup).some((b) => b.callback_data === "sub:usdt:check")).toBe(true);
+    expect(
+      flatButtons(pendingEdit.body.reply_markup).filter((b) => b.text.startsWith("👛 Открыть в")).length
+    ).toBe(3);
     expect(pendingRun.db.prepare("SELECT status, amount FROM payments WHERE provider = 'usdt'").get()).toEqual({
       status: "pending",
       amount: 10.01
@@ -1298,6 +1385,7 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
     });
     const failedRun = await runUpdates([cb(1, "sub:usdt:check")], {
       now: () => NOW,
+      legacyPayments: true,
       usdtFetchImpl: failingFetch as unknown as typeof fetch,
       setup: (db) => {
         createUsdtInvoice(db, "42", { now: NOW });
@@ -1326,6 +1414,7 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
       return [cb(1, "sub:usdt:check")];
     }, {
       now: () => NOW,
+      legacyPayments: true,
       usdtFetchImpl: usdtFetchImpl as unknown as typeof fetch,
       onSubscriptionChanged: changed
     });
@@ -1366,6 +1455,7 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
     const changed = vi.fn();
     const { db, calls } = await runUpdates([cb(1, "sub:usdt:check")], {
       now: () => NOW,
+      legacyPayments: true,
       usdtFetchImpl: noFetch as unknown as typeof fetch,
       onSubscriptionChanged: changed
     });
@@ -1385,6 +1475,7 @@ describe("Telegram-бот: оплата USDT (TON)", () => {
 
     const banned = await runUpdates([cb(1, "sub:usdt", 43)], {
       now: () => NOW,
+      legacyPayments: true,
       setup: (setupDb) => {
         banUser(setupDb, "43", { reason: "Нарушение", now: NOW });
       }

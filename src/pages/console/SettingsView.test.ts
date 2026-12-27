@@ -357,8 +357,11 @@ describe("SettingsView: встроенная панель подписки", () 
     ).replace(/\u00a0/g, " ");
     expect(html).toContain("Подписка SWEEP (24)");
     expect(html).toContain("БЕСПЛАТНЫЙ ТАРИФ");
-    expect(html).toContain("ОТКРЫТЬ БОТА И ОПЛАТИТЬ STARS");
-    expect(html).toContain("ОТПРАВИТЬ ЧЕК KASPI");
+    expect(html).toContain("ОПЛАТИТЬ 600 ⭐ В TELEGRAM");
+    expect(html).toContain("TELEGRAM STARS · РАЗОВЫЙ ПЛАТЁЖ");
+    expect(html).not.toContain("ОТПРАВИТЬ ЧЕК KASPI");
+    expect(html).not.toContain("Kaspi");
+    expect(html).not.toContain("USDT");
     expect(html.match(/id="set-subscription-title"/g)).toHaveLength(1);
     const subscriptionAt = html.indexOf('id="set-subscription-title"');
     const channelAt = html.indexOf('id="set-channel-title"');
