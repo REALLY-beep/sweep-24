@@ -23,6 +23,7 @@ import { buildApp } from "./app";
 import { getMeta, openDb, setMeta } from "./db";
 import { confirmDeviceLink, createDevicePairCode, denyDeviceLink, inspectDeviceLinkCode, revokeDevice } from "./services/deviceAuth";
 import { getNotificationSettings, patchNotificationSettings } from "./services/notifications";
+import { createStarsInvoice } from "./services/payments";
 import { createWatchlist, getWatchlists } from "./services/queries";
 import { ensureUserProfile } from "./services/profiles";
 import { getSyncDeviceToken } from "./services/syncClient";
@@ -602,6 +603,65 @@ describe("Защита маршрутов синхронизации и устр
     });
     expect(localWithHeader.statusCode).toBe(403);
     expect(localWithHeader.json()).toEqual({ error: "Доступно только привязанному устройству" });
+  });
+
+  it("GET /api/subscription и /api/subscription/payments доступны device-токену только своего профиля", async () => {
+    const remote = makeRemote({ owner: "42" });
+    const alice = await linkDeviceOverHttp(remote, { userId: 42, name: "ПК Алисы" });
+    // Пользователь 44 без подписки — проверяем, что device видит именно свой профиль.
+    const bob = await linkDeviceOverHttp(remote, { userId: 44, name: "ПК Боба" });
+
+    // Без device-токена и сессии удалённый доступ к подписке по-прежнему закрыт.
+    for (const url of ["/api/subscription", "/api/subscription/payments"]) {
+      const anon = await injectRemote(remote.app, "GET", url);
+      expect(anon.statusCode, url).toBe(401);
+    }
+    // По device-токену по-прежнему нельзя создавать платежи и читать чужие маршруты.
+    for (const [method, url] of [
+      ["POST", "/api/subscription/kaspi"],
+      ["POST", "/api/subscription/usdt"],
+      ["POST", "/api/subscription/usdt/check"],
+      ["GET", "/api/watchlists"]
+    ] as [string, string][]) {
+      const foreign = await injectRemote(remote.app, method, url, {
+        headers: { [TELEGRAM_DEVICE_TOKEN_HEADER]: alice.token },
+        ...(method === "POST" ? { body: {} } : {})
+      });
+      expect(foreign.statusCode, `${method} ${url}`).toBe(403);
+      expect(foreign.json()).toEqual({ error: "Привязанному устройству недоступен этот метод" });
+    }
+
+    const aliceSub = await injectRemote(remote.app, "GET", "/api/subscription", {
+      headers: { [TELEGRAM_DEVICE_TOKEN_HEADER]: alice.token }
+    });
+    expect(aliceSub.statusCode).toBe(200);
+    expect(aliceSub.json()).toMatchObject({ plan: "paid", active: true, banned: false });
+
+    const bobSub = await injectRemote(remote.app, "GET", "/api/subscription", {
+      headers: { [TELEGRAM_DEVICE_TOKEN_HEADER]: bob.token }
+    });
+    expect(bobSub.statusCode).toBe(200);
+    expect(bobSub.json()).toMatchObject({ plan: "free", active: false, banned: false, expiresAt: null });
+
+    const aliceInvoice = createStarsInvoice(remote.db, "42", { now: NOW + 10 });
+    if (!aliceInvoice.ok) throw new Error("unreachable");
+    const bobInvoice = createStarsInvoice(remote.db, "44", { now: NOW + 20 });
+    if (!bobInvoice.ok) throw new Error("unreachable");
+
+    const alicePayments = await injectRemote(remote.app, "GET", "/api/subscription/payments", {
+      headers: { [TELEGRAM_DEVICE_TOKEN_HEADER]: alice.token }
+    });
+    expect(alicePayments.statusCode).toBe(200);
+    expect((alicePayments.json() as { items: { id: number }[] }).items.map((p) => p.id)).toEqual([
+      aliceInvoice.invoice.paymentId
+    ]);
+    const bobPayments = await injectRemote(remote.app, "GET", "/api/subscription/payments", {
+      headers: { [TELEGRAM_DEVICE_TOKEN_HEADER]: bob.token }
+    });
+    expect(bobPayments.statusCode).toBe(200);
+    expect((bobPayments.json() as { items: { id: number }[] }).items.map((p) => p.id)).toEqual([
+      bobInvoice.invoice.paymentId
+    ]);
   });
 
   it("GET/POST /api/sync синхронизируют только данные владельца device-токена", async () => {

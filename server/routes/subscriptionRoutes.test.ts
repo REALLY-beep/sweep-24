@@ -4,7 +4,7 @@ import type { FastifyInstance, InjectOptions } from "fastify";
 import { buildApp } from "../app";
 import { openDb, setMeta } from "../db";
 import { TELEGRAM_META } from "../../shared/telegram";
-import { DAY_MS, DEFAULT_TARIFF_SETTINGS } from "../../shared/subscription";
+import { DAY_MS, DEFAULT_TARIFF_SETTINGS, normalizeTariffSettings, type PaymentDTO } from "../../shared/subscription";
 import { USDT_TON_MASTER_ADDRESS, encodeTonFriendlyAddress } from "../../shared/tonAddress";
 import type { SecretCipher } from "../services/telegramConnection";
 import {
@@ -13,6 +13,10 @@ import {
   writeTariffSettings
 } from "../services/subscriptions";
 import { createStarsInvoice, submitKaspiReceipt } from "../services/payments";
+import {
+  saveSubscriptionMirror,
+  saveSubscriptionPaymentsMirror
+} from "../services/subscriptionMirror";
 
 const NOW = 1_800_000_000_000;
 const OWNER = "101";
@@ -202,6 +206,68 @@ describe("Маршруты подписки: состояние профиля",
         reminderDaysBefore: 2
       }
     });
+  });
+
+  it("зеркало серверной подписки используется для default, но не для других профилей", async () => {
+    const { app, db } = await makeSecureApp({ paidOwner: false });
+    const payment: PaymentDTO = {
+      id: 9001,
+      provider: "stars",
+      status: "approved",
+      amount: 600,
+      currency: "XTR",
+      days: 30,
+      createdAt: NOW - 5000,
+      updatedAt: NOW - 4000,
+      paidAt: NOW - 4000,
+      reviewedAt: NOW - 4000,
+      note: null,
+      operationId: "stars-op-1",
+      receiptUrl: null,
+      receiptKind: null,
+      riskFlags: []
+    };
+    saveSubscriptionMirror(db, {
+      syncedAt: NOW + 100,
+      startedAt: NOW - 1000,
+      expiresAt: NOW + 30 * DAY_MS,
+      banned: false,
+      banReason: null,
+      tariff: normalizeTariffSettings({ ...DEFAULT_TARIFF_SETTINGS, starsAmount: 777 })
+    });
+    saveSubscriptionPaymentsMirror(db, { syncedAt: NOW + 100, items: [payment] });
+
+    const info = await api(app, { ...LOCAL, method: "GET", url: "/api/subscription" });
+    expect(info.statusCode).toBe(200);
+    expect(info.json()).toMatchObject({
+      plan: "paid",
+      active: true,
+      banned: false,
+      startedAt: NOW - 1000,
+      expiresAt: NOW + 30 * DAY_MS,
+      price: { stars: 777 },
+      tariff: { starsAmount: 777 },
+      features: { sync: true, unlimitedWatchlists: true }
+    });
+
+    const payments = await api(app, { ...LOCAL, method: "GET", url: "/api/subscription/payments" });
+    expect(payments.statusCode).toBe(200);
+    expect(payments.json()).toEqual({ items: [payment] });
+
+    // Зеркало владельца не протекает в профиль друга и в его историю платежей.
+    const friendInfo = await api(app, {
+      ...withInitData(LOCAL, Number(FRIEND)),
+      method: "GET",
+      url: "/api/subscription"
+    });
+    expect(friendInfo.statusCode).toBe(200);
+    expect(friendInfo.json()).toMatchObject({ plan: "free", active: false, expiresAt: null, price: { stars: 600 } });
+    const friendPayments = await api(app, {
+      ...withInitData(LOCAL, Number(FRIEND)),
+      method: "GET",
+      url: "/api/subscription/payments"
+    });
+    expect(friendPayments.json()).toEqual({ items: [] });
   });
 
   it("GET /api/subscription/payments отдаёт только платежи своего профиля", async () => {

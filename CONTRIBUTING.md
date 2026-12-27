@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # offline Vitest suite (871 tests in 68 files; report the totals from your run)
+npm test           # offline Vitest suite (880 tests in 68 files; report the totals from your run)
 npm run typecheck
 npm run build
 ```
@@ -38,6 +38,7 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - capability contract and access state → `shared/capabilities.ts`, `server/services/capabilities.test.ts`;
    - subscription tariff contract (including 10 USDT (TON) defaults and validation), normalization and settings patch → `shared/subscription.test.ts`; TON address normalization/validation and crc16 → `shared/tonAddress.test.ts`;
    - subscription state, search limit, maintenance, reminders and bans → `server/services/subscriptions.test.ts`, `server/runtime.subscription.test.ts`, `server/routes/subscriptionGates.test.ts`;
+   - linked console subscription/payment mirror (`sync.subscription_mirror` / `sync.subscription_payments_mirror`), device-token access to `/api/subscription` and `/api/subscription/payments`, legacy `403`/`404` fallback, mirror clearing and the scheduler → `server/services/syncClient.test.ts`, `server/app.sync.test.ts`, `server/routes/subscriptionRoutes.test.ts`;
    - Telegram Stars and Kaspi payments, receipt parsing and anti-fraud checks → `server/services/payments.test.ts`, `server/services/kaspiReceipt.test.ts`;
    - USDT (TON) payments: wallet deep links and micro-unit conversion (`shared/usdtLinks.test.ts`), TON API request/parsing (`server/services/usdtTon.test.ts`), invoices/offsets/memo matching/activation/polling (`server/services/usdtPayments.test.ts`), runtime watcher and shutdown (`server/runtime.usdt.test.ts`), and the `payments` table migration (`server/db.test.ts`); TON API calls are always mocked via `usdtFetchImpl`/`fetch` with no live network;
    - subscription/admin HTTP routes and admin services/audit → `server/routes/subscriptionRoutes.test.ts`, `server/routes/adminRoutes.test.ts`, `server/services/admin.test.ts`;

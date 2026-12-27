@@ -27,6 +27,13 @@ import {
 } from "../../shared/sync";
 import { getMeta, setMeta, type Db } from "../db";
 import type { SecretCipher } from "./telegramConnection";
+import {
+  clearSubscriptionMirrors,
+  parseSubscriptionInfoResponse,
+  parseSubscriptionPaymentsResponse,
+  saveSubscriptionMirror,
+  saveSubscriptionPaymentsMirror
+} from "./subscriptionMirror";
 import { isPaidActive } from "./subscriptions";
 import { mergeAndApplySyncSnapshot } from "./sync";
 
@@ -214,6 +221,7 @@ function clearLinkedDevice(
   if (!opts.keepAttemptAt) keys.push(M.lastAttemptAt);
   const remove = db.prepare("DELETE FROM meta WHERE key = ?");
   for (const key of keys) remove.run(key);
+  clearSubscriptionMirrors(db);
   if (opts.error) setMeta(db, M.lastError, opts.error.slice(0, 300));
 }
 
@@ -258,6 +266,7 @@ export function saveSyncServerSettings(
     for (const key of [M.pendingCipher, M.lastError, M.revision, M.deviceName, M.platform, M.lastAttemptAt, M.lastSyncAt]) {
       remove.run(key);
     }
+    clearSubscriptionMirrors(db);
     setMeta(db, M.serverUrl, serverUrl);
   }
   return { local: getSyncLocalStatus(db, opts.cipher, opts.now?.() ?? Date.now()) };
@@ -444,6 +453,7 @@ function commitLinkedDevice(
   } catch {
     throw new SyncClientError(409, "Защищённое хранилище недоступно: не удалось сохранить токен устройства");
   }
+  clearSubscriptionMirrors(db);
   setMeta(db, M.deviceId, linked.device.id);
   setMeta(db, M.deviceTokenCipher, encrypted);
   setMeta(db, M.deviceName, deviceName);
@@ -597,6 +607,20 @@ function resetDeviceAfterRevoke(db: Db, message: string): void {
 }
 
 const REVOKED_MESSAGE = "Привязка устройства отозвана. Привяжите пульт заново.";
+const SYNC_PAID_ONLY_MESSAGE = "Синхронизация доступна на платном тарифе";
+
+function remoteCallFailure(res: Response, body: unknown): SyncClientError {
+  const message = remoteErrorText(body, `Сервер синхронизации вернул ошибку (HTTP ${res.status})`);
+  const status = res.status >= 400 && res.status < 500 ? res.status : 502;
+  const text = status === 502 ? `Сервер синхронизации временно недоступен (HTTP ${res.status})` : message;
+  return new SyncClientError(status, text);
+}
+
+function networkFailure(err: unknown): SyncClientError {
+  return err instanceof SyncClientError
+    ? err
+    : new SyncClientError(502, "Не удалось связаться с сервером синхронизации");
+}
 
 async function remoteSyncCall(
   db: Db,
@@ -608,7 +632,7 @@ async function remoteSyncCall(
   try {
     res = await remoteFetch(ctx, url, init);
   } catch (err) {
-    const failure = err instanceof SyncClientError ? err : new SyncClientError(502, "Не удалось связаться с сервером синхронизации");
+    const failure = networkFailure(err);
     if (failure.status !== LINKED_CANCEL_STATUS) recordSyncError(db, failure.message);
     throw failure;
   }
@@ -618,11 +642,9 @@ async function remoteSyncCall(
     throw new SyncClientError(401, REVOKED_MESSAGE);
   }
   if (!res.ok) {
-    const message = remoteErrorText(body, `Сервер синхронизации вернул ошибку (HTTP ${res.status})`);
-    const status = res.status >= 400 && res.status < 500 ? res.status : 502;
-    const text = status === 502 ? `Сервер синхронизации временно недоступен (HTTP ${res.status})` : message;
-    recordSyncError(db, text);
-    throw new SyncClientError(status, text);
+    const failure = remoteCallFailure(res, body);
+    recordSyncError(db, failure.message);
+    throw failure;
   }
   const parsed = parseRemoteSyncResponse(body);
   if (!parsed) {
@@ -633,11 +655,94 @@ async function remoteSyncCall(
   return parsed;
 }
 
+/**
+ * История платежей аккаунта с сервера сохраняется в зеркало для панели подписки.
+ * Best-effort: ошибки (кроме отзыва устройства и отмены) не ломают синхронизацию.
+ */
+async function syncPaymentsMirror(
+  db: Db,
+  ctx: CallContext,
+  serverUrl: string,
+  headers: Record<string, string>,
+  checkedAt: number
+): Promise<void> {
+  let res: Response;
+  try {
+    res = await remoteFetch(ctx, `${serverUrl}/api/subscription/payments`, { method: "GET", headers });
+  } catch (err) {
+    if (err instanceof SyncClientError && err.status === LINKED_CANCEL_STATUS) throw err;
+    return;
+  }
+  if (ctx.signal?.aborted) throw new SyncClientError(LINKED_CANCEL_STATUS, "Синхронизация отменена");
+  const body = await readJsonBody(res);
+  if (res.status === 401) {
+    resetDeviceAfterRevoke(db, REVOKED_MESSAGE);
+    throw new SyncClientError(401, REVOKED_MESSAGE);
+  }
+  if (!res.ok) return;
+  const mirror = parseSubscriptionPaymentsResponse(body, checkedAt);
+  if (!mirror) return;
+  saveSubscriptionPaymentsMirror(db, mirror);
+}
+
+/**
+ * Читает подписку аккаунта с сервера синхронизации и сохраняет зеркало.
+ * `"legacy"` — старый сервер не пускает устройство к `/api/subscription`,
+ * действует прежняя локальная проверка подписки.
+ */
+async function syncSubscriptionMirror(
+  db: Db,
+  ctx: CallContext,
+  serverUrl: string,
+  headers: Record<string, string>,
+  checkedAt: number
+): Promise<"paid" | "free" | "legacy"> {
+  let res: Response;
+  try {
+    res = await remoteFetch(ctx, `${serverUrl}/api/subscription`, { method: "GET", headers });
+  } catch (err) {
+    const failure = networkFailure(err);
+    if (failure.status !== LINKED_CANCEL_STATUS) recordSyncError(db, failure.message);
+    throw failure;
+  }
+  if (ctx.signal?.aborted) throw new SyncClientError(LINKED_CANCEL_STATUS, "Синхронизация отменена");
+  const body = await readJsonBody(res);
+  if (res.status === 401) {
+    resetDeviceAfterRevoke(db, REVOKED_MESSAGE);
+    throw new SyncClientError(401, REVOKED_MESSAGE);
+  }
+  if (res.status === 403 || res.status === 404) {
+    // Старый сервер без device-доступа к подписке: возвращаемся к локальной проверке.
+    clearSubscriptionMirrors(db);
+    return "legacy";
+  }
+  if (!res.ok) {
+    const failure = remoteCallFailure(res, body);
+    recordSyncError(db, failure.message);
+    throw failure;
+  }
+  const mirror = parseSubscriptionInfoResponse(body, checkedAt);
+  if (!mirror) {
+    const message = "Некорректный ответ сервера синхронизации";
+    recordSyncError(db, message);
+    throw new SyncClientError(502, message);
+  }
+  // Зеркало сохраняется до mergeAndApplySyncSnapshot: reconcileWatchlistLimit читает подписку.
+  saveSubscriptionMirror(db, mirror);
+  db.prepare("DELETE FROM meta WHERE key = ?").run(M.lastError);
+  await syncPaymentsMirror(db, ctx, serverUrl, headers, checkedAt);
+  const paid = !mirror.banned && mirror.expiresAt !== null && mirror.expiresAt > checkedAt;
+  return paid ? "paid" : "free";
+}
+
 async function runSyncNowInternal(db: Db, opts: SyncClientOptions): Promise<SyncRunResponseDTO> {
   const now = opts.now ?? Date.now;
   const startedAt = now();
-  if (!isPaidActive(db, undefined, startedAt)) {
-    throw new SyncClientError(402, "Синхронизация доступна на платном тарифе");
+  // Привязанный пульт узнаёт о подписке с сервера (оплата в Telegram хранится в его базе),
+  // поэтому локальный бесплатный тариф не должен блокировать синхронизацию.
+  const linked = hasLinkedDevice(db, opts.cipher);
+  if (!linked && !isPaidActive(db, undefined, startedAt)) {
+    throw new SyncClientError(402, SYNC_PAID_ONLY_MESSAGE);
   }
   const cipher = opts.cipher;
   if (!cipher) {
@@ -666,6 +771,13 @@ async function runSyncNowInternal(db: Db, opts: SyncClientOptions): Promise<Sync
     accept: "application/json",
     [TELEGRAM_DEVICE_TOKEN_HEADER]: token
   };
+
+  if (linked) {
+    const plan = await syncSubscriptionMirror(db, ctx, serverUrl, headers, now());
+    if (plan === "free" || (plan === "legacy" && !isPaidActive(db, undefined, startedAt))) {
+      throw new SyncClientError(402, SYNC_PAID_ONLY_MESSAGE);
+    }
+  }
 
   // 1. Забираем снимок сервера и вливаем его в локальную базу по LWW.
   const remote = await remoteSyncCall(db, ctx, `${serverUrl}/api/sync`, { method: "GET", headers });
@@ -766,7 +878,8 @@ export function createSyncScheduler(db: Db, opts: SyncSchedulerOptions = {}): Sy
 
   const run = (): void => {
     if (stopped || inFlight) return;
-    if (!isPaidActive(db, undefined, now()) || !hasLinkedDevice(db, opts.cipher)) {
+    // Подписку проверяет сервер по device-токену; локальный тариф не важен.
+    if (!hasLinkedDevice(db, opts.cipher)) {
       schedule(intervalMs);
       return;
     }
@@ -785,6 +898,8 @@ export function createSyncScheduler(db: Db, opts: SyncSchedulerOptions = {}): Sy
       },
       (err) => {
         if (err instanceof SyncClientError && err.status === LINKED_CANCEL_STATUS) return;
+        // 402 — обычное состояние бесплатного аккаунта на сервере, не засоряем лог.
+        if (err instanceof SyncClientError && err.status === 402) return;
         if (!stopped) opts.log?.(`[sync] ${err instanceof Error ? err.message : "ошибка синхронизации"}`);
       }
     ).then(() => {

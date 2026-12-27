@@ -13,6 +13,8 @@ import type {
   UsdtInvoiceCreateResponseDTO
 } from "../../shared/subscription";
 import { requestUserId } from "../apiAuth";
+import { DEFAULT_PROFILE_ID } from "../services/profiles";
+import { getSubscriptionPaymentsMirror } from "../services/subscriptionMirror";
 import {
   getPendingUsdtInvoice,
   getSubscriptionInfo,
@@ -146,9 +148,15 @@ export function registerSubscriptionRoutes(app: FastifyInstance, opts: Subscript
     });
   });
 
-  app.get("/api/subscription/payments", async req => ({
-    items: listUserPayments(db, scopeFor(req))
-  }));
+  app.get("/api/subscription/payments", async req => {
+    const scope = scopeFor(req);
+    if (scope === DEFAULT_PROFILE_ID) {
+      // У привязанного пульта история платежей хранится на сервере — отдаём зеркало.
+      const mirror = getSubscriptionPaymentsMirror(db);
+      if (mirror) return { items: mirror.items };
+    }
+    return { items: listUserPayments(db, scope) };
+  });
 
   app.post("/api/subscription/kaspi", async (req, reply) => {
     const parsed = parseKaspiBody(req.body);

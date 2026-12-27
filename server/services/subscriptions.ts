@@ -23,6 +23,7 @@ import {
 } from "../../shared/subscription";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { DEFAULT_PROFILE_ID, isTelegramUserId, resolveUserId } from "./profiles";
+import { getSubscriptionMirror } from "./subscriptionMirror";
 import { bumpSyncRevision } from "./syncRevision";
 
 export interface SubscriptionRecord {
@@ -159,9 +160,21 @@ export function getUserBan(db: Db, userId?: string | number | null): UserBanReco
     : null;
 }
 
-/** Активна ли платная подписка профиля прямо сейчас (с учётом бана и срока). */
+/**
+ * Активна ли платная подписка профиля прямо сейчас (с учётом бана и срока).
+ *
+ * Для `default` при привязанном к серверу пульте источник истины — зеркало
+ * серверной подписки (см. `subscriptionMirror.ts`): оплата оформляется в
+ * Telegram и хранится в базе сервера. Без зеркала используется локальная запись.
+ */
 export function isPaidActive(db: Db, userId?: string | number | null, now: number = Date.now()): boolean {
   const scope = resolveUserId(db, userId);
+  if (scope === DEFAULT_PROFILE_ID) {
+    const mirror = getSubscriptionMirror(db);
+    if (mirror) {
+      return !mirror.banned && mirror.expiresAt !== null && mirror.expiresAt > now;
+    }
+  }
   if (db.prepare("SELECT 1 AS x FROM user_bans WHERE user_id = ? LIMIT 1").get(scope)) return false;
   const row = db.prepare("SELECT expires_at FROM subscriptions WHERE user_id = ?").get(scope) as
     | { expires_at: number }
@@ -189,25 +202,32 @@ function countWatchlists(db: Db, scope: string): { active: number; total: number
   return { active: Number(row.active), total: Number(row.total) };
 }
 
-/** Полное состояние подписки профиля для витрины и проверок прав. */
+/**
+ * Полное состояние подписки профиля для витрины и проверок прав.
+ * Для `default` с зеркалом серверной подписки срок, бан и тариф берутся из зеркала.
+ */
 export function getSubscriptionState(db: Db, userId?: string | number | null, now: number = Date.now()): SubscriptionStateDTO {
   const scope = resolveUserId(db, userId);
-  const ban = getUserBan(db, scope);
-  const sub = getSubscriptionRecord(db, scope);
-  const banned = Boolean(ban);
-  const paid = Boolean(sub && sub.expiresAt > now && !banned);
-  const remainingMs = paid && sub ? Math.max(0, sub.expiresAt - now) : 0;
+  const mirror = scope === DEFAULT_PROFILE_ID ? getSubscriptionMirror(db) : null;
+  const ban = mirror ? null : getUserBan(db, scope);
+  const sub = mirror ? null : getSubscriptionRecord(db, scope);
+  const banned = mirror ? mirror.banned : Boolean(ban);
+  const banReason = mirror ? mirror.banReason : (ban?.reason ?? null);
+  const startedAt = mirror ? mirror.startedAt : (sub?.startedAt ?? null);
+  const expiresAt = mirror ? mirror.expiresAt : (sub?.expiresAt ?? null);
+  const paid = !banned && expiresAt !== null && expiresAt > now;
+  const remainingMs = paid && expiresAt !== null ? Math.max(0, expiresAt - now) : 0;
   const daysLeft = paid ? Math.max(1, Math.ceil(remainingMs / DAY_MS)) : 0;
   const counts = countWatchlists(db, scope);
-  const tariff = getTariffSettings(db);
+  const tariff = mirror ? mirror.tariff : getTariffSettings(db);
   const plan: SubscriptionPlan = paid ? "paid" : "free";
   return {
     plan,
     active: paid,
     banned,
-    banReason: ban?.reason ?? null,
-    startedAt: sub?.startedAt ?? null,
-    expiresAt: sub?.expiresAt ?? null,
+    banReason,
+    startedAt,
+    expiresAt,
     remainingMs,
     daysLeft,
     price: {

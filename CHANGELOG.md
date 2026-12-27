@@ -5,6 +5,22 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.7] — 2026-12-27
+
+### Fixed
+
+- **Stars subscription paid in Telegram was not visible in the linked desktop console:** the desktop console and the sync server (bot/Mini App) use separate SQLite databases, and the plan was stored only in each database's `subscriptions`/`user_bans` tables; the device link did not transfer it. Now a linked console reads the account's subscription (`GET /api/subscription`) and payment history (`GET /api/subscription/payments`) with its `X-Sweep-Device` token, saves them to the local `meta` mirror (`sync.subscription_mirror`, `sync.subscription_payments_mirror`) and uses the mirror as the source of truth for the `default` profile. A Stars payment in the Mini App or bot appears in the PC console on the next sync without paying locally, and `/api/subscription/payments` on the local console returns the server payment history (up to 100 latest) when the mirror exists.
+
+### Changed
+
+- **Device API scope:** `DEVICE_AUTH_PATHS` in `server/apiAuth.ts` now allows `GET /api/subscription` and `GET /api/subscription/payments` for the device token; every other non-device route still answers `403`. The payments endpoint keeps per-profile isolation: the mirror is returned only for `default`, other profiles read their own local payments.
+- **Sync client (`server/services/syncClient.ts`):** `runSyncNow` saves the server subscription mirror before `mergeAndApplySyncSnapshot` (so `reconcileWatchlistLimit` sees the real plan), fetches the payment history best-effort, does not require a local paid plan when a device is linked (the server subscription decides: paid syncs, free/banned/expired saves the mirror and answers `402` «Синхронизация доступна на платном тарифе»), and clears the mirrors on unlink, revocation, server URL change, new pairing and `402`/`403`/`404` handling. The scheduler now runs for any linked console, including a locally free one, and ignores `402` in the log. Legacy servers answering `403`/`404` to `/api/subscription` clear the mirror and keep the previous local `isPaidActive` check; a failed payment-history request other than `401`/cancellation does not break sync.
+- **Manual and docs:** `ManualView.tsx` explains the subscription/payment mirror on a linked PC and mirror clearing; `README.md`, `README.ru.md`, `AGENTS.md`, `CONTRIBUTING.md`, `COMPARISON.md` and `COMPARISON.ru.md` are updated for 1.0.7. Version bumped to 1.0.7 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release artifacts are `SWEEP-24-Setup-1.0.7.exe` and `SWEEP-24-1.0.7-win32-x64.zip`.
+
+### Tests
+
+- 9 new offline tests: 7 in `server/services/syncClient.test.ts` (now 32: paid mirror/tariff/payments and preserving both searches, server free → `402` overriding local payment, ban, expiry, legacy `403`/`404`, mirror clearing on unlink/URL change/re-link/revocation, scheduler for a locally free console with paid/free server and silence on `402`), 1 in `server/app.sync.test.ts` (now 18: device access to own subscription/payments and `403` on other routes) and 1 in `server/routes/subscriptionRoutes.test.ts` (now 11: mirror for `default` and isolation from another profile). The suite is **880 tests in 68 files** (working tree with 3 foreign uncommitted tests reports 883).
+
 ## [1.0.6] — 2026-12-27
 
 ### Changed

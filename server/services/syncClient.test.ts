@@ -1,14 +1,24 @@
 import { createHash } from "node:crypto";
 import type { FastifyInstance, HTTPMethods } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DAY_MS, normalizeTariffSettings } from "../../shared/subscription";
 import { DEVICE_TOKEN_RE, TELEGRAM_DEVICE_LINK_TTL_MS } from "../../shared/devices";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { buildApp } from "../app";
 import { getMeta, openDb, setMeta, type Db } from "../db";
 import { confirmDeviceLink, createDevicePairCode, denyDeviceLink, inspectDeviceLinkCode, revokeDevice } from "./deviceAuth";
 import { getNotificationSettings, getNotificationSettingsUpdatedAt, patchNotificationSettings } from "./notifications";
+import { createStarsInvoice } from "./payments";
 import { DEFAULT_PROFILE_ID, ensureUserProfile } from "./profiles";
 import { createWatchlist, deleteWatchlist } from "./queries";
+import {
+  getSubscriptionMirror,
+  getSubscriptionPaymentsMirror,
+  saveSubscriptionMirror,
+  saveSubscriptionPaymentsMirror,
+  SUBSCRIPTION_MIRROR_META_KEY,
+  SUBSCRIPTION_PAYMENTS_MIRROR_META_KEY
+} from "./subscriptionMirror";
 import { getSyncRevision, exportSyncSnapshot } from "./sync";
 import {
   SyncClientError,
@@ -24,7 +34,13 @@ import {
   unlinkSyncDevice
 } from "./syncClient";
 import type { SecretCipher } from "./telegramConnection";
-import { activateSubscription } from "./subscriptions";
+import {
+  activateSubscription,
+  banUser,
+  getSubscriptionState,
+  isPaidActive,
+  writeTariffSettings
+} from "./subscriptions";
 
 const NOW = 1_800_000_000_000;
 const REMOTE_URL = "http://127.0.0.1:4100";
@@ -77,11 +93,13 @@ function injectFetch(app: FastifyInstance): typeof fetch {
   }) as typeof fetch;
 }
 
-function makeRemote(opts: { configured?: boolean; owner?: string } = {}) {
+function makeRemote(opts: { configured?: boolean; owner?: string; paid?: boolean } = {}) {
   const db = openDb(":memory:");
   // Платный тариф владельца и Telegram-пользователя 42: синхронизация доступна только paid.
-  activateSubscription(db, undefined, 30, { now: NOW - 1000 });
-  activateSubscription(db, "42", 30, { now: NOW - 1000 });
+  if (opts.paid !== false) {
+    activateSubscription(db, undefined, 30, { now: NOW - 1000 });
+    activateSubscription(db, "42", 30, { now: NOW - 1000 });
+  }
   if (opts.configured !== false) {
     setMeta(db, K.provider, "personal");
     setMeta(db, K.username, USERNAME);
@@ -140,7 +158,7 @@ afterEach(async () => {
   }
 });
 
-function useRemote(opts: { configured?: boolean; owner?: string } = {}) {
+function useRemote(opts: { configured?: boolean; owner?: string; paid?: boolean } = {}) {
   const remote = makeRemote(opts);
   cleanup.push(async () => {
     await remote.app.close();
@@ -149,9 +167,9 @@ function useRemote(opts: { configured?: boolean; owner?: string } = {}) {
   return remote;
 }
 
-function makeLocal(): Db {
+function makeLocal(opts: { paid?: boolean } = {}): Db {
   const db = openDb(":memory:");
-  activateSubscription(db, undefined, 30, { now: NOW - 1000 });
+  if (opts.paid !== false) activateSubscription(db, undefined, 30, { now: NOW - 1000 });
   cleanup.push(() => db.close());
   return db;
 }
@@ -973,8 +991,8 @@ describe("runSyncNow: двусторонняя синхронизация пол
       runSyncNow(local, { cipher, fetchImpl, now: () => NOW + 1000 })
     ]);
     expect(first).toBe(second);
-    // Один прогон = GET снимка + POST снимка.
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    // Один прогон = GET подписки + GET платежей + GET снимка + POST снимка.
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
     expect(first.report.revision).toBe(1);
   });
 
@@ -1049,6 +1067,223 @@ describe("runSyncNow: двусторонняя синхронизация пол
   });
 });
 
+describe("Зеркало серверной подписки для привязанного пульта", () => {
+  it("локально бесплатный пульт получает платную подписку, тариф и оба поиска с сервера", async () => {
+    const local = makeLocal({ paid: false });
+    const remote = useRemote({ owner: "42" });
+    await linkLocal(local, remote);
+    expect(isPaidActive(local, undefined, NOW + 1000)).toBe(false);
+
+    writeTariffSettings(remote.db, { starsAmount: 777 }, NOW + 50);
+    const first = createWatchlist(remote.db, "ноутбук", NOW + 60, {}, "42");
+    const second = createWatchlist(remote.db, "iphone 13", NOW + 70, {}, "42");
+    if (!first.ok || !second.ok) throw new Error("не удалось создать поиски на сервере");
+    const invoice = createStarsInvoice(remote.db, "42", { now: NOW + 80 });
+    if (!invoice.ok) throw new Error(invoice.error);
+
+    const result = await runSyncNow(local, remoteOptions(remote, NOW + 1000));
+    expect(result.status).toBe("ok");
+    expect(result.report.watchlistCount).toBe(2);
+
+    const expiresAt = NOW - 1000 + 30 * DAY_MS;
+    expect(isPaidActive(local, undefined, NOW + 1000)).toBe(true);
+    expect(getSubscriptionState(local, undefined, NOW + 1000)).toMatchObject({
+      plan: "paid",
+      active: true,
+      banned: false,
+      startedAt: NOW - 1000,
+      expiresAt,
+      price: { stars: 777 },
+      tariff: { starsAmount: 777 },
+      features: { unlimitedWatchlists: true, sync: true, telegramNotifications: true, digest: true, fastMode: true },
+      limits: { maxActiveWatchlists: null, activeWatchlists: 2, totalWatchlists: 2 }
+    });
+    expect(getSubscriptionMirror(local)).toMatchObject({ banned: false, expiresAt, startedAt: NOW - 1000 });
+    expect(getSubscriptionMirror(local)?.tariff.starsAmount).toBe(777);
+    expect(getSubscriptionPaymentsMirror(local)?.items).toEqual([
+      expect.objectContaining({ provider: "stars", status: "pending", amount: 777, currency: "XTR" })
+    ]);
+    // Зеркало сохраняется до merge: лимит free не ставит второй поиск на паузу.
+    const rows = local.prepare("SELECT active FROM watchlists ORDER BY id").all() as { active: number }[];
+    expect(rows.map((row) => row.active)).toEqual([1, 1]);
+    expect(getMeta(local, "sync.last_error")).toBeNull();
+  });
+
+  it("бесплатный аккаунт на сервере: 402, зеркало перекрывает локальную оплату, снимок не запрашивается", async () => {
+    const local = makeLocal();
+    const remote = useRemote({ owner: "42", paid: false });
+    await linkLocal(local, remote);
+    expect(isPaidActive(local, undefined, NOW + 1000)).toBe(true);
+
+    const paths: string[] = [];
+    const inner = remote.fetch;
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+      paths.push(`${init?.method ?? "GET"} ${url.pathname}`);
+      return inner(input, init);
+    });
+
+    await expect(runSyncNow(local, { cipher, fetchImpl, now: () => NOW + 1000 })).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 402,
+      message: "Синхронизация доступна на платном тарифе"
+    });
+    expect(paths).toEqual(["GET /api/subscription", "GET /api/subscription/payments"]);
+    expect(isPaidActive(local, undefined, NOW + 1000)).toBe(false);
+    expect(getSubscriptionState(local, undefined, NOW + 1000)).toMatchObject({
+      plan: "free",
+      active: false,
+      banned: false,
+      startedAt: null,
+      expiresAt: null,
+      features: { sync: false, unlimitedWatchlists: false }
+    });
+    expect(getSubscriptionMirror(local)).toMatchObject({ banned: false, expiresAt: null, startedAt: null });
+    expect(getSubscriptionPaymentsMirror(local)?.items).toEqual([]);
+    expect(getMeta(local, "sync.last_error")).toBeNull();
+    expect(getMeta(local, "sync.last_sync_at")).toBeNull();
+  });
+
+  it("бан на сервере отражается в зеркале и запрещает синхронизацию", async () => {
+    const local = makeLocal({ paid: false });
+    const remote = useRemote({ owner: "42" });
+    await linkLocal(local, remote);
+    banUser(remote.db, "42", { reason: "Возврат платежа", now: NOW + 100 });
+
+    await expect(runSyncNow(local, remoteOptions(remote, NOW + 1000))).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 402
+    });
+    expect(getSubscriptionState(local, undefined, NOW + 1000)).toMatchObject({
+      plan: "free",
+      banned: true,
+      banReason: "Возврат платежа"
+    });
+    expect(isPaidActive(local, undefined, NOW + 1000)).toBe(false);
+    expect(getSubscriptionMirror(local)).toMatchObject({ banned: true, banReason: "Возврат платежа" });
+  });
+
+  it("истёкшая серверная подписка даёт 402 и free в зеркале", async () => {
+    const local = makeLocal({ paid: false });
+    const remote = useRemote({ owner: "42" });
+    await linkLocal(local, remote);
+    const later = NOW + 40 * DAY_MS;
+    remote.setNow(later);
+
+    await expect(runSyncNow(local, remoteOptions(remote, later))).rejects.toMatchObject({
+      name: "SyncClientError",
+      status: 402
+    });
+    const expiresAt = NOW - 1000 + 30 * DAY_MS;
+    expect(getSubscriptionState(local, undefined, later)).toMatchObject({
+      plan: "free",
+      active: false,
+      startedAt: NOW - 1000,
+      expiresAt
+    });
+    expect(isPaidActive(local, undefined, later)).toBe(false);
+    expect(getSubscriptionMirror(local)).toMatchObject({ expiresAt, banned: false });
+  });
+
+  it("старый сервер (403/404 на /api/subscription) — синк по прежней локальной подписке", async () => {
+    const legacyFetch = (innerFetch: typeof fetch, status: number, paths: string[]) =>
+      vi.fn<typeof fetch>(async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+        paths.push(`${init?.method ?? "GET"} ${url.pathname}`);
+        if (url.pathname === "/api/subscription") {
+          return Response.json({ error: "Привязанному устройству недоступен этот метод" }, { status });
+        }
+        return innerFetch(input, init);
+      });
+
+    const local = makeLocal();
+    const remote = useRemote({ owner: "42" });
+    await linkLocal(local, remote);
+    const paths403: string[] = [];
+    const result = await runSyncNow(local, {
+      cipher,
+      fetchImpl: legacyFetch(remote.fetch, 403, paths403),
+      now: () => NOW + 1000
+    });
+    expect(result.status).toBe("ok");
+    expect(paths403).toEqual(["GET /api/subscription", "GET /api/sync", "POST /api/sync"]);
+    expect(getSubscriptionMirror(local)).toBeNull();
+    expect(getSubscriptionPaymentsMirror(local)).toBeNull();
+    expect(isPaidActive(local, undefined, NOW + 1000)).toBe(true);
+
+    const freeLocal = makeLocal({ paid: false });
+    const freeRemote = useRemote({ owner: "42" });
+    await linkLocal(freeLocal, freeRemote);
+    const paths404: string[] = [];
+    await expect(
+      runSyncNow(freeLocal, {
+        cipher,
+        fetchImpl: legacyFetch(freeRemote.fetch, 404, paths404),
+        now: () => NOW + 1000
+      })
+    ).rejects.toMatchObject({ name: "SyncClientError", status: 402 });
+    expect(paths404).toEqual(["GET /api/subscription"]);
+    expect(getSubscriptionMirror(freeLocal)).toBeNull();
+    expect(isPaidActive(freeLocal, undefined, NOW + 1000)).toBe(false);
+  });
+
+  it("отвязка, отзыв устройства, перепривязка и смена адреса очищают зеркало", async () => {
+    const local = makeLocal({ paid: false });
+    const remote = useRemote({ owner: "42" });
+    await linkLocal(local, remote);
+    await runSyncNow(local, remoteOptions(remote, NOW + 1000));
+    expect(getSubscriptionMirror(local)).not.toBeNull();
+    expect(getSubscriptionPaymentsMirror(local)).not.toBeNull();
+
+    unlinkSyncDevice(local, { cipher, now: () => NOW + 1100 });
+    expect(getMeta(local, SUBSCRIPTION_MIRROR_META_KEY)).toBeNull();
+    expect(getMeta(local, SUBSCRIPTION_PAYMENTS_MIRROR_META_KEY)).toBeNull();
+    expect(isPaidActive(local, undefined, NOW + 1100)).toBe(false);
+
+    // Смена адреса сервера не переносит зеркало на другой сервер.
+    const stale = {
+      syncedAt: NOW,
+      startedAt: null,
+      expiresAt: NOW + DAY_MS,
+      banned: false,
+      banReason: null,
+      tariff: normalizeTariffSettings(null)
+    };
+    saveSubscriptionMirror(local, stale);
+    saveSubscriptionPaymentsMirror(local, { syncedAt: NOW, items: [] });
+    saveSyncServerSettings(local, "https://other.example.kz", { cipher });
+    expect(getSubscriptionMirror(local)).toBeNull();
+    expect(getSubscriptionPaymentsMirror(local)).toBeNull();
+
+    // Новая привязка также начинается с чистого зеркала.
+    saveSubscriptionMirror(local, stale);
+    saveSubscriptionPaymentsMirror(local, { syncedAt: NOW, items: [] });
+    const pair = createDevicePairCode(remote.db, "42", NOW);
+    const paired = await pairSyncDevice(local, {
+      cipher,
+      fetchImpl: remote.fetch,
+      now: () => NOW + 1200,
+      code: pair.code,
+      url: REMOTE_URL,
+      deviceName: "Новый ПК"
+    });
+    expect(paired.status).toBe("linked");
+    expect(getSubscriptionMirror(local)).toBeNull();
+    expect(getSubscriptionPaymentsMirror(local)).toBeNull();
+
+    // Отзыв устройства на сервере очищает зеркало вместе с привязкой.
+    await runSyncNow(local, remoteOptions(remote, NOW + 1300));
+    expect(getSubscriptionMirror(local)).not.toBeNull();
+    const status = getSyncLocalStatus(local, cipher);
+    expect(revokeDevice(remote.db, status.deviceId!, "42")).toBe(true);
+    await expect(runSyncNow(local, remoteOptions(remote, NOW + 1400))).rejects.toMatchObject({ status: 401 });
+    expect(getSubscriptionMirror(local)).toBeNull();
+    expect(getSubscriptionPaymentsMirror(local)).toBeNull();
+    expect(getSyncLocalStatus(local, cipher).linked).toBe(false);
+    expect(isPaidActive(local, undefined, NOW + 1400)).toBe(false);
+  });
+});
+
 describe("createSyncScheduler", () => {
   it("сразу синхронизирует привязанный пульт, поддерживает wake и останавливается без утечки таймера", async () => {
     const local = makeLocal();
@@ -1070,13 +1305,13 @@ describe("createSyncScheduler", () => {
     await scheduler.whenIdle();
     expect(getMeta(local, "sync.revision")).toBe("1");
     expect(logs[0]).toContain("синхронизировано: ревизия 1");
-    expect(calls).toHaveBeenCalledTimes(2);
+    expect(calls).toHaveBeenCalledTimes(4);
 
     clock = NOW + 2000;
     scheduler.wake();
     await scheduler.whenIdle();
     expect(getMeta(local, "sync.revision")).toBe("2");
-    expect(calls).toHaveBeenCalledTimes(4);
+    expect(calls).toHaveBeenCalledTimes(8);
 
     scheduler.stop();
     const afterStop = calls.mock.calls.length;
@@ -1097,6 +1332,52 @@ describe("createSyncScheduler", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
     scheduler.stop();
     await scheduler.whenIdle();
+  });
+
+  it("синхронизирует локально бесплатный пульт по серверной подписке и не пишет в лог 402", async () => {
+    const local = makeLocal({ paid: false });
+    const remote = useRemote({ owner: "42" });
+    await linkLocal(local, remote);
+    const paidCalls = vi.fn<typeof fetch>(async (input, init) => remote.fetch(input, init));
+    const paidLogs: string[] = [];
+    const paidScheduler = createSyncScheduler(local, {
+      cipher,
+      fetchImpl: paidCalls,
+      now: () => NOW + 1000,
+      intervalMs: 60_000,
+      log: (message) => paidLogs.push(message)
+    });
+    cleanup.push(() => paidScheduler.stop());
+    paidScheduler.start();
+    await paidScheduler.whenIdle();
+    expect(getMeta(local, "sync.revision")).toBe("1");
+    expect(isPaidActive(local, undefined, NOW + 1000)).toBe(true);
+    expect(paidLogs[0]).toContain("синхронизировано: ревизия 1");
+    expect(paidCalls).toHaveBeenCalledTimes(4);
+    paidScheduler.stop();
+
+    const freeLocal = makeLocal({ paid: false });
+    const freeRemote = useRemote({ owner: "42", paid: false });
+    await linkLocal(freeLocal, freeRemote);
+    const freeCalls = vi.fn<typeof fetch>(async (input, init) => freeRemote.fetch(input, init));
+    const freeLogs: string[] = [];
+    const freeScheduler = createSyncScheduler(freeLocal, {
+      cipher,
+      fetchImpl: freeCalls,
+      now: () => NOW + 1000,
+      intervalMs: 60_000,
+      log: (message) => freeLogs.push(message)
+    });
+    cleanup.push(() => freeScheduler.stop());
+    freeScheduler.start();
+    await freeScheduler.whenIdle();
+    expect(getMeta(freeLocal, "sync.revision")).toBe("0");
+    expect(getMeta(freeLocal, "sync.last_sync_at")).toBeNull();
+    expect(isPaidActive(freeLocal, undefined, NOW + 1000)).toBe(false);
+    expect(freeLogs).toEqual([]);
+    // Только GET подписки и истории платежей: к /api/sync пульт не идёт.
+    expect(freeCalls).toHaveBeenCalledTimes(2);
+    freeScheduler.stop();
   });
 
   it("не накладывает прогоны: wake во время запроса запускает следующий только после завершения", async () => {
@@ -1147,7 +1428,8 @@ describe("createSyncScheduler", () => {
     release();
     await scheduler.whenIdle();
     expect(maxActive).toBe(1);
-    expect(getCount).toBe(2);
+    // Два прогона по три GET (подписка, платежи, снимок) + два POST снимка.
+    expect(getCount).toBe(6);
     expect(getMeta(local, "sync.revision")).toBe("2");
     scheduler.stop();
     await scheduler.whenIdle();

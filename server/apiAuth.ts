@@ -47,8 +47,18 @@ const LOCAL_ONLY_SYNC_PATHS = new Set([
   "/api/sync/pair"
 ]);
 
-/** Маршруты, доступные по device-токену (заголовок X-Sweep-Device). */
-const DEVICE_AUTH_PATHS = new Set(["/api/sync", "/api/devices", "/api/devices/:id"]);
+/**
+ * Маршруты, доступные по device-токену (заголовок X-Sweep-Device).
+ * `/api/subscription` и `/api/subscription/payments` нужны привязанному пульту,
+ * чтобы читать подписку аккаунта Telegram (она хранится в базе сервера, а не ПК).
+ */
+const DEVICE_AUTH_PATHS = new Set([
+  "/api/sync",
+  "/api/devices",
+  "/api/devices/:id",
+  "/api/subscription",
+  "/api/subscription/payments"
+]);
 
 export function installApiAuth(app: FastifyInstance, db: Db, cipher?: SecretCipher, now = Date.now) {
   app.addHook("onRequest", async (req, reply) => {
