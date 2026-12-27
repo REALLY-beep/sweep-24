@@ -15,8 +15,22 @@ import {
   type PaymentDTO,
   type PaymentProvider,
   type PaymentStatus,
-  type ReceiptKind
+  type ReceiptKind,
+  type UsdtCheckResponseDTO,
+  type UsdtInvoiceDTO
 } from "../../shared/subscription";
+import {
+  USDT_TON_DECIMALS,
+  USDT_TON_MASTER_RAW,
+  normalizeTonAddress,
+  tonAddressToRaw
+} from "../../shared/tonAddress";
+import {
+  fetchUsdtTonTransfers,
+  tonviewerTxUrl,
+  UsdtTonApiError,
+  type UsdtTonTransfer
+} from "./usdtTon";
 import {
   checkKaspiPublicPage,
   computeReceiptFingerprint,
@@ -791,6 +805,439 @@ export async function submitKaspiReceipt(
 /** Публичный ответ API для успешной отправки чека. */
 export function toKaspiSubmitResponse(result: Extract<KaspiSubmitResult, { ok: true }>): KaspiSubmitResponseDTO {
   return { ok: true, duplicate: result.duplicate, message: result.message, payment: result.payment };
+}
+
+// ---------------------------------------------------------------------------
+// USDT (TON)
+// ---------------------------------------------------------------------------
+
+/** Префикс комментария (memo) к переводу USDT: по нему платёж привязывается к счёту. */
+export const USDT_MEMO_PREFIX = "sw24-usdt-";
+/** Допустимое расхождение часов: перевод не старше 5 минут до создания счёта и не из будущего > 10 минут. */
+const USDT_PAST_TOLERANCE_MS = 5 * 60_000;
+const USDT_FUTURE_TOLERANCE_MS = 10 * 60_000;
+const USDT_MAX_OFFSET_CENTS = 99;
+
+function usdtBaseCents(amount: number): number {
+  return Math.round(amount * 100);
+}
+
+function usdtAmountMicro(amount: number): bigint | null {
+  if (!Number.isFinite(amount) || amount <= 0) return null;
+  const micro = Math.round(amount * 10 ** USDT_TON_DECIMALS);
+  if (!Number.isSafeInteger(micro) || micro <= 0) return null;
+  return BigInt(micro);
+}
+
+function usdtInvoiceAddress(db: Db): string {
+  const tariff = getTariffSettings(db);
+  return normalizeTonAddress(tariff.usdtAddress) ?? tariff.usdtAddress;
+}
+
+function toUsdtInvoiceDTO(row: PaymentRow, address: string): UsdtInvoiceDTO | null {
+  if (!row.invoice_payload) return null;
+  return {
+    paymentId: Number(row.id),
+    amount: Number(row.amount),
+    currency: "USDT",
+    days: Number(row.days),
+    address,
+    memo: row.invoice_payload,
+    createdAt: Number(row.created_at)
+  };
+}
+
+function createUniqueUsdtMemo(db: Db): string {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const memo = `${USDT_MEMO_PREFIX}${randomBytes(8).toString("hex")}`;
+    const exists = db.prepare("SELECT 1 AS x FROM payments WHERE invoice_payload = ? LIMIT 1").get(memo);
+    if (!exists) return memo;
+  }
+  return `${USDT_MEMO_PREFIX}${randomBytes(16).toString("hex")}`;
+}
+
+export interface CreateUsdtInvoiceOptions {
+  now?: number;
+  /** true — отменить прежний pending-счёт пользователя и создать новый с уникальной суммой. */
+  rotate?: boolean;
+}
+
+export type UsdtInvoiceCreateResult =
+  | { ok: true; reused: boolean; invoice: UsdtInvoiceDTO }
+  | { ok: false; status: 403 | 409; error: string };
+
+/**
+ * Создаёт (или переиспользует) pending-счёт USDT (TON) с точной суммой:
+ * базовая цена тарифа + свободный уникальный offset 1..99 центов и memo `sw24-usdt-...`.
+ */
+export function createUsdtInvoice(
+  db: Db,
+  userId?: string | number | null,
+  opts: CreateUsdtInvoiceOptions = {}
+): UsdtInvoiceCreateResult {
+  const scope = resolveUserId(db, userId);
+  const now = Math.trunc(opts.now ?? Date.now());
+  if (getUserBan(db, scope)) {
+    return { ok: false, status: 403, error: "Отправка платежей ограничена: пользователь заблокирован" };
+  }
+  const tariff = getTariffSettings(db);
+  const baseCents = usdtBaseCents(tariff.usdtAmount);
+  const days = tariff.durationDays;
+  const address = normalizeTonAddress(tariff.usdtAddress);
+  if (!Number.isFinite(tariff.usdtAmount) || !Number.isInteger(baseCents) || baseCents <= 0) {
+    return { ok: false, status: 409, error: "Цена подписки в USDT настроена некорректно" };
+  }
+  if (!Number.isInteger(days) || days < 1) {
+    return { ok: false, status: 409, error: "Длительность подписки настроена некорректно" };
+  }
+  if (!address) {
+    return { ok: false, status: 409, error: "TON-адрес для оплаты USDT настроен некорректно" };
+  }
+
+  if (!opts.rotate) {
+    const existing = db
+      .prepare(
+        `SELECT ${PAYMENT_COLUMNS} FROM payments
+         WHERE user_id = ? AND provider = 'usdt' AND status = 'pending' AND invoice_payload IS NOT NULL
+         ORDER BY created_at DESC, id DESC LIMIT 1`
+      )
+      .get(scope) as PaymentRow | undefined;
+    if (existing) {
+      const offset = usdtBaseCents(Number(existing.amount)) - baseCents;
+      const consistent = offset >= 1 && offset <= USDT_MAX_OFFSET_CENTS && Number(existing.days) === days;
+      if (consistent) {
+        const invoice = toUsdtInvoiceDTO(existing, address);
+        if (invoice) return { ok: true, reused: true, invoice };
+      }
+    }
+  }
+
+  return withTransaction(db, (): UsdtInvoiceCreateResult => {
+    // Повторная проверка внутри транзакции: переиспользуем актуальный pending или отменяем старые.
+    if (!opts.rotate) {
+      const existing = db
+        .prepare(
+          `SELECT ${PAYMENT_COLUMNS} FROM payments
+           WHERE user_id = ? AND provider = 'usdt' AND status = 'pending' AND invoice_payload IS NOT NULL
+           ORDER BY created_at DESC, id DESC LIMIT 1`
+        )
+        .get(scope) as PaymentRow | undefined;
+      if (existing) {
+        const offset = usdtBaseCents(Number(existing.amount)) - baseCents;
+        if (offset >= 1 && offset <= USDT_MAX_OFFSET_CENTS && Number(existing.days) === days) {
+          const invoice = toUsdtInvoiceDTO(existing, address);
+          if (invoice) return { ok: true, reused: true, invoice };
+        }
+      }
+    }
+    db.prepare(
+      `UPDATE payments SET status = 'cancelled', updated_at = ?, note = COALESCE(note, ?)
+       WHERE user_id = ? AND provider = 'usdt' AND status = 'pending'`
+    ).run(
+      now,
+      opts.rotate ? "Заменён новым счётом USDT" : "Устаревший счёт USDT заменён новым",
+      scope
+    );
+
+    const pendingRows = db
+      .prepare("SELECT amount FROM payments WHERE provider = 'usdt' AND status = 'pending'")
+      .all() as unknown as { amount: number }[];
+    const usedOffsets = new Set<number>();
+    for (const row of pendingRows) {
+      const cents = usdtBaseCents(Number(row.amount));
+      const offset = cents - baseCents;
+      if (offset >= 1 && offset <= USDT_MAX_OFFSET_CENTS) usedOffsets.add(offset);
+    }
+    let offset = 0;
+    for (let candidate = 1; candidate <= USDT_MAX_OFFSET_CENTS; candidate++) {
+      if (!usedOffsets.has(candidate)) {
+        offset = candidate;
+        break;
+      }
+    }
+    if (offset === 0) {
+      return {
+        ok: false,
+        status: 409,
+        error: "Свободных сумм для оплаты USDT временно нет — попробуйте позже"
+      };
+    }
+    const amount = (baseCents + offset) / 100;
+    const memo = createUniqueUsdtMemo(db);
+    const res = db
+      .prepare(
+        `INSERT INTO payments(user_id, telegram_user_id, provider, status, amount, currency, days,
+           created_at, updated_at, invoice_payload, risk_flags)
+         VALUES (?, ?, 'usdt', 'pending', ?, 'USDT', ?, ?, ?, ?, '[]')`
+      )
+      .run(scope, telegramIdForScope(db, scope), amount, days, now, now, memo);
+    const row = getPaymentRow(db, Number(res.lastInsertRowid)) as PaymentRow;
+    const invoice = toUsdtInvoiceDTO(row, address) as UsdtInvoiceDTO;
+    return { ok: true, reused: false, invoice };
+  });
+}
+
+export interface ApplyUsdtTransfersOptions {
+  now?: number;
+  /** Ожидаемый TON-адрес получателя; по умолчанию — из настроек тарифа. */
+  address?: string | null;
+}
+
+/**
+ * Сопоставляет входящие JettonTransfer с pending-счетами USDT и активирует
+ * подписку. Идемпотентно по `event_id` (operation_id); повторный вызов не продлевает
+ * подписку дважды. Возвращает одобренные этим вызовом платежи.
+ */
+export function applyUsdtTransfers(
+  db: Db,
+  transfers: UsdtTonTransfer[],
+  opts: ApplyUsdtTransfersOptions = {}
+): PaymentDTO[] {
+  const now = opts.now ?? Date.now();
+  const tariff = getTariffSettings(db);
+  const recipientRaw = tonAddressToRaw(opts.address ?? tariff.usdtAddress);
+  if (!recipientRaw) return [];
+  const activated: PaymentDTO[] = [];
+  // Старые переводы обрабатываем первыми: так понятнее порядок при нескольких оплатах.
+  const ordered = [...transfers].sort((a, b) => a.timestamp - b.timestamp);
+  for (const transfer of ordered) {
+    if (transfer.recipientAddress !== recipientRaw) continue;
+    if (transfer.jettonMaster !== USDT_TON_MASTER_RAW) continue;
+    if (transfer.jettonDecimals !== USDT_TON_DECIMALS) continue;
+    const alreadyProcessed = db
+      .prepare("SELECT 1 AS x FROM payments WHERE provider = 'usdt' AND operation_id = ? LIMIT 1")
+      .get(transfer.eventId);
+    if (alreadyProcessed) continue;
+
+    const pending = db
+      .prepare(
+        `SELECT ${PAYMENT_COLUMNS} FROM payments
+         WHERE provider = 'usdt' AND status = 'pending' AND invoice_payload IS NOT NULL
+         ORDER BY created_at ASC, id ASC`
+      )
+      .all() as unknown as PaymentRow[];
+    if (pending.length === 0) break;
+
+    const comment = transfer.comment?.trim() || null;
+    let target: PaymentRow | undefined;
+    if (comment && comment.startsWith(USDT_MEMO_PREFIX)) {
+      // Комментарий похож на наш memo: привязываемся только к точному pending-счёту
+      // и не подменяем его другим платежом по сумме (в т.ч. устаревший memo).
+      target = pending.find((row) => row.invoice_payload === comment);
+      if (!target) continue;
+    } else {
+      const exact = pending.filter((row) => usdtAmountMicro(Number(row.amount)) === transfer.amountMicro);
+      if (exact.length !== 1) continue;
+      target = exact[0];
+    }
+
+    if (usdtAmountMicro(Number(target.amount)) !== transfer.amountMicro) continue;
+    const transferMs = Math.round(transfer.timestamp * 1000);
+    const createdAt = Number(target.created_at);
+    if (transferMs < createdAt - USDT_PAST_TOLERANCE_MS) continue;
+    if (transferMs > now + USDT_FUTURE_TOLERANCE_MS) continue;
+
+    const approved = withTransaction(db, (): PaymentRow | null => {
+      const fresh = getPaymentRow(db, target.id);
+      if (!fresh || fresh.status !== "pending" || fresh.provider !== "usdt") return null;
+      const consumed = db
+        .prepare("SELECT 1 AS x FROM payments WHERE provider = 'usdt' AND operation_id = ? LIMIT 1")
+        .get(transfer.eventId);
+      if (consumed) return null;
+      if (getUserBan(db, fresh.user_id)) return null;
+      activateSubscription(db, fresh.user_id, Number(fresh.days), { paymentId: fresh.id, now });
+      const rawText = JSON.stringify({
+        provider: "usdt",
+        network: "TON",
+        eventId: transfer.eventId,
+        txHash: transfer.txHash,
+        lt: transfer.lt,
+        sender: transfer.senderAddress,
+        recipient: transfer.recipientAddress,
+        amountMicro: transfer.amountRaw,
+        jettonMaster: transfer.jettonMaster,
+        comment: transfer.comment,
+        timestamp: transfer.timestamp
+      });
+      const receiptUrl = tonviewerTxUrl(transfer);
+      db.prepare(
+        `UPDATE payments SET status = 'approved', updated_at = ?, paid_at = ?, reviewed_at = ?,
+           reviewed_by = 'system:usdt', operation_id = ?, receipt_url = ?, receipt_kind = 'url',
+           raw_text = ?
+         WHERE id = ? AND status = 'pending'`
+      ).run(now, now, now, transfer.eventId, receiptUrl, rawText, fresh.id);
+      return getPaymentRow(db, fresh.id) ?? null;
+    });
+    if (approved) activated.push(toPaymentDTO(approved));
+  }
+  return activated;
+}
+
+function subscriptionExpiresAt(db: Db, scope: string): number | null {
+  return getSubscriptionRecord(db, scope)?.expiresAt ?? null;
+}
+
+function usdtPaidResponse(db: Db, scope: string, row: PaymentRow): UsdtCheckResponseDTO {
+  return {
+    ok: true,
+    status: "paid",
+    message: "✅ Оплата USDT получена — подписка продлена.",
+    payment: toPaymentDTO(row),
+    invoice: toUsdtInvoiceDTO(row, usdtInvoiceAddress(db)),
+    expiresAt: subscriptionExpiresAt(db, scope)
+  };
+}
+
+function usdtPendingResponse(db: Db, scope: string, row: PaymentRow): UsdtCheckResponseDTO {
+  return {
+    ok: true,
+    status: "pending",
+    message:
+      "⏳ Перевод USDT пока не найден. Отправьте точную сумму с комментарием и повторите проверку через несколько секунд.",
+    payment: toPaymentDTO(row),
+    invoice: toUsdtInvoiceDTO(row, usdtInvoiceAddress(db)),
+    expiresAt: subscriptionExpiresAt(db, scope)
+  };
+}
+
+function usdtNotFoundResponse(
+  db: Db,
+  scope: string,
+  message: string,
+  row?: PaymentRow
+): UsdtCheckResponseDTO {
+  return {
+    ok: true,
+    status: "not_found",
+    message,
+    payment: row ? toPaymentDTO(row) : null,
+    invoice: null,
+    expiresAt: subscriptionExpiresAt(db, scope)
+  };
+}
+
+export interface UsdtCheckOptions {
+  now?: number;
+  fetchImpl?: typeof fetch;
+  apiKey?: string;
+  /** Проверяемый счёт; без него берётся активный pending-счёт пользователя. */
+  paymentId?: number | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/**
+ * Проверяет оплату USDT через TON API и при совпадении активирует подписку.
+ * Сетевые ошибки пробрасываются как UsdtTonApiError (API отвечает 502).
+ */
+export async function checkUsdtPayment(
+  db: Db,
+  userId?: string | number | null,
+  opts: UsdtCheckOptions = {}
+): Promise<UsdtCheckResponseDTO> {
+  const scope = resolveUserId(db, userId);
+  const now = opts.now ?? Date.now();
+  let target: PaymentRow | undefined;
+
+  if (opts.paymentId !== undefined && opts.paymentId !== null) {
+    const id = opts.paymentId;
+    const row = Number.isSafeInteger(id) && id > 0 ? getPaymentRow(db, id) : undefined;
+    if (!row || row.user_id !== scope || row.provider !== "usdt") {
+      return usdtNotFoundResponse(db, scope, "Счёт USDT не найден.");
+    }
+    target = row;
+  } else {
+    target = db
+      .prepare(
+        `SELECT ${PAYMENT_COLUMNS} FROM payments
+         WHERE user_id = ? AND provider = 'usdt' AND status = 'pending'
+         ORDER BY created_at DESC, id DESC LIMIT 1`
+      )
+      .get(scope) as PaymentRow | undefined;
+    if (!target) {
+      const latest = db
+        .prepare(
+          `SELECT ${PAYMENT_COLUMNS} FROM payments WHERE user_id = ? AND provider = 'usdt'
+           ORDER BY created_at DESC, id DESC LIMIT 1`
+        )
+        .get(scope) as PaymentRow | undefined;
+      if (latest?.status === "approved") return usdtPaidResponse(db, scope, latest);
+      if (latest?.status === "cancelled") {
+        return usdtNotFoundResponse(db, scope, "Счёт USDT отменён — создайте новый счёт.", latest);
+      }
+      if (latest?.status === "rejected") {
+        return usdtNotFoundResponse(db, scope, "Счёт USDT отклонён — создайте новый счёт.", latest);
+      }
+      return usdtNotFoundResponse(db, scope, "Активного счёта USDT нет — создайте новый счёт.");
+    }
+  }
+
+  if (target.status === "approved") return usdtPaidResponse(db, scope, target);
+  if (target.status === "cancelled") {
+    return usdtNotFoundResponse(db, scope, "Счёт USDT отменён — создайте новый счёт.", target);
+  }
+  if (target.status === "rejected") {
+    return usdtNotFoundResponse(db, scope, "Счёт USDT отклонён — создайте новый счёт.", target);
+  }
+
+  const tariff = getTariffSettings(db);
+  const address = normalizeTonAddress(tariff.usdtAddress);
+  if (!address) throw new UsdtTonApiError("TON-адрес для оплаты USDT настроен некорректно");
+
+  // Если есть активный pending-счёт, запрашиваем события и матчим все pending
+  // (перевод мог быть предназначен другому пользователю — он тоже активируется).
+  const pendingExists = db
+    .prepare("SELECT 1 AS x FROM payments WHERE provider = 'usdt' AND status = 'pending' LIMIT 1")
+    .get();
+  if (pendingExists) {
+    const transfers = await fetchUsdtTonTransfers(address, {
+      fetchImpl: opts.fetchImpl,
+      apiKey: opts.apiKey,
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs
+    });
+    applyUsdtTransfers(db, transfers, { now, address });
+  }
+
+  const fresh = getPaymentRow(db, target.id);
+  if (!fresh) return usdtNotFoundResponse(db, scope, "Счёт USDT не найден.");
+  if (fresh.status === "approved") return usdtPaidResponse(db, scope, fresh);
+  if (fresh.status === "pending") return usdtPendingResponse(db, scope, fresh);
+  return usdtNotFoundResponse(db, scope, "Счёт USDT отменён — создайте новый счёт.", fresh);
+}
+
+export interface PollUsdtOptions {
+  fetchImpl?: typeof fetch;
+  apiKey?: string;
+  now?: number;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+/**
+ * Фоновый опрос USDT: без pending-счетов не обращается к сети; иначе забирает
+ * события кошелька и возвращает список активированных платежей.
+ */
+export async function pollPendingUsdtPayments(
+  db: Db,
+  opts: PollUsdtOptions = {}
+): Promise<PaymentDTO[]> {
+  const pending = db
+    .prepare(
+      "SELECT COUNT(*) AS n FROM payments WHERE provider = 'usdt' AND status = 'pending' AND invoice_payload IS NOT NULL"
+    )
+    .get() as { n: number };
+  if (Number(pending.n) <= 0) return [];
+  const tariff = getTariffSettings(db);
+  const address = normalizeTonAddress(tariff.usdtAddress);
+  if (!address) throw new UsdtTonApiError("TON-адрес для оплаты USDT настроен некорректно");
+  const transfers = await fetchUsdtTonTransfers(address, {
+    fetchImpl: opts.fetchImpl,
+    apiKey: opts.apiKey,
+    signal: opts.signal,
+    timeoutMs: opts.timeoutMs
+  });
+  return applyUsdtTransfers(db, transfers, { now: opts.now ?? Date.now(), address });
 }
 
 export { mergeRiskFlags };

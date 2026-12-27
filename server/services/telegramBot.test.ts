@@ -3,13 +3,14 @@ import { describe, expect, it, vi } from "vitest";
 import { getMeta, insertListing, openDb, recordListingPriceChange, setMeta, type Db } from "../db";
 import { DEFAULT_NOTIFICATION_SETTINGS } from "../../shared/notifications";
 import { LISTING_REPORT_REASONS, LISTING_REPORT_REASON_SHORT_LABELS } from "../../shared/reports";
-import { DAY_MS } from "../../shared/subscription";
+import { DAY_MS, DEFAULT_TARIFF_SETTINGS } from "../../shared/subscription";
 import { TELEGRAM_META as K } from "../../shared/telegram";
+import { USDT_TON_MASTER_ADDRESS } from "../../shared/tonAddress";
 import { TELEGRAM_DEVICE_LINK_TTL_MS, type DeviceLinkStartDTO } from "../../shared/devices";
 import { confirmDeviceLink, createDeviceLinkRequest, exchangeDevicePairCode, listDevices, pollDeviceLink } from "./deviceAuth";
 import { getFastModeState } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
-import { createStarsInvoice } from "./payments";
+import { createStarsInvoice, createUsdtInvoice } from "./payments";
 import { getUserProfile } from "./profiles";
 import { createWatchlist, getWatchlists } from "./queries";
 import { activateSubscription, banUser, getSubscriptionRecord, getSubscriptionState, writeTariffSettings } from "./subscriptions";
@@ -56,7 +57,10 @@ async function runUpdates(
     fileJson?: string;
     now?: () => number;
     kaspiFetchImpl?: typeof fetch;
+    usdtFetchImpl?: typeof fetch;
+    usdtApiKey?: string;
     onFastModeChanged?: () => void | Promise<void>;
+    onSubscriptionChanged?: () => void | Promise<void>;
   } = {}
 ) {
   const db = openDb(":memory:");
@@ -122,8 +126,11 @@ async function runUpdates(
     secretCipher: cipher,
     fetchImpl: fakeFetch,
     kaspiFetchImpl: opts.kaspiFetchImpl,
+    usdtFetchImpl: opts.usdtFetchImpl,
+    usdtApiKey: opts.usdtApiKey,
     now: opts.now,
-    onFastModeChanged: opts.onFastModeChanged
+    onFastModeChanged: opts.onFastModeChanged,
+    onSubscriptionChanged: opts.onSubscriptionChanged
   });
   bot.start();
   await Promise.race([
@@ -809,16 +816,20 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
     expect(String(edits[0].body.text)).toContain("осталось 30 дн.");
     expect(String(edits[0].body.text)).toContain("600 ⭐");
     expect(String(edits[0].body.text)).toContain("4 500 ₸");
+    expect(String(edits[0].body.text)).toContain("10 USDT");
     const ownerButtons = flatButtons(edits[0].body.reply_markup);
     expect(ownerButtons.find((b) => b.callback_data === "sub:stars")?.text).toContain("600 ⭐");
+    expect(ownerButtons.find((b) => b.callback_data === "sub:usdt")?.text).toBe("💵 Оплатить USDT (TON): 10 USDT");
     expect(ownerButtons.find((b) => b.callback_data === "sub:kaspi")?.text).toContain("Kaspi");
     expect(ownerButtons.some((b) => b.web_app?.url === "https://example.test/admin")).toBe(true);
 
     const friendText = String(edits[1].body.text);
     expect(friendText).toContain("бесплатный (free)");
     expect(friendText).toContain("поиска");
+    expect(friendText).toContain("10 USDT");
     const friendButtons = flatButtons(edits[1].body.reply_markup);
     expect(friendButtons.some((b) => b.callback_data === "sub:stars")).toBe(true);
+    expect(friendButtons.some((b) => b.callback_data === "sub:usdt")).toBe(true);
     expect(friendButtons.some((b) => b.callback_data === "sub:kaspi")).toBe(true);
     expect(friendButtons.some((b) => b.web_app?.url === "https://example.test/admin")).toBe(false);
 
@@ -1125,6 +1136,267 @@ describe("Telegram-бот: подписка, Stars и Kaspi", () => {
       fetchSpy.mockRestore();
       vi.resetModules();
     }
+  });
+});
+
+describe("Telegram-бот: оплата USDT (TON)", () => {
+  const WALLET = DEFAULT_TARIFF_SETTINGS.usdtAddress;
+  const SENDER = "UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p";
+
+  interface UsdtRow {
+    id: number;
+    amount: number;
+    invoice_payload: string;
+    created_at: number;
+  }
+
+  function latestUsdtRow(db: Db): UsdtRow {
+    return db
+      .prepare(
+        "SELECT id, amount, invoice_payload, created_at FROM payments WHERE provider = 'usdt' ORDER BY id DESC LIMIT 1"
+      )
+      .get() as unknown as UsdtRow;
+  }
+
+  function tonApiPayload(row: UsdtRow, eventId = "bot-usdt-evt-1") {
+    return {
+      events: [
+        {
+          event_id: eventId,
+          timestamp: Math.floor(row.created_at / 1000),
+          actions: [
+            {
+              type: "JettonTransfer",
+              status: "ok",
+              JettonTransfer: {
+                sender: { address: SENDER },
+                recipient: { address: WALLET },
+                amount: String(Math.round(Number(row.amount) * 1_000_000)),
+                jetton: { address: USDT_TON_MASTER_ADDRESS, decimals: "6", symbol: "USDT" },
+                comment: row.invoice_payload
+              }
+            }
+          ],
+          base_transactions: [{ hash: "bot-usdt-hash", lt: "77" }]
+        }
+      ]
+    };
+  }
+
+  it("sub:usdt создаёт счёт 10.01 USDT, показывает сумму/адрес/memo/кнопки, повторно переиспользует счёт", async () => {
+    const changed = vi.fn();
+    const { db, calls } = await runUpdates([cb(1, "sub:usdt"), cb(2, "sub:usdt")], {
+      now: () => NOW,
+      onSubscriptionChanged: changed
+    });
+    const row = db
+      .prepare(
+        "SELECT provider, status, amount, currency, days, invoice_payload, user_id, telegram_user_id FROM payments"
+      )
+      .get() as {
+      provider: string; status: string; amount: number; currency: string; days: number;
+      invoice_payload: string; user_id: string; telegram_user_id: string;
+    };
+    expect(row).toEqual({
+      provider: "usdt",
+      status: "pending",
+      amount: 10.01,
+      currency: "USDT",
+      days: 30,
+      invoice_payload: latestUsdtRow(db).invoice_payload,
+      user_id: "default",
+      telegram_user_id: "42"
+    });
+    expect(row.invoice_payload).toMatch(/^sw24-usdt-[0-9a-f]{16}$/);
+
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(2);
+    const text = String(edits[0].body.text);
+    expect(text).toContain("💵 Оплата USDT в сети TON");
+    expect(text).toContain("Сеть: TON (The Open Network) · токен USDT (jetton)");
+    expect(text).toContain("Сумма: 10.01 USDT (точно, не округляйте)");
+    expect(text).toContain(`Адрес: ${WALLET}`);
+    expect(text).toContain(`Комментарий (обязательно): ${row.invoice_payload}`);
+    expect(text).toContain("Срок подписки: 30 дн.");
+    expect(text).toContain(`Отправьте ровно 10.01 USDT в сети TON на указанный адрес и укажите комментарий ${row.invoice_payload}.`);
+    expect(text).toContain("нажмите «Проверить оплату» — подписка продлится сразу");
+    const buttons = flatButtons(edits[0].body.reply_markup);
+    expect(buttons.find((b) => b.callback_data === "sub:usdt:check")?.text).toBe("🔄 Проверить оплату");
+    expect(buttons.find((b) => b.callback_data === "sub:usdt:new")?.text).toBe("🆕 Новый счёт (другая сумма)");
+    expect(buttons.some((b) => b.callback_data === "subscription")).toBe(true);
+    expect(buttons.some((b) => b.callback_data === "menu")).toBe(true);
+
+    // Второй клик показывает тот же счёт (та же сумма/memo) и не создаёт платёж.
+    expect(String(edits[1].body.text)).toContain(`Сумма: 10.01 USDT`);
+    expect(String(edits[1].body.text)).toContain(row.invoice_payload);
+    const answers = calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(answers).toEqual(["Счёт USDT готов", "Счёт USDT готов"]);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM payments WHERE provider = 'usdt'").get()).toEqual({ n: 1 });
+  });
+
+  it("sub:usdt:new отменяет прежний счёт и создаёт новый с другим memo", async () => {
+    const changed = vi.fn();
+    const { db, calls } = await runUpdates([cb(1, "sub:usdt"), cb(2, "sub:usdt:new")], {
+      now: () => NOW,
+      onSubscriptionChanged: changed
+    });
+    const rows = db
+      .prepare("SELECT id, status, note, amount, invoice_payload FROM payments WHERE provider = 'usdt' ORDER BY id")
+      .all() as unknown as { id: number; status: string; note: string | null; amount: number; invoice_payload: string }[];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toMatchObject({ status: "cancelled", note: "Заменён новым счётом USDT", amount: 10.01 });
+    expect(rows[1]).toMatchObject({ status: "pending", note: null, amount: 10.01 });
+    expect(rows[1].invoice_payload).not.toBe(rows[0].invoice_payload);
+    expect(rows[1].invoice_payload).toMatch(/^sw24-usdt-[0-9a-f]{16}$/);
+
+    const edits = calls.filter((c) => c.method === "editMessageText");
+    expect(edits).toHaveLength(2);
+    expect(String(edits[1].body.text)).toContain(rows[1].invoice_payload);
+    expect(String(edits[1].body.text)).not.toContain(rows[0].invoice_payload);
+    const answers = calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(answers).toEqual(["Счёт USDT готов", "Новый счёт USDT создан"]);
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it("sub:usdt:check без перевода показывает pending и сохраняет счёт, а при ошибке сети — текст ошибки", async () => {
+    const pendingFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      expect((init?.headers as Record<string, string>).Authorization).toBe("Bearer bot-ton-key");
+      return Response.json({ events: [] });
+    });
+    const changed = vi.fn();
+    const pendingRun = await runUpdates([cb(1, "sub:usdt"), cb(2, "sub:usdt:check")], {
+      now: () => NOW,
+      usdtFetchImpl: pendingFetch as unknown as typeof fetch,
+      usdtApiKey: "bot-ton-key",
+      onSubscriptionChanged: changed
+    });
+    expect(pendingFetch).toHaveBeenCalledTimes(1);
+    const pendingUrl = String(pendingFetch.mock.calls[0][0]);
+    expect(pendingUrl).toBe(`https://tonapi.io/v2/accounts/${encodeURIComponent(WALLET)}/events?limit=10`);
+    const pendingAnswers = pendingRun.calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(pendingAnswers).toEqual(["Счёт USDT готов", "Проверяю оплату USDT…", "Перевод пока не найден"]);
+    const pendingEdit = pendingRun.calls.filter((c) => c.method === "editMessageText")[1];
+    expect(String(pendingEdit.body.text)).toContain("Перевод USDT пока не найден");
+    expect(String(pendingEdit.body.text)).toContain("Сумма: 10.01 USDT");
+    expect(String(pendingEdit.body.text)).toContain("Комментарий (обязательно): sw24-usdt-");
+    expect(flatButtons(pendingEdit.body.reply_markup).some((b) => b.callback_data === "sub:usdt:check")).toBe(true);
+    expect(pendingRun.db.prepare("SELECT status, amount FROM payments WHERE provider = 'usdt'").get()).toEqual({
+      status: "pending",
+      amount: 10.01
+    });
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    const failingFetch = vi.fn(async () => {
+      throw new Error("TON API недоступен");
+    });
+    const failedRun = await runUpdates([cb(1, "sub:usdt:check")], {
+      now: () => NOW,
+      usdtFetchImpl: failingFetch as unknown as typeof fetch,
+      setup: (db) => {
+        createUsdtInvoice(db, "42", { now: NOW });
+      }
+    });
+    const failedAnswers = failedRun.calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(failedAnswers).toEqual(["Проверяю оплату USDT…", "Ошибка проверки"]);
+    const failedEdit = failedRun.calls.find((c) => c.method === "editMessageText");
+    expect(String(failedEdit!.body.text)).toBe("⚠️ Не удалось проверить оплату в сети TON: TON API недоступен");
+    const failedButtons = flatButtons(failedEdit!.body.reply_markup);
+    expect(failedButtons.find((b) => b.callback_data === "sub:usdt:check")?.text).toBe("🔄 Проверить ещё раз");
+    expect(failedButtons.some((b) => b.callback_data === "subscription")).toBe(true);
+    expect(failedRun.db.prepare("SELECT status FROM payments WHERE provider = 'usdt'").get()).toEqual({ status: "pending" });
+  });
+
+  it("sub:usdt:check при найденном переводе активирует подписку, уведомляет runtime и показывает платный экран", async () => {
+    const usdtFetchImpl = vi.fn();
+    const changed = vi.fn();
+    const { db, calls } = await runUpdates((db) => {
+      const inv = createUsdtInvoice(db, "42", { now: NOW });
+      if (!inv.ok) throw new Error("unreachable");
+      const row = latestUsdtRow(db);
+      usdtFetchImpl.mockResolvedValueOnce(Response.json(tonApiPayload(row, "bot-evt-paid")));
+      return [cb(1, "sub:usdt:check")];
+    }, {
+      now: () => NOW,
+      usdtFetchImpl: usdtFetchImpl as unknown as typeof fetch,
+      onSubscriptionChanged: changed
+    });
+    expect(usdtFetchImpl).toHaveBeenCalledTimes(1);
+    const answers = calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(answers).toEqual(["Проверяю оплату USDT…", "Оплата USDT получена"]);
+    const edit = calls.find((c) => c.method === "editMessageText");
+    const text = String(edit!.body.text);
+    expect(text).toContain("✅ Оплата USDT получена — подписка продлена.");
+    expect(text).toContain("платный (paid)");
+    expect(text).toContain("осталось 30 дн.");
+    expect(text).toContain("10 USDT");
+    const buttons = flatButtons(edit!.body.reply_markup);
+    expect(buttons.some((b) => b.callback_data === "sub:usdt")).toBe(true);
+    expect(buttons.some((b) => b.callback_data === "sub:kaspi")).toBe(true);
+
+    const row = db
+      .prepare("SELECT status, operation_id, reviewed_by, receipt_url, receipt_kind, paid_at FROM payments WHERE provider = 'usdt'")
+      .get() as {
+      status: string; operation_id: string; reviewed_by: string; receipt_url: string; receipt_kind: string; paid_at: number;
+    };
+    expect(row).toEqual({
+      status: "approved",
+      operation_id: "bot-evt-paid",
+      reviewed_by: "system:usdt",
+      receipt_url: "https://tonviewer.com/transaction/bot-usdt-hash",
+      receipt_kind: "url",
+      paid_at: NOW
+    });
+    expect(getSubscriptionRecord(db, "42")).toMatchObject({ startedAt: NOW, expiresAt: NOW + 30 * DAY_MS });
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it("sub:usdt:check без активного счёта предлагает создать счёт; забаненному счёт не создаётся", async () => {
+    const noFetch = vi.fn();
+    const changed = vi.fn();
+    const { db, calls } = await runUpdates([cb(1, "sub:usdt:check")], {
+      now: () => NOW,
+      usdtFetchImpl: noFetch as unknown as typeof fetch,
+      onSubscriptionChanged: changed
+    });
+    expect(noFetch).not.toHaveBeenCalled();
+    const answers = calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(answers).toEqual(["Проверяю оплату USDT…", "Активного счёта нет"]);
+    const edit = calls.find((c) => c.method === "editMessageText");
+    expect(String(edit!.body.text)).toBe("⚠️ Активного счёта USDT нет — создайте новый счёт.");
+    const buttons = flatButtons(edit!.body.reply_markup);
+    expect(buttons.find((b) => b.callback_data === "sub:usdt")?.text).toBe("💵 Создать счёт USDT (10 USDT)");
+    expect(buttons.some((b) => b.callback_data === "subscription")).toBe(true);
+    expect(buttons.some((b) => b.callback_data === "menu")).toBe(true);
+    expect(changed).not.toHaveBeenCalled();
+    expect(db.prepare("SELECT COUNT(*) AS n FROM payments").get()).toEqual({ n: 0 });
+
+    const banned = await runUpdates([cb(1, "sub:usdt", 43)], {
+      now: () => NOW,
+      setup: (setupDb) => {
+        banUser(setupDb, "43", { reason: "Нарушение", now: NOW });
+      }
+    });
+    const bannedAnswers = banned.calls
+      .filter((c) => c.method === "answerCallbackQuery")
+      .map((c) => String(c.body.text));
+    expect(bannedAnswers).toEqual(["Отправка платежей ограничена: пользователь заблокирован"]);
+    const bannedEdit = banned.calls.find((c) => c.method === "editMessageText");
+    expect(String(bannedEdit!.body.text)).toContain("Отправка платежей ограничена: пользователь заблокирован");
+    expect(String(bannedEdit!.body.text)).toContain("Подписка SWEEP (24)");
+    expect(banned.db.prepare("SELECT COUNT(*) AS n FROM payments").get()).toEqual({ n: 0 });
   });
 });
 

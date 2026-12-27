@@ -13,6 +13,8 @@ export interface TariffFormState {
   kaspiRecipient: string;
   kaspiPhone: string;
   kaspiDetails: string;
+  usdtAmount: string;
+  usdtAddress: string;
 }
 
 export function toTariffForm(tariff: TariffSettings): TariffFormState {
@@ -23,7 +25,9 @@ export function toTariffForm(tariff: TariffSettings): TariffFormState {
     reminderDaysBefore: String(tariff.reminderDaysBefore),
     kaspiRecipient: tariff.kaspiRecipient,
     kaspiPhone: tariff.kaspiPhone,
-    kaspiDetails: tariff.kaspiDetails
+    kaspiDetails: tariff.kaspiDetails,
+    usdtAmount: String(tariff.usdtAmount),
+    usdtAddress: tariff.usdtAddress
   };
 }
 
@@ -50,7 +54,9 @@ export function buildTariffPatch(current: TariffSettings, form: TariffFormState)
     reminderDaysBefore: parseTariffNumber(form.reminderDaysBefore),
     kaspiRecipient: form.kaspiRecipient.trim(),
     kaspiPhone: form.kaspiPhone.trim(),
-    kaspiDetails: form.kaspiDetails.trim()
+    kaspiDetails: form.kaspiDetails.trim(),
+    usdtAmount: parseTariffNumber(form.usdtAmount),
+    usdtAddress: form.usdtAddress.trim()
   };
   const checked = mergeTariffSettings(current, candidate);
   if (!checked.ok) return checked;

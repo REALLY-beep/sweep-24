@@ -25,7 +25,7 @@ import { LISTING_REPORT_LIMITS } from "../../shared/reports";
 import { adminResolveReport, listAdminReports } from "../services/reports";
 
 const VALID_PAYMENT_STATUSES: readonly PaymentStatus[] = ["pending", "approved", "rejected", "cancelled"];
-const VALID_PROVIDERS: readonly PaymentProvider[] = ["stars", "kaspi", "admin"];
+const VALID_PROVIDERS: readonly PaymentProvider[] = ["stars", "kaspi", "usdt", "admin"];
 const MAX_PAGE_LIMIT = 200;
 const MAX_OFFSET = 1_000_000_000;
 
@@ -145,6 +145,7 @@ export function registerAdminRoutes(app: FastifyInstance, opts: AdminRouteOption
     if (!adminId) return;
     const result = adminUpdateSettings(db, adminId, req.body, now());
     if (!result.ok) return reply.code(result.status).send({ error: result.error });
+    if (result.changed.length > 0) await notifyChanged();
     return { ...result.settings, changed: result.changed };
   });
 

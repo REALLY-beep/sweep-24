@@ -1,12 +1,14 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { Check, RefreshCw, ShieldCheck, Star, TriangleAlert, X } from "lucide-react";
 import {
   PAYMENT_PROVIDER_LABELS,
   RISK_FLAG_LABELS,
   SUBSCRIPTION_STATUS_LABELS,
+  formatUsdtAmount,
   type KaspiReceiptInput,
-  type PaymentDTO
+  type PaymentDTO,
+  type UsdtInvoiceDTO
 } from "../../shared/subscription";
 import { TELEGRAM_OFFICIAL_BOT_URL, TELEGRAM_OFFICIAL_BOT_USERNAME } from "../../shared/telegram";
 import { api, ApiError } from "../lib/api";
@@ -84,9 +86,9 @@ export async function buildKaspiReceiptInput(args: {
 }
 
 function paymentAmount(payment: PaymentDTO): string {
-  return payment.currency === "XTR"
-    ? `${formatNumber(payment.amount)} ⭐`
-    : `${formatNumber(payment.amount)} ₸`;
+  if (payment.currency === "XTR") return `${formatNumber(payment.amount)} ⭐`;
+  if (payment.currency === "USDT") return formatUsdtAmount(payment.amount);
+  return `${formatNumber(payment.amount)} ₸`;
 }
 
 function PaymentHistory({ payments }: { payments: PaymentDTO[] }) {
@@ -133,6 +135,62 @@ export function SubscriptionPanel() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [kaspiBusy, setKaspiBusy] = useState(false);
   const [kaspiNote, setKaspiNote] = useState<{ type: "ok" | "err"; text: string } | null>(null);
+  const [usdtInvoice, setUsdtInvoice] = useState<UsdtInvoiceDTO | null>(info?.usdtInvoice ?? null);
+  const [usdtBusy, setUsdtBusy] = useState<"create" | "rotate" | "check" | null>(null);
+  const [usdtNote, setUsdtNote] = useState<{ type: "ok" | "err" | "info"; text: string } | null>(null);
+
+  useEffect(() => {
+    setUsdtInvoice(info?.usdtInvoice ?? null);
+  }, [info?.usdtInvoice?.paymentId, info?.usdtInvoice?.memo, info?.plan]);
+
+  const createUsdt = async (rotate: boolean) => {
+    if (usdtBusy) return;
+    setUsdtBusy(rotate ? "rotate" : "create");
+    setUsdtNote(null);
+    try {
+      const res = await api.createUsdtInvoice(rotate);
+      setUsdtInvoice(res.invoice);
+      setUsdtNote({
+        type: "ok",
+        text: res.reused
+          ? "Используется активный счёт USDT."
+          : "Счёт USDT создан. Отправьте точную сумму с комментарием."
+      });
+      subscription.refresh();
+    } catch (err) {
+      setUsdtNote({
+        type: "err",
+        text: err instanceof Error ? err.message : "Не удалось создать счёт USDT"
+      });
+      subscription.refresh();
+    } finally {
+      setUsdtBusy(null);
+    }
+  };
+
+  const checkUsdt = async () => {
+    if (usdtBusy || !usdtInvoice) return;
+    setUsdtBusy("check");
+    setUsdtNote(null);
+    try {
+      const res = await api.checkUsdtPayment(usdtInvoice.paymentId);
+      setUsdtInvoice(res.invoice);
+      if (res.status === "paid") {
+        setUsdtNote({ type: "ok", text: res.message });
+        payments.refresh();
+      } else {
+        setUsdtNote({ type: res.status === "pending" ? "info" : "err", text: res.message });
+      }
+      subscription.refresh();
+    } catch (err) {
+      setUsdtNote({
+        type: "err",
+        text: err instanceof Error ? err.message : "Не удалось проверить оплату USDT"
+      });
+    } finally {
+      setUsdtBusy(null);
+    }
+  };
 
   const submitKaspi = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -400,6 +458,97 @@ export function SubscriptionPanel() {
                 </button>
               </div>
             </form>
+
+            <div className="subcard subcard--usdt">
+              <h3 className="subcard__title">USDT · сеть TON</h3>
+              <p className="subcard__price">
+                {formatUsdtAmount(usdtInvoice?.amount ?? info.price.usdt)}{" "}
+                <span>за {usdtInvoice?.days ?? info.price.durationDays} дн.</span>
+              </p>
+              {usdtInvoice ? (
+                <>
+                  <dl className="subkaspi__requisites">
+                    <div>
+                      <dt>Сеть и токен</dt>
+                      <dd>TON · USDT (jetton)</dd>
+                    </div>
+                    <div>
+                      <dt>Точная сумма</dt>
+                      <dd className="mono">{formatUsdtAmount(usdtInvoice.amount)}</dd>
+                    </div>
+                    <div>
+                      <dt>Адрес получателя (TON)</dt>
+                      <dd className="mono">{usdtInvoice.address}</dd>
+                    </div>
+                    <div>
+                      <dt>Комментарий (обязательно)</dt>
+                      <dd className="mono">{usdtInvoice.memo}</dd>
+                    </div>
+                  </dl>
+                  <p className="setfield__hint">
+                    Отправьте ровно {formatUsdtAmount(usdtInvoice.amount)} USDT в сети TON на указанный адрес и укажите
+                    комментарий <span className="mono">{usdtInvoice.memo}</span>. Копеечная добавка к сумме уникальна
+                    для вашего счёта; подписка активируется автоматически после перевода. Можно нажать «Проверить
+                    оплату» вручную.
+                  </p>
+                </>
+              ) : (
+                <p className="setfield__hint">
+                  Оплата USDT (TON) без ручной проверки: создайте счёт, переведите точную сумму с комментарием —
+                  подписка продлится автоматически.
+                </p>
+              )}
+              {usdtNote && (
+                <div
+                  className={cx(
+                    "notice",
+                    usdtNote.type === "ok" ? "notice--ok" : usdtNote.type === "err" ? "notice--err" : undefined
+                  )}
+                  role="status"
+                >
+                  {usdtNote.type === "ok" ? (
+                    <Check size={15} aria-hidden="true" />
+                  ) : usdtNote.type === "err" ? (
+                    <TriangleAlert size={15} aria-hidden="true" />
+                  ) : (
+                    <RefreshCw size={15} aria-hidden="true" />
+                  )}
+                  <span>{usdtNote.text}</span>
+                </div>
+              )}
+              <div className="setactions">
+                {usdtInvoice ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm"
+                      disabled={usdtBusy !== null}
+                      onClick={() => void checkUsdt()}
+                    >
+                      <RefreshCw size={13} aria-hidden="true" />{" "}
+                      {usdtBusy === "check" ? "ПРОВЕРЯЕМ…" : "ПРОВЕРИТЬ ОПЛАТУ"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--outline btn--sm"
+                      disabled={usdtBusy !== null}
+                      onClick={() => void createUsdt(true)}
+                    >
+                      {usdtBusy === "rotate" ? "СОЗДАЁМ…" : "НОВЫЙ СЧЁТ"}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn--primary btn--sm"
+                    disabled={usdtBusy !== null}
+                    onClick={() => void createUsdt(false)}
+                  >
+                    {usdtBusy === "create" ? "СОЗДАЁМ…" : "СОЗДАТЬ СЧЁТ USDT"}
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           <section className="subhistory" aria-labelledby="sub-history-title">

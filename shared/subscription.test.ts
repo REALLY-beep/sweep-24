@@ -9,17 +9,23 @@ import {
   SUBSCRIPTION_STATUS_LABELS,
   TARIFF_FIELDS,
   defaultTariffSettings,
+  formatUsdtAmount,
   mergeTariffSettings,
   normalizeTariffSettings
 } from "./subscription";
+import { USDT_TON_MASTER_ADDRESS } from "./tonAddress";
+
+const WALLET = "UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5";
 
 describe("Контракт подписки: значения по умолчанию", () => {
-  it("фиксирует цены 1.0.0: 600 Stars, 4 500 ₸, 30 дней и напоминание за 3 дня", () => {
+  it("фиксирует цены 1.0.0: 600 Stars, 4 500 ₸, 30 дней, 10 USDT и напоминание за 3 дня", () => {
     expect(DEFAULT_TARIFF_SETTINGS).toMatchObject({
       starsAmount: 600,
       kaspiAmountKzt: 4500,
       durationDays: 30,
-      reminderDaysBefore: 3
+      reminderDaysBefore: 3,
+      usdtAmount: 10,
+      usdtAddress: WALLET
     });
     expect(FREE_MAX_ACTIVE_WATCHLISTS).toBe(1);
     expect(DAY_MS).toBe(86_400_000);
@@ -42,7 +48,9 @@ describe("Контракт подписки: значения по умолча�
       "reminderDaysBefore",
       "kaspiRecipient",
       "kaspiPhone",
-      "kaspiDetails"
+      "kaspiDetails",
+      "usdtAmount",
+      "usdtAddress"
     ]);
     expect(SUBSCRIPTION_STATUS_LABELS).toMatchObject({
       pending: "На проверке",
@@ -52,6 +60,11 @@ describe("Контракт подписки: значения по умолча�
     });
     expect(PAYMENT_PROVIDER_LABELS.stars).toBe("Telegram Stars");
     expect(PAYMENT_PROVIDER_LABELS.kaspi).toBe("Kaspi");
+    expect(PAYMENT_PROVIDER_LABELS.usdt).toBe("USDT (TON)");
+    expect(PAYMENT_PROVIDER_LABELS.admin).toBe("Ручная выдача");
+    expect(formatUsdtAmount(10)).toBe("10 USDT");
+    expect(formatUsdtAmount(10.01)).toBe("10.01 USDT");
+    expect(formatUsdtAmount(10.015)).toBe("10.02 USDT");
     expect(RISK_FLAG_LABELS.manual_review).toBeTruthy();
     expect(RISK_FLAG_LABELS.unofficial_domain).toBeTruthy();
   });
@@ -83,8 +96,30 @@ describe("normalizeTariffSettings: мягкое чтение сохранённ�
       reminderDaysBefore: 0,
       kaspiRecipient: "Иван Петров",
       kaspiPhone: "+7 (777) 123-45-67",
-      kaspiDetails: "Перевод на Kaspi Gold.\n\nВ комментарии ID."
+      kaspiDetails: "Перевод на Kaspi Gold.\n\nВ комментарии ID.",
+      usdtAmount: 10,
+      usdtAddress: WALLET
     });
+  });
+
+  it("валидирует USDT: дробная сумма до 2 знаков и TON-адрес mainnet", () => {
+    expect(normalizeTariffSettings({ usdtAmount: 12.5, usdtAddress: USDT_TON_MASTER_ADDRESS })).toMatchObject({
+      usdtAmount: 12.5,
+      usdtAddress: "UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p"
+    });
+    // raw-адрес нормализуется в UQ...
+    expect(
+      normalizeTariffSettings({
+        usdtAddress: "0:168538dbfc15473c0041440b349b9bf20efde7660671bc6ff3b097913f6807aa"
+      }).usdtAddress
+    ).toBe(WALLET);
+    // мусор/дробность/диапазон/битый адрес откатываются к дефолтам
+    expect(normalizeTariffSettings({ usdtAmount: 10.123 }).usdtAmount).toBe(10);
+    expect(normalizeTariffSettings({ usdtAmount: "10" }).usdtAmount).toBe(10);
+    expect(normalizeTariffSettings({ usdtAmount: 0.5 }).usdtAmount).toBe(10);
+    expect(normalizeTariffSettings({ usdtAmount: 100_001 }).usdtAmount).toBe(10);
+    expect(normalizeTariffSettings({ usdtAddress: "not-an-address" }).usdtAddress).toBe(WALLET);
+    expect(normalizeTariffSettings({ usdtAddress: 42 }).usdtAddress).toBe(WALLET);
   });
 
   it("отбрасывает числа вне диапазонов, дробные и нечисловые значения", () => {
@@ -201,6 +236,26 @@ describe("mergeTariffSettings: строгая проверка изменени�
     expect(mergeTariffSettings(current, { kaspiDetails: "z".repeat(501) })).toEqual({
       ok: false,
       error: "Реквизиты Kaspi длиннее 500 символов"
+    });
+    expect(mergeTariffSettings(current, { usdtAmount: 10.123 })).toEqual({
+      ok: false,
+      error: "Цена в USDT должна иметь не более 2 знаков после запятой"
+    });
+    expect(mergeTariffSettings(current, { usdtAmount: "10" })).toEqual({
+      ok: false,
+      error: "Цена в USDT должно быть числом"
+    });
+    expect(mergeTariffSettings(current, { usdtAmount: 0 })).toEqual({
+      ok: false,
+      error: "Цена в USDT должно быть в диапазоне 1..100000"
+    });
+    expect(mergeTariffSettings(current, { usdtAddress: "EQbad" })).toEqual({
+      ok: false,
+      error: "Некорректный TON-адрес получателя USDT"
+    });
+    expect(mergeTariffSettings(current, { usdtAddress: 123 })).toEqual({
+      ok: false,
+      error: "Адрес USDT должен быть строкой"
     });
   });
 

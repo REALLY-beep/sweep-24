@@ -58,7 +58,7 @@ function insertPayment(
   db: Db,
   p: {
     userId: string;
-    provider: "stars" | "kaspi" | "admin";
+    provider: "stars" | "kaspi" | "usdt" | "admin";
     status: string;
     amount?: number;
     currency?: string;
@@ -422,6 +422,16 @@ describe("Админка: статистика", () => {
       insertPayment(db, { userId: "200", provider: "kaspi", status: "rejected", createdAt: NOW - 4000, note: "Сумма не совпадает" });
       // 400: 1 одобренный Stars (без продления).
       insertPayment(db, { userId: "400", provider: "stars", status: "approved", createdAt: NOW - 3000, paidAt: NOW - 3000 });
+      // 500: 1 одобренный USDT (без продления).
+      insertPayment(db, {
+        userId: "500",
+        provider: "usdt",
+        status: "approved",
+        amount: 10.01,
+        currency: "USDT",
+        createdAt: NOW - 2500,
+        paidAt: NOW - 2500
+      });
       // 600: только ручная выдача — конверсия есть, платной оплаты нет.
       insertPayment(db, { userId: "600", provider: "admin", status: "approved", createdAt: NOW - 2000, paidAt: NOW - 2000 });
 
@@ -444,16 +454,18 @@ describe("Админка: статистика", () => {
         expiredSubscriptions: 1,
         bannedUsers: 1,
         renewals: 2,
-        approvedPayments: 6,
+        approvedPayments: 7,
         pendingPayments: 1,
         rejectedPayments: 1,
         starsPayments: 3,
         kaspiPayments: 1,
+        usdtPayments: 1,
         adminPayments: 2,
         revenueStars: 1800,
         revenueKzt: 4500,
-        conversionPct: 80,
-        paidConversionPct: 60,
+        revenueUsdt: 10.01,
+        conversionPct: 100,
+        paidConversionPct: 80,
         watchlistsActive: 3,
         watchlistsTotal: 5,
         remindersSent: 2
@@ -468,7 +480,9 @@ describe("Админка: статистика", () => {
           conversionPct: 0,
           paidConversionPct: 0,
           revenueStars: 0,
-          revenueKzt: 0
+          revenueKzt: 0,
+          revenueUsdt: 0,
+          usdtPayments: 0
         });
       } finally {
         empty.close();

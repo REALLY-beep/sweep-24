@@ -71,7 +71,7 @@ function freeInfo(overrides: Partial<SubscriptionInfoDTO> = {}): SubscriptionInf
     expiresAt: null,
     remainingMs: 0,
     daysLeft: 0,
-    price: { stars: 600, kzt: 4500, durationDays: 30 },
+    price: { stars: 600, kzt: 4500, usdt: 10, durationDays: 30 },
     tariff: tariff(),
     limits: { maxActiveWatchlists: 1, activeWatchlists: 1, totalWatchlists: 3 },
     features: {
@@ -82,6 +82,7 @@ function freeInfo(overrides: Partial<SubscriptionInfoDTO> = {}): SubscriptionInf
       fastMode: false
     },
     isAdmin: false,
+    usdtInvoice: null,
     ...overrides
   };
 }
@@ -166,6 +167,10 @@ describe("SubscriptionPanel: бесплатный и платный тариф",
     expect(html).toContain("+7 700 123 45 67");
     expect(html).toContain(DEFAULT_TARIFF_SETTINGS.kaspiDetails);
     expect(html).toContain("ОТПРАВИТЬ ЧЕК KASPI");
+    expect(html).toContain("USDT · сеть TON");
+    expect(html).toContain("10 USDT");
+    expect(html).toContain("СОЗДАТЬ СЧЁТ USDT");
+    expect(html).toContain("class=\"subcard subcard--usdt\"");
     expect(html).toContain("Платежей пока нет.");
     expect(html).not.toContain('href="/admin"');
     expect(html).not.toContain("ОТКРЫТЬ АДМИН-ПАНЕЛЬ");
@@ -175,6 +180,7 @@ describe("SubscriptionPanel: бесплатный и платный тариф",
     const info = paidInfo({ isAdmin: true });
     const items = [
       payment({ id: 9, provider: "kaspi", status: "pending", amount: 4500, currency: "KZT", paidAt: null, days: 30, operationId: "OP-12345", note: "Ждёт сверки", riskFlags: ["manual_review"] }),
+      payment({ id: 10, provider: "usdt", status: "approved", amount: 10.01, currency: "USDT", days: 30, operationId: "evt-1" }),
       payment({ id: 8, provider: "stars", status: "approved", amount: 600, currency: "XTR", days: 30 })
     ];
     const html = renderPanel(poll(info), poll({ items }));
@@ -195,9 +201,37 @@ describe("SubscriptionPanel: бесплатный и платный тариф",
     expect(html).toContain("Ждёт сверки");
     expect(html).toContain("Ручная проверка (фото/PDF без OCR)");
     expect(html).toContain("Telegram Stars · 600 ⭐ · 30 дн.");
+    expect(html).toContain("USDT (TON) · 10.01 USDT · 30 дн.");
+    expect(html).toContain("операция evt-1");
     expect(html).toContain("Одобрен");
     expect(html).toContain("№9");
     expect(html).toContain("№8");
+  });
+
+  it("показывает активный счёт USDT: точную сумму, адрес, комментарий, сеть и кнопки проверки", () => {
+    const html = renderPanel(
+      poll(
+        freeInfo({
+          usdtInvoice: {
+            paymentId: 41,
+            amount: 10.01,
+            currency: "USDT",
+            days: 30,
+            address: "UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5",
+            memo: "sw24-usdt-abc123",
+            createdAt: NOW - 60_000
+          }
+        })
+      )
+    );
+    expect(html).toContain("10.01 USDT");
+    expect(html).toContain("за 30 дн.");
+    expect(html).toContain("TON · USDT (jetton)");
+    expect(html).toContain("UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5");
+    expect(html).toContain("sw24-usdt-abc123");
+    expect(html).toContain("ПРОВЕРИТЬ ОПЛАТУ");
+    expect(html).toContain("НОВЫЙ СЧЁТ");
+    expect(html).not.toContain("СОЗДАТЬ СЧЁТ USDT");
   });
 
   it("показывает бан и истёкший срок отдельно от активного тарифа", () => {

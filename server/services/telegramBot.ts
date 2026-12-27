@@ -14,7 +14,11 @@ import {
   isListingReportReason,
   type ListingReportDTO
 } from "../../shared/reports";
-import type { KaspiReceiptInput } from "../../shared/subscription";
+import {
+  formatUsdtAmount,
+  type KaspiReceiptInput,
+  type UsdtInvoiceDTO
+} from "../../shared/subscription";
 import { TELEGRAM_META as K, TELEGRAM_TRANSFER_MAX_BYTES as MAX } from "../../shared/telegram";
 import { getListingRow, getMeta, setMeta, withTransaction, type Db } from "../db";
 import {
@@ -34,8 +38,10 @@ import {
 import { getFastModeState, setFastModeEnabled } from "./fastMode";
 import { getNotificationSettings, patchNotificationSettings } from "./notifications";
 import {
+  checkUsdtPayment,
   completeStarsPayment,
   createStarsInvoice,
+  createUsdtInvoice,
   submitKaspiReceipt,
   verifyStarsPreCheckout
 } from "./payments";
@@ -59,10 +65,16 @@ interface BotOptions {
   fetchImpl?: typeof fetch;
   /** Сетевой стек проверки публичной страницы Kaspi; не подменяется вместе с Telegram API. */
   kaspiFetchImpl?: typeof fetch;
+  /** Сетевой стек проверки переводов USDT в сети TON; не подменяется вместе с Telegram API. */
+  usdtFetchImpl?: typeof fetch;
+  /** Необязательный ключ TON API (Bearer). */
+  usdtApiKey?: string;
   now?: () => number;
   log?: (message: string) => void;
   /** Вызывается после переключения fast-режима из бота (runtime будит циклы и диспетчер). */
   onFastModeChanged?: () => void | Promise<void>;
+  /** Вызывается после создания счёта USDT или подтверждения оплаты. */
+  onSubscriptionChanged?: () => void | Promise<void>;
 }
 
 interface TelegramSender {
@@ -580,7 +592,7 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
       lines.push("Срок: подписка не активна");
     }
     lines.push(
-      `Цена: ${state.price.stars} ⭐ или ${formatPrice(state.price.kzt)} ₸ за ${state.price.durationDays} дн.`
+      `Цена: ${state.price.stars} ⭐, ${formatPrice(state.price.kzt)} ₸ или ${formatUsdtAmount(state.price.usdt)} за ${state.price.durationDays} дн.`
     );
     if (state.plan === "free") {
       const maxActive = state.limits.maxActiveWatchlists ?? 1;
@@ -589,7 +601,9 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         "На платном — безлимит поисков, синхронизация, Telegram-уведомления, дайджест и fast-режим."
       );
     }
-    lines.push("Оплата Stars продлевает подписку сразу, Kaspi — после проверки чека.");
+    lines.push(
+      "Оплата Stars продлевает подписку сразу, USDT (TON) — автоматически после перевода, Kaspi — после проверки чека."
+    );
     return lines.join("\n");
   }
 
@@ -597,12 +611,40 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
     const state = getSubscriptionState(db, scope, now());
     const rows: unknown[][] = [
       [{ text: `⭐ Telegram Stars: ${state.price.stars} ⭐`, callback_data: "sub:stars" }],
+      [{ text: `💵 Оплатить USDT (TON): ${formatUsdtAmount(state.price.usdt)}`, callback_data: "sub:usdt" }],
       [{ text: "💳 Оплатить Kaspi", callback_data: "sub:kaspi" }],
       [{ text: "🔄 Обновить", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]
     ];
     const adminUrl = adminAppUrl();
     if (adminUrl && isAdminScope(scope)) rows.push([{ text: "🛠 Админка", web_app: { url: adminUrl } }]);
     return { inline_keyboard: rows };
+  }
+
+  function usdtPromptText(invoice: UsdtInvoiceDTO, statusMessage?: string): string {
+    const lines = [
+      "💵 Оплата USDT в сети TON",
+      `Сеть: TON (The Open Network) · токен USDT (jetton)`,
+      `Сумма: ${formatUsdtAmount(invoice.amount)} (точно, не округляйте)`,
+      `Адрес: ${invoice.address}`,
+      `Комментарий (обязательно): ${invoice.memo}`,
+      `Срок подписки: ${invoice.days} дн.`,
+      "",
+      `Отправьте ровно ${formatUsdtAmount(invoice.amount)} в сети TON на указанный адрес и укажите комментарий ${invoice.memo}.`,
+      "Без комментария или с другой суммой платёж может не определиться автоматически. После перевода нажмите «Проверить оплату» — подписка продлится сразу.",
+      "Счёт действует, пока не создан новый; при изменении тарифа старые счета отменяются."
+    ];
+    if (statusMessage) lines.push("", statusMessage);
+    return lines.join("\n");
+  }
+
+  function usdtKeyboard(): unknown {
+    return {
+      inline_keyboard: [
+        [{ text: "🔄 Проверить оплату", callback_data: "sub:usdt:check" }],
+        [{ text: "🆕 Новый счёт (другая сумма)", callback_data: "sub:usdt:new" }],
+        [{ text: "⬅️ Назад к подписке", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]
+      ]
+    };
   }
 
   function kaspiPromptText(scope: string): string {
@@ -1546,6 +1588,69 @@ export function createTelegramBot(db: Db, opts: BotOptions) {
         answer("Не удалось создать код");
         edit("⚠️ Не удалось создать код подключения. Попробуйте ещё раз.", {
           inline_keyboard: [[{ text: "🏠 В меню", callback_data: "menu" }]]
+        });
+      }
+      return;
+    }
+    if (action === "sub:usdt" || action === "sub:usdt:new") {
+      const rotate = action === "sub:usdt:new";
+      const res = createUsdtInvoice(db, scope, { now: now(), rotate });
+      if (!res.ok) {
+        answer(res.error);
+        const view = screen("subscription", scope);
+        edit(`⚠️ ${res.error}\n\n${view.text}`, view.reply_markup);
+        return;
+      }
+      if (!res.reused) {
+        try {
+          await opts.onSubscriptionChanged?.();
+        } catch {
+          // хук фоновых контуров не должен ломать показ счёта
+        }
+      }
+      answer(rotate ? "Новый счёт USDT создан" : "Счёт USDT готов");
+      edit(usdtPromptText(res.invoice), usdtKeyboard());
+      return;
+    }
+    if (action === "sub:usdt:check") {
+      answer("Проверяю оплату USDT…");
+      try {
+        const res = await checkUsdtPayment(db, scope, {
+          now: now(),
+          fetchImpl: opts.usdtFetchImpl,
+          apiKey: opts.usdtApiKey
+        });
+        if (res.status === "paid") {
+          try {
+            await opts.onSubscriptionChanged?.();
+          } catch {
+            // активация уже в базе; хук лишь будит фоновые контуры
+          }
+          answer("Оплата USDT получена");
+          const view = screen("subscription", scope);
+          edit(`✅ Оплата USDT получена — подписка продлена.\n\n${view.text}`, view.reply_markup);
+          return;
+        }
+        if (res.invoice) {
+          answer(res.status === "pending" ? "Перевод пока не найден" : "Счёт не активен");
+          edit(usdtPromptText(res.invoice, res.message), usdtKeyboard());
+          return;
+        }
+        answer("Активного счёта нет");
+        edit(`⚠️ ${res.message}`, {
+          inline_keyboard: [
+            [{ text: `💵 Создать счёт USDT (${formatUsdtAmount(getSubscriptionState(db, scope, now()).price.usdt)})`, callback_data: "sub:usdt" }],
+            [{ text: "⬅️ Назад к подписке", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]
+          ]
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Не удалось проверить оплату USDT";
+        answer("Ошибка проверки");
+        edit(`⚠️ ${message}`, {
+          inline_keyboard: [
+            [{ text: "🔄 Проверить ещё раз", callback_data: "sub:usdt:check" }],
+            [{ text: "⬅️ Назад к подписке", callback_data: "subscription" }, { text: "🏠 В меню", callback_data: "menu" }]
+          ]
         });
       }
       return;

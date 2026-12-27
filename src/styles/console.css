@@ -5132,6 +5132,9 @@
 .subcard .btn {
   align-self: flex-start;
 }
+.subcard--usdt {
+  grid-column: 1 / -1;
+}
 .subkaspi {
   gap: 10px;
 }

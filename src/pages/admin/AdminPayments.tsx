@@ -33,6 +33,7 @@ const PROVIDER_OPTIONS = [
   { value: "all", label: "Все провайдеры" },
   { value: "stars", label: "Telegram Stars" },
   { value: "kaspi", label: "Kaspi" },
+  { value: "usdt", label: "USDT (TON)" },
   { value: "admin", label: "Ручная выдача" }
 ];
 
@@ -150,7 +151,7 @@ export function AdminPayments() {
     <section className="admin-panel" aria-labelledby="admin-payments-title">
       <header className="admin-panel__head">
         <div>
-          <span className="mono-label">STARS · KASPI · РУЧНЫЕ ВЫДАЧИ</span>
+          <span className="mono-label">STARS · KASPI · USDT · РУЧНЫЕ ВЫДАЧИ</span>
           <h2 id="admin-payments-title">Платежи и чеки</h2>
         </div>
         <button type="button" className="btn btn--outline btn--sm" onClick={payments.refresh}>
@@ -220,7 +221,8 @@ export function AdminPayments() {
         </div>
         <p className="setfield__hint admin-toolbar__hint">
           По умолчанию показаны платежи на проверке. Kaspi-чеки из фото/PDF приходят с пометкой «ручная проверка»:
-          сверьте сумму, дату, номер операции и публичную страницу, затем одобрите или отклоните.
+          сверьте сумму, дату, номер операции и публичную страницу, затем одобрите или отклоните. USDT (TON)
+          подтверждается автоматически после перевода; при необходимости платёж можно одобрить вручную.
         </p>
       </form>
 

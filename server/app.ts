@@ -89,6 +89,10 @@ export interface AppOptions {
   syncFetchImpl?: typeof fetch;
   /** Сетевой стек для проверки публичной страницы чека Kaspi (в тестах — подмена). */
   kaspiFetchImpl?: typeof fetch;
+  /** Сетевой стек для проверки переводов USDT в сети TON (в тестах — подмена). */
+  usdtFetchImpl?: typeof fetch;
+  /** Необязательный ключ TON API (Bearer) для проверки USDT. */
+  usdtApiKey?: string;
   onTelegramConfigChanged?: () => void | Promise<void>;
   /** Вызывается после сохранения переключателя fast-режима (runtime будит циклы и диспетчер). */
   onFastModeChanged?: () => void | Promise<void>;
@@ -1093,7 +1097,10 @@ export function buildApp(opts: AppOptions): FastifyInstance {
   registerSubscriptionRoutes(app, {
     db,
     now,
-    kaspiFetchImpl: opts.kaspiFetchImpl
+    kaspiFetchImpl: opts.kaspiFetchImpl,
+    usdtFetchImpl: opts.usdtFetchImpl,
+    usdtApiKey: opts.usdtApiKey,
+    onSubscriptionChanged: opts.onSubscriptionChanged
   });
   registerAdminRoutes(app, {
     db,

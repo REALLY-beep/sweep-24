@@ -1,6 +1,10 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { Check, ChevronLeft, ChevronRight, RefreshCw, TriangleAlert, X } from "lucide-react";
-import { PAYMENT_PROVIDER_LABELS, type PaymentCurrency } from "../../../shared/subscription";
+import {
+  PAYMENT_PROVIDER_LABELS,
+  formatUsdtAmount,
+  type PaymentCurrency
+} from "../../../shared/subscription";
 import { cx, formatNumber } from "../../lib/format";
 
 export interface ActionNotice {
@@ -43,9 +47,11 @@ export function NoticeBanner({
   );
 }
 
-/** Сумма платежа в его валюте: Stars — ⭐, Kaspi — ₸. */
+/** Сумма платежа в его валюте: Stars — ⭐, Kaspi — ₸, USDT — USDT. */
 export function formatPaymentAmount(amount: number, currency: PaymentCurrency): string {
-  return currency === "XTR" ? `${formatNumber(amount)} ⭐` : `${formatNumber(amount)} ₸`;
+  if (currency === "XTR") return `${formatNumber(amount)} ⭐`;
+  if (currency === "USDT") return formatUsdtAmount(amount);
+  return `${formatNumber(amount)} ₸`;
 }
 
 export function paymentProviderLabel(provider: string): string {

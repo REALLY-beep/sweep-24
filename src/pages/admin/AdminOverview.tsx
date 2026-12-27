@@ -1,4 +1,5 @@
 import { RefreshCw } from "lucide-react";
+import { formatUsdtAmount } from "../../../shared/subscription";
 import { api } from "../../lib/api";
 import { cx, formatDateTime, formatNumber } from "../../lib/format";
 import { usePolling } from "../../lib/usePolling";
@@ -92,6 +93,11 @@ export function AdminOverview() {
                   label="Kaspi"
                   value={`${formatNumber(s.revenueKzt)} ₸`}
                   note={`одобрено платежей: ${formatNumber(s.kaspiPayments)}`}
+                />
+                <Stat
+                  label="USDT (TON)"
+                  value={formatUsdtAmount(s.revenueUsdt)}
+                  note={`одобрено платежей: ${formatNumber(s.usdtPayments)}`}
                 />
                 <Stat
                   label="Ручные выдачи"

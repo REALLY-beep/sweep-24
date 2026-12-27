@@ -332,7 +332,7 @@ describe("SettingsView: встроенная панель подписки", () 
     expiresAt: null,
     remainingMs: 0,
     daysLeft: 0,
-    price: { stars: 600, kzt: 4500, durationDays: 30 },
+    price: { stars: 600, kzt: 4500, usdt: 10, durationDays: 30 },
     tariff: { ...DEFAULT_TARIFF_SETTINGS },
     limits: { maxActiveWatchlists: 1, activeWatchlists: 1, totalWatchlists: 3 },
     features: {
@@ -342,7 +342,8 @@ describe("SettingsView: встроенная панель подписки", () 
       digest: false,
       fastMode: false
     },
-    isAdmin: false
+    isAdmin: false,
+    usdtInvoice: null
   };
 
   it("показывает панель подписки до настроек канала и не дублирует её", () => {

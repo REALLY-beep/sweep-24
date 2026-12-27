@@ -234,9 +234,11 @@ describe("Маршруты админки: статистика и настро�
       rejectedPayments: 0,
       starsPayments: 0,
       kaspiPayments: 0,
+      usdtPayments: 0,
       adminPayments: 0,
       revenueStars: 0,
       revenueKzt: 0,
+      revenueUsdt: 0,
       conversionPct: 0,
       paidConversionPct: 0,
       watchlistsActive: 0,
@@ -254,7 +256,9 @@ describe("Маршруты админки: статистика и настро�
         reminderDaysBefore: 3,
         kaspiRecipient: "SWEEP (24)",
         kaspiPhone: "",
-        kaspiDetails: "Перевод Kaspi на номер получателя. В комментарии укажите ваш Telegram ID."
+        kaspiDetails: "Перевод Kaspi на номер получателя. В комментарии укажите ваш Telegram ID.",
+        usdtAmount: 10,
+        usdtAddress: "UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5"
       },
       updatedAt: null
     });
@@ -286,7 +290,9 @@ describe("Маршруты админки: статистика и настро�
         reminderDaysBefore: 4,
         kaspiRecipient: "SWEEP (24)",
         kaspiPhone: "+7 777 123 45 67",
-        kaspiDetails: "Перевод Kaspi на номер получателя. В комментарии укажите ваш Telegram ID."
+        kaspiDetails: "Перевод Kaspi на номер получателя. В комментарии укажите ваш Telegram ID.",
+        usdtAmount: 10,
+        usdtAddress: "UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5"
       },
       updatedAt: NOW,
       changed: ["starsAmount", "reminderDaysBefore", "kaspiPhone"]

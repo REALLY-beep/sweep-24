@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { RefreshCw, RotateCcw, Save } from "lucide-react";
 import {
   SUBSCRIPTION_LIMITS,
+  formatUsdtAmount,
   type AdminSettingsDTO,
   type TariffSettings
 } from "../../../shared/subscription";
@@ -11,7 +12,7 @@ import { cx, formatDateTime, formatNumber } from "../../lib/format";
 import { usePolling } from "../../lib/usePolling";
 import { AdminError, AdminLoading, NoticeBanner, type ActionNotice } from "./shared";
 
-/** Настройки тарифа: цены Stars/Kaspi, срок, напоминание и реквизиты получателя. */
+/** Настройки тарифа: цены Stars/Kaspi/USDT, срок, напоминание и реквизиты получателя. */
 export function AdminSettings() {
   const settings = usePolling(api.adminSettings, 20000, []);
   const data = settings.data;
@@ -121,8 +122,9 @@ export function AdminSettings() {
 
           <div className="admin-settings-preview">
             <span>
-              Сейчас действует: <b>{formatNumber(tariff.starsAmount)} ⭐</b> или{" "}
-              <b>{formatNumber(tariff.kaspiAmountKzt)} ₸</b> за <b>{tariff.durationDays} дн.</b>
+              Сейчас действует: <b>{formatNumber(tariff.starsAmount)} ⭐</b>,{" "}
+              <b>{formatNumber(tariff.kaspiAmountKzt)} ₸</b> или{" "}
+              <b>{formatUsdtAmount(tariff.usdtAmount)}</b> за <b>{tariff.durationDays} дн.</b>
             </span>
             <span>
               Напоминание:{" "}
@@ -257,6 +259,44 @@ export function AdminSettings() {
                   переносы строк сохраняются.
                 </span>
               </label>
+
+              <label className="setfield" htmlFor="admin-usdt-amount">
+                <span className="mono-label">ЦЕНА В USDT (СЕТЬ TON)</span>
+                <input
+                  id="admin-usdt-amount"
+                  className="input"
+                  type="text"
+                  inputMode="decimal"
+                  autoComplete="off"
+                  value={activeForm.usdtAmount}
+                  disabled={saving}
+                  onChange={(e) => update("usdtAmount", e.target.value)}
+                />
+                <span className="setfield__hint">
+                  От {SUBSCRIPTION_LIMITS.usdtAmountMin} до {formatNumber(SUBSCRIPTION_LIMITS.usdtAmountMax)} USDT, не
+                  более {SUBSCRIPTION_LIMITS.usdtAmountDecimals} знаков после запятой. Сейчас:{" "}
+                  {formatUsdtAmount(tariff.usdtAmount)}.
+                </span>
+              </label>
+
+              <label className="setfield setfield--full" htmlFor="admin-usdt-address">
+                <span className="mono-label">TON-АДРЕС ПОЛУЧАТЕЛЯ USDT</span>
+                <input
+                  id="admin-usdt-address"
+                  className="input mono"
+                  type="text"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="UQ..."
+                  value={activeForm.usdtAddress}
+                  disabled={saving}
+                  onChange={(e) => update("usdtAddress", e.target.value)}
+                />
+                <span className="setfield__hint">
+                  Основная сеть TON (workchain 0): адрес UQ…/EQ… или raw 0:… приводится к UQ…. При смене адреса,
+                  цены или срока подписки ожидающие счета USDT отменяются — пользователям нужно создать новый счёт.
+                </span>
+              </label>
             </div>
 
             {previewError && dirty && (
@@ -292,8 +332,9 @@ export function AdminSettings() {
           </form>
 
           <p className="admin-box__hint">
-            Тариф применяется к новым счетам Stars, новым Kaspi-чекам и продлению по умолчанию в разделе «Пользователи».
-            Уже оплаченные и выданные подписки не пересчитываются; автопродление и триал не предусмотрены.
+            Тариф применяется к новым счетам Stars, новым Kaspi-чекам, счетам USDT и продлению по умолчанию в разделе
+            «Пользователи». Уже оплаченные и выданные подписки не пересчитываются; автопродление и триал не
+            предусмотрены.
           </p>
         </>
       )}

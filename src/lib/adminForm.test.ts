@@ -23,7 +23,9 @@ describe("adminForm: преобразование тарифа в форму и 
       reminderDaysBefore: "3",
       kaspiRecipient: "SWEEP (24)",
       kaspiPhone: "+7 700 123 45 67",
-      kaspiDetails: "Первая строка\nВторая"
+      kaspiDetails: "Первая строка\nВторая",
+      usdtAmount: "10",
+      usdtAddress: DEFAULT_TARIFF_SETTINGS.usdtAddress
     });
   });
 
@@ -154,6 +156,37 @@ describe("adminForm: buildTariffPatch", () => {
     expect(buildTariffPatch(tariff(), form({ kaspiPhone: "позвоните мне" }))).toEqual({
       ok: false,
       error: "Телефон Kaspi должен содержать только цифры, пробелы, +, скобки и дефис"
+    });
+  });
+
+  it("собирает патч USDT: дробная цена с запятой и нормализованный TON-адрес", () => {
+    const current = tariff();
+    const built = buildTariffPatch(current, form({ usdtAmount: " 12,5 ", usdtAddress: " 0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe " }));
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    expect(built.patch).toEqual({
+      usdtAmount: 12.5,
+      usdtAddress: "UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p"
+    });
+    expect(built.changed).toEqual(["usdtAmount", "usdtAddress"]);
+  });
+
+  it("отклоняет некорректные цену и адрес USDT", () => {
+    expect(buildTariffPatch(tariff(), form({ usdtAmount: "" }))).toEqual({
+      ok: false,
+      error: "Цена в USDT должно быть числом"
+    });
+    expect(buildTariffPatch(tariff(), form({ usdtAmount: "10.123" }))).toEqual({
+      ok: false,
+      error: "Цена в USDT должна иметь не более 2 знаков после запятой"
+    });
+    expect(buildTariffPatch(tariff(), form({ usdtAmount: "0" }))).toEqual({
+      ok: false,
+      error: "Цена в USDT должно быть в диапазоне 1..100000"
+    });
+    expect(buildTariffPatch(tariff(), form({ usdtAddress: "EQbad" }))).toEqual({
+      ok: false,
+      error: "Некорректный TON-адрес получателя USDT"
     });
   });
 });

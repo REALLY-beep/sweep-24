@@ -18,7 +18,8 @@ import {
   type SubscriptionInfoDTO,
   type SubscriptionPlan,
   type SubscriptionStateDTO,
-  type TariffSettings
+  type TariffSettings,
+  type UsdtInvoiceDTO
 } from "../../shared/subscription";
 import { TELEGRAM_META as K } from "../../shared/telegram";
 import { DEFAULT_PROFILE_ID, isTelegramUserId, resolveUserId } from "./profiles";
@@ -112,8 +113,20 @@ export function saveTariffSettings(
     (key) => merged.settings[key] !== current[key]
   );
   if (changed.length > 0) {
-    setMeta(db, SUBSCRIPTION_TARIFF_META_KEY, JSON.stringify(merged.settings));
-    setMeta(db, SUBSCRIPTION_TARIFF_UPDATED_META_KEY, String(Math.trunc(now)));
+    const cancelUsdt = changed.some(
+      (field) => field === "usdtAddress" || field === "usdtAmount" || field === "durationDays"
+    );
+    withTransaction(db, () => {
+      setMeta(db, SUBSCRIPTION_TARIFF_META_KEY, JSON.stringify(merged.settings));
+      setMeta(db, SUBSCRIPTION_TARIFF_UPDATED_META_KEY, String(Math.trunc(now)));
+      if (cancelUsdt) {
+        db.prepare(
+          `UPDATE payments SET status = 'cancelled', updated_at = ?,
+             note = COALESCE(note, 'Реквизиты или стоимость USDT изменились — создайте новый счёт')
+           WHERE provider = 'usdt' AND status = 'pending'`
+        ).run(Math.trunc(now));
+      }
+    });
   }
   return { ok: true, settings: merged.settings, changed };
 }
@@ -197,7 +210,12 @@ export function getSubscriptionState(db: Db, userId?: string | number | null, no
     expiresAt: sub?.expiresAt ?? null,
     remainingMs,
     daysLeft,
-    price: { stars: tariff.starsAmount, kzt: tariff.kaspiAmountKzt, durationDays: tariff.durationDays },
+    price: {
+      stars: tariff.starsAmount,
+      kzt: tariff.kaspiAmountKzt,
+      usdt: tariff.usdtAmount,
+      durationDays: tariff.durationDays
+    },
     tariff,
     limits: {
       maxActiveWatchlists: paid ? null : FREE_MAX_ACTIVE_WATCHLISTS,
@@ -211,9 +229,41 @@ export function getSubscriptionState(db: Db, userId?: string | number | null, no
 export function getSubscriptionInfo(
   db: Db,
   userId?: string | number | null,
-  opts: { isAdmin?: boolean; now?: number } = {}
+  opts: { isAdmin?: boolean; now?: number; usdtInvoice?: UsdtInvoiceDTO | null } = {}
 ): SubscriptionInfoDTO {
-  return { ...getSubscriptionState(db, userId, opts.now), isAdmin: Boolean(opts.isAdmin) };
+  return {
+    ...getSubscriptionState(db, userId, opts.now),
+    isAdmin: Boolean(opts.isAdmin),
+    usdtInvoice: opts.usdtInvoice ?? null
+  };
+}
+
+/** Текущий pending-счёт USDT профиля (самый свежий) или null. */
+export function getPendingUsdtInvoice(
+  db: Db,
+  userId?: string | number | null
+): UsdtInvoiceDTO | null {
+  const scope = resolveUserId(db, userId);
+  const row = db
+    .prepare(
+      `SELECT id, amount, days, invoice_payload, created_at FROM payments
+       WHERE user_id = ? AND provider = 'usdt' AND status = 'pending' AND invoice_payload IS NOT NULL
+       ORDER BY created_at DESC, id DESC LIMIT 1`
+    )
+    .get(scope) as
+    | { id: number; amount: number; days: number; invoice_payload: string; created_at: number }
+    | undefined;
+  if (!row) return null;
+  const tariff = getTariffSettings(db);
+  return {
+    paymentId: Number(row.id),
+    amount: Number(row.amount),
+    currency: "USDT",
+    days: Number(row.days),
+    address: tariff.usdtAddress,
+    memo: row.invoice_payload,
+    createdAt: Number(row.created_at)
+  };
 }
 
 /**

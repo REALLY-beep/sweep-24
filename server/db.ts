@@ -29,6 +29,83 @@ CREATE INDEX IF NOT EXISTS idx_listing_reports_listing ON listing_reports(listin
 CREATE INDEX IF NOT EXISTS idx_listing_reports_user ON listing_reports(user_id, created_at DESC);
 `;
 
+const PAYMENTS_TABLE_SCHEMA = `
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL,
+  telegram_user_id TEXT,
+  provider TEXT NOT NULL CHECK (provider IN ('stars', 'kaspi', 'usdt', 'admin')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+  amount NUMERIC NOT NULL,
+  currency TEXT NOT NULL CHECK (currency IN ('XTR', 'KZT', 'USDT')),
+  days INTEGER NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  invoice_payload TEXT,
+  telegram_payment_charge_id TEXT,
+  provider_payment_charge_id TEXT,
+  operation_id TEXT,
+  receipt_url TEXT,
+  receipt_kind TEXT,
+  raw_text TEXT,
+  file_id TEXT,
+  file_name TEXT,
+  mime_type TEXT,
+  fingerprint TEXT,
+  public_page_status TEXT,
+  risk_flags TEXT NOT NULL DEFAULT '[]',
+  receipt_date INTEGER,
+  note TEXT,
+  reviewed_by TEXT,
+  reviewed_at INTEGER,
+  paid_at INTEGER
+);`;
+
+const PAYMENTS_INDEXES_SCHEMA = `
+CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payments(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payments_status_created ON payments(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_payments_provider_status ON payments(provider, status, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_invoice_payload
+  ON payments(invoice_payload) WHERE invoice_payload IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_stars_charge
+  ON payments(telegram_payment_charge_id) WHERE telegram_payment_charge_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_active_operation
+  ON payments(operation_id) WHERE operation_id IS NOT NULL AND status IN ('pending', 'approved');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_active_fingerprint
+  ON payments(fingerprint) WHERE fingerprint IS NOT NULL AND status IN ('pending', 'approved');
+`;
+
+const PAYMENT_COPY_COLUMNS = [
+  "id",
+  "user_id",
+  "telegram_user_id",
+  "provider",
+  "status",
+  "amount",
+  "currency",
+  "days",
+  "created_at",
+  "updated_at",
+  "invoice_payload",
+  "telegram_payment_charge_id",
+  "provider_payment_charge_id",
+  "operation_id",
+  "receipt_url",
+  "receipt_kind",
+  "raw_text",
+  "file_id",
+  "file_name",
+  "mime_type",
+  "fingerprint",
+  "public_page_status",
+  "risk_flags",
+  "receipt_date",
+  "note",
+  "reviewed_by",
+  "reviewed_at",
+  "paid_at"
+] as const;
+
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS listings (
   id TEXT PRIMARY KEY,
@@ -255,47 +332,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
 );
 CREATE INDEX IF NOT EXISTS idx_subscriptions_expires ON subscriptions(expires_at);
 
-CREATE TABLE IF NOT EXISTS payments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id TEXT NOT NULL,
-  telegram_user_id TEXT,
-  provider TEXT NOT NULL CHECK (provider IN ('stars', 'kaspi', 'admin')),
-  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
-  amount INTEGER NOT NULL,
-  currency TEXT NOT NULL CHECK (currency IN ('XTR', 'KZT')),
-  days INTEGER NOT NULL,
-  created_at INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  invoice_payload TEXT,
-  telegram_payment_charge_id TEXT,
-  provider_payment_charge_id TEXT,
-  operation_id TEXT,
-  receipt_url TEXT,
-  receipt_kind TEXT,
-  raw_text TEXT,
-  file_id TEXT,
-  file_name TEXT,
-  mime_type TEXT,
-  fingerprint TEXT,
-  public_page_status TEXT,
-  risk_flags TEXT NOT NULL DEFAULT '[]',
-  receipt_date INTEGER,
-  note TEXT,
-  reviewed_by TEXT,
-  reviewed_at INTEGER,
-  paid_at INTEGER
-);
-CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payments(user_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_payments_status_created ON payments(status, created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_payments_provider_status ON payments(provider, status, created_at DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_invoice_payload
-  ON payments(invoice_payload) WHERE invoice_payload IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_stars_charge
-  ON payments(telegram_payment_charge_id) WHERE telegram_payment_charge_id IS NOT NULL;
-CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_active_operation
-  ON payments(operation_id) WHERE operation_id IS NOT NULL AND status IN ('pending', 'approved');
-CREATE UNIQUE INDEX IF NOT EXISTS idx_payments_active_fingerprint
-  ON payments(fingerprint) WHERE fingerprint IS NOT NULL AND status IN ('pending', 'approved');
+${PAYMENTS_TABLE_SCHEMA}
+${PAYMENTS_INDEXES_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS subscription_reminders (
   user_id TEXT NOT NULL,
@@ -380,10 +418,38 @@ function migrateBandDiscounts(db: Db): void {
 }
 
 /**
+ * Пересобирает `payments` из старой схемы (CHECK без `usdt`/`USDT`, целочисленный
+ * `amount`) с сохранением строк и индексов. Срабатывает только пока в SQL таблицы
+ * нет новых значений; meta-ключ не создаётся, поэтому пустая/новая база остаётся чистой.
+ */
+function migratePaymentsSchema(db: Db): void {
+  const table = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payments'")
+    .get() as { sql: string } | undefined;
+  const sql = table?.sql ?? "";
+  if (sql.includes("'usdt'") && sql.includes("'USDT'") && /\bamount\s+NUMERIC\b/i.test(sql)) return;
+  const existing = new Set(
+    (db.prepare("PRAGMA table_info(payments)").all() as unknown as { name: string }[]).map((c) => c.name)
+  );
+  const columns = PAYMENT_COPY_COLUMNS.filter((name) => existing.has(name));
+  withTransaction(db, () => {
+    db.exec("ALTER TABLE payments RENAME TO payments_legacy_usdt");
+    db.exec(PAYMENTS_TABLE_SCHEMA);
+    if (columns.length > 0) {
+      const list = columns.join(", ");
+      db.exec(`INSERT INTO payments (${list}) SELECT ${list} FROM payments_legacy_usdt`);
+    }
+    db.exec("DROP TABLE payments_legacy_usdt");
+    db.exec(PAYMENTS_INDEXES_SCHEMA);
+  });
+}
+
+/**
  * Идемпотентная миграция старых баз: добавляет колонки правил поиска,
  * не пересоздавая таблицы и не теряя данные. Вызывается после SCHEMA.
  */
 function migrateSchema(db: Db): void {
+  migratePaymentsSchema(db);
   const watchlistColumns = db.prepare("PRAGMA table_info(watchlists)").all() as unknown as { name: string }[];
   const names = new Set(watchlistColumns.map((c) => c.name));
   if (!names.has("notify")) {

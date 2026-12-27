@@ -95,9 +95,11 @@ function stats(overrides: Partial<AdminStatsDTO> = {}): AdminStatsDTO {
     rejectedPayments: 3,
     starsPayments: 30,
     kaspiPayments: 20,
+    usdtPayments: 5,
     adminPayments: 10,
     revenueStars: 18000,
     revenueKzt: 90000,
+    revenueUsdt: 50.01,
     conversionPct: 25,
     paidConversionPct: 16.7,
     watchlistsActive: 55,
@@ -210,6 +212,7 @@ describe("AdminOverview", () => {
     expect(text).toContain("Конверсия 25% платная конверсия: 16.7%");
     expect(text).toContain("Telegram Stars 18 000 ⭐ одобрено платежей: 30");
     expect(text).toContain("Kaspi 90 000 ₸ одобрено платежей: 20");
+    expect(text).toContain("USDT (TON) 50.01 USDT одобрено платежей: 5");
     expect(text).toContain("Ручные выдачи 10 без оплаты, provider=admin");
     expect(text).toMatch(/На проверке\s*4/);
     expect(text).toMatch(/Одобрено всего\s*60/);
@@ -478,6 +481,7 @@ describe("AdminPayments: фильтры, чеки и решения", () => {
     expect(html).toContain('id="admin-payments-title"');
     expect(html).toMatch(/<option value="pending" selected="">На проверке<\/option>/);
     expect(html).toMatch(/<option value="all" selected="">Все провайдеры<\/option>/);
+    expect(html).toMatch(/<option value="usdt"[^>]*>USDT \(TON\)<\/option>/);
     expect(visible(html)).toContain("НАЙДЕНО ПЛАТЕЖЕЙ: 0 · СТАТУС: На проверке");
     expect(html).toContain("Платежей с такими фильтрами нет. Смените статус на «Все статусы» или сбросьте поиск.");
     // фильтры дефолтные — кнопки сброса нет
@@ -651,7 +655,7 @@ describe("AdminSettings: форма тарифа", () => {
     const html = render(AdminSettings, [poll(settings())]);
     const text = visible(html);
     expect(text).toContain("ЗНАЧЕНИЯ ПО УМОЛЧАНИЮ · ЕЩЁ НЕ МЕНЯЛИСЬ");
-    expect(text).toContain("Сейчас действует: 600 ⭐ или 4 500 ₸ за 30 дн.");
+    expect(text).toContain("Сейчас действует: 600 ⭐ , 4 500 ₸ или 10 USDT за 30 дн.");
     expect(text).toContain("Напоминание: за 3 дн.");
     expect(html).toContain('id="admin-stars-amount"');
     expect(html).toMatch(/id="admin-stars-amount"[^>]*value="600"/);
@@ -660,6 +664,10 @@ describe("AdminSettings: форма тарифа", () => {
     expect(html).toMatch(/id="admin-reminder-days"[^>]*value="3"/);
     expect(html).toMatch(/id="admin-kaspi-recipient"[^>]*value="SWEEP \(24\)"/);
     expect(html).toMatch(/id="admin-kaspi-phone"[^>]*value=""/);
+    expect(html).toMatch(/id="admin-usdt-amount"[^>]*value="10"/);
+    expect(html).toMatch(/id="admin-usdt-address"[^>]*value="UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5"/);
+    expect(text).toContain("От 1 до 100 000 USDT, не более 2 знаков после запятой. Сейчас: 10 USDT.");
+    expect(text).toContain("TON-АДРЕС ПОЛУЧАТЕЛЯ USDT");
     expect(html).toContain("СОХРАНИТЬ ТАРИФ");
     expect(html).toMatch(/<button[^>]*disabled=""[^>]*>[^<]*СБРОСИТЬ ИЗМЕНЕНИЯ|disabled=""[^>]*>.*?СБРОСИТЬ ИЗМЕНЕНИЯ/s);
     expect(text).not.toContain("ЕСТЬ НЕСОХРАНЁННЫЕ ПРАВКИ");
@@ -683,7 +691,9 @@ describe("AdminSettings: форма тарифа", () => {
             reminderDaysBefore: 0,
             kaspiRecipient: "Иван Петров",
             kaspiPhone: "+7 700 000 00 00",
-            kaspiDetails: "Строка 1\nСтрока 2"
+            kaspiDetails: "Строка 1\nСтрока 2",
+            usdtAmount: 12.5,
+            usdtAddress: "UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p"
           },
           NOW - DAY
         )
@@ -692,12 +702,14 @@ describe("AdminSettings: форма тарифа", () => {
     const text = visible(html);
     expect(text).toContain("ПОСЛЕДНЕЕ ИЗМЕНЕНИЕ: ");
     expect(text).not.toContain("ЗНАЧЕНИЯ ПО УМОЛЧАНИЮ");
-    expect(text).toContain("Сейчас действует: 700 ⭐ или 5 000 ₸ за 45 дн.");
+    expect(text).toContain("Сейчас действует: 700 ⭐ , 5 000 ₸ или 12.5 USDT за 45 дн.");
     expect(text).toContain("Напоминание: не отправляется");
     expect(html).toMatch(/id="admin-stars-amount"[^>]*value="700"/);
     expect(html).toMatch(/id="admin-kaspi-amount"[^>]*value="5000"/);
     expect(html).toMatch(/id="admin-kaspi-phone"[^>]*value="\+7 700 000 00 00"/);
     expect(html).toMatch(/<textarea[^>]*id="admin-kaspi-details"[^>]*>Строка 1\nСтрока 2<\/textarea>/);
+    expect(html).toMatch(/id="admin-usdt-amount"[^>]*value="12\.5"/);
+    expect(html).toMatch(/id="admin-usdt-address"[^>]*value="UQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_p0p"/);
   });
 
   it("при ошибке обновления оставляет форму и показывает предупреждение", () => {
@@ -713,8 +725,11 @@ describe("shared: платежи, статусы и пагинация", () => {
     expect(formatPaymentAmount(600, "XTR")).toBe("600 ⭐");
     expect(formatPaymentAmount(4500, "KZT").replace(/\u00a0/g, " ")).toBe("4 500 ₸");
     expect(formatPaymentAmount(1234567, "KZT").replace(/\u00a0/g, " ")).toBe("1 234 567 ₸");
+    expect(formatPaymentAmount(10, "USDT")).toBe("10 USDT");
+    expect(formatPaymentAmount(10.01, "USDT")).toBe("10.01 USDT");
     expect(paymentProviderLabel("stars")).toBe("Telegram Stars");
     expect(paymentProviderLabel("kaspi")).toBe("Kaspi");
+    expect(paymentProviderLabel("usdt")).toBe("USDT (TON)");
     expect(paymentProviderLabel("admin")).toBe("Ручная выдача");
     expect(paymentProviderLabel("other")).toBe("other");
   });

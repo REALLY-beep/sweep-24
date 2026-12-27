@@ -35,6 +35,7 @@ import {
   runSubscriptionMaintenance,
   type DueSubscriptionReminder
 } from "./services/subscriptions";
+import { pollPendingUsdtPayments } from "./services/payments";
 import type { TariffSettings } from "../shared/subscription";
 import {
   QUERY_CREATE_SCAN_MAX_PAGES,
@@ -79,6 +80,12 @@ export interface StartRadarOptions {
   syncFetchImpl?: typeof fetch;
   /** Сетевой стек для проверки публичной страницы чека Kaspi; по умолчанию opts.fetchImpl или fetch Node.js. */
   kaspiFetchImpl?: typeof fetch;
+  /** Сетевой стек для проверки переводов USDT в сети TON (в тестах — подмена). */
+  usdtFetchImpl?: typeof fetch;
+  /** Необязательный ключ TON API (Bearer); по умолчанию из TONAPI_API_KEY. */
+  usdtApiKey?: string;
+  /** Интервал фоновой проверки USDT, мс; по умолчанию 10 000 (малые значения — для тестов). */
+  usdtPollMs?: number;
   /** Интервал обслуживания подписок (напоминания, лимиты), мс; по умолчанию 60 000. */
   subscriptionMaintenanceMs?: number;
   /** Папка с .env и data/ по умолчанию (для настольного приложения — userData) */
@@ -368,6 +375,120 @@ export function createOlxLoop(
 }
 
 const SUBSCRIPTION_MAINTENANCE_INTERVAL_MS = 60_000;
+const USDT_POLL_DEFAULT_MS = 10_000;
+
+interface UsdtWatcherHandle {
+  start: () => void;
+  wake: () => void;
+  stop: () => void;
+  whenIdle: () => Promise<void>;
+}
+
+/**
+ * Фоновый опрос USDT (TON): без pending-счетов не ходит в сеть, после активации
+ * вызывает onActivated (runtime будит циклы, диспетчер и синхронизацию).
+ * stop() отменяет запрос, whenIdle() ждёт завершения до закрытия базы.
+ */
+function createUsdtWatcher(
+  db: Db,
+  opts: {
+    pollMs: number;
+    fetchImpl?: typeof fetch;
+    apiKey?: string;
+    log: (message: string) => void;
+    onActivated: () => void;
+  }
+): UsdtWatcherHandle {
+  const pollMs = Math.max(10, Math.round(opts.pollMs));
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let inFlight: Promise<void> | null = null;
+  let abort: AbortController | null = null;
+  let wakeRequested = false;
+  let lastError: string | null = null;
+
+  const schedule = (delay: number): void => {
+    if (stopped) return;
+    timer = setTimeout(run, delay);
+    timer.unref?.();
+  };
+
+  const run = (): void => {
+    if (stopped || inFlight) return;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    const controller = new AbortController();
+    abort = controller;
+    const task = (async () => {
+      try {
+        const activated = await pollPendingUsdtPayments(db, {
+          fetchImpl: opts.fetchImpl,
+          apiKey: opts.apiKey,
+          signal: controller.signal
+        });
+        if (stopped) return;
+        if (lastError) {
+          lastError = null;
+          opts.log("[sweep] USDT: связь с TON API восстановлена");
+        }
+        if (activated.length > 0) {
+          opts.log(`[sweep] USDT: получена оплата, активирована подписка (платежей: ${activated.length})`);
+          try {
+            opts.onActivated();
+          } catch {
+            // хук пробуждения не должен ломать цикл опроса
+          }
+        }
+      } catch (err) {
+        if (stopped || controller.signal.aborted) return;
+        const message = err instanceof Error ? err.message : String(err);
+        if (message !== lastError) {
+          lastError = message;
+          opts.log(`[sweep] USDT: не удалось проверить оплату: ${message}`);
+        }
+      }
+    })().finally(() => {
+      if (abort === controller) abort = null;
+      if (inFlight === task) inFlight = null;
+      if (stopped) return;
+      if (wakeRequested) {
+        wakeRequested = false;
+        schedule(0);
+      } else {
+        schedule(pollMs);
+      }
+    });
+    inFlight = task;
+  };
+
+  return {
+    start: () => {
+      if (!stopped && !inFlight && !timer) run();
+    },
+    wake: () => {
+      if (stopped) return;
+      wakeRequested = true;
+      if (inFlight) return;
+      wakeRequested = false;
+      run();
+    },
+    stop: () => {
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      abort?.abort();
+    },
+    whenIdle: async () => {
+      const task = inFlight;
+      if (!task) return;
+      await task.catch(() => undefined);
+    }
+  };
+}
 
 function formatKztAmount(value: number): string {
   return String(Math.trunc(value)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
@@ -476,10 +597,23 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
   // Chromium net.fetch из opts.fetchImpl), а без него — обычным fetch Node.js.
   const kaspiFetchImpl: typeof fetch =
     opts.kaspiFetchImpl ?? (opts.fetchImpl as unknown as typeof fetch | undefined) ?? fetch;
+  const usdtApiKey = opts.usdtApiKey ?? process.env.TONAPI_API_KEY;
+  const rawUsdtPoll = Number(process.env.USDT_POLL_MS ?? "10000");
+  const usdtPollMs = Math.max(
+    10,
+    Math.trunc(
+      Number.isFinite(opts.usdtPollMs) && (opts.usdtPollMs ?? 0) > 0
+        ? opts.usdtPollMs!
+        : Number.isFinite(rawUsdtPoll) && rawUsdtPoll > 0
+          ? rawUsdtPoll
+          : USDT_POLL_DEFAULT_MS
+    )
+  );
 
   let bot: ReturnType<typeof createTelegramBot> | undefined;
   let notifications: NotificationDispatcher | null = null;
   let syncScheduler: SyncSchedulerHandle | null = null;
+  let usdtWatcher: UsdtWatcherHandle | null = null;
   let wakeLoops: (() => void) | null = null;
   let generation = 0;
   const onFastModeChanged = () => {
@@ -492,6 +626,7 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     wakeLoops?.();
     notifications?.wake();
     syncScheduler?.wake();
+    usdtWatcher?.wake();
   };
   const restartBot = async () => {
     const current = ++generation;
@@ -504,7 +639,10 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
       secretCipher: opts.secretCipher,
       fetchImpl: opts.telegramFetchImpl,
       kaspiFetchImpl,
-      onFastModeChanged
+      usdtFetchImpl: opts.usdtFetchImpl,
+      usdtApiKey,
+      onFastModeChanged,
+      onSubscriptionChanged
     });
     bot.start();
   };
@@ -513,6 +651,8 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     telegramFetchImpl: opts.telegramFetchImpl,
     syncFetchImpl: opts.syncFetchImpl,
     kaspiFetchImpl,
+    usdtFetchImpl: opts.usdtFetchImpl,
+    usdtApiKey,
     onTelegramConfigChanged: restartBot,
     onFastModeChanged,
     onSubscriptionChanged,
@@ -799,7 +939,10 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     bot?.stop();
     notifications?.stop();
     syncScheduler?.stop();
+    usdtWatcher?.stop();
     await stopSubscriptionMaintenance();
+    await usdtWatcher?.whenIdle();
+    usdtWatcher = null;
     await bot?.whenIdle();
     await notifications?.whenIdle();
     await syncScheduler?.whenIdle();
@@ -854,6 +997,19 @@ export async function startRadar(opts: StartRadarOptions = {}): Promise<RadarIns
     log
   });
   syncScheduler.start();
+  // Фоновая проверка USDT (TON): без pending-счетов в TON API не ходит.
+  usdtWatcher = createUsdtWatcher(db, {
+    pollMs: usdtPollMs,
+    fetchImpl: opts.usdtFetchImpl,
+    apiKey: usdtApiKey,
+    log,
+    onActivated: () => {
+      wakeLoops?.();
+      notifications?.wake();
+      syncScheduler?.wake();
+    }
+  });
+  usdtWatcher.start();
   startSubscriptionMaintenance();
   log(`[sweep] ядро запущено: ${url}${hasDist ? "" : " (сборка веба не найдена)"}`);
 

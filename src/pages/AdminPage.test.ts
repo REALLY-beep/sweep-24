@@ -60,7 +60,7 @@ function info(overrides: Partial<SubscriptionInfoDTO> = {}): SubscriptionInfoDTO
     expiresAt: null,
     remainingMs: 0,
     daysLeft: 0,
-    price: { stars: 600, kzt: 4500, durationDays: 30 },
+    price: { stars: 600, kzt: 4500, usdt: 10, durationDays: 30 },
     tariff: { ...DEFAULT_TARIFF_SETTINGS },
     limits: { maxActiveWatchlists: 1, activeWatchlists: 1, totalWatchlists: 3 },
     features: {
@@ -71,6 +71,7 @@ function info(overrides: Partial<SubscriptionInfoDTO> = {}): SubscriptionInfoDTO
       fastMode: false
     },
     isAdmin: false,
+    usdtInvoice: null,
     ...overrides
   };
 }
@@ -88,9 +89,11 @@ function stats(overrides: Partial<AdminStatsDTO> = {}): AdminStatsDTO {
     rejectedPayments: 1,
     starsPayments: 3,
     kaspiPayments: 2,
+    usdtPayments: 1,
     adminPayments: 0,
     revenueStars: 1800,
     revenueKzt: 9000,
+    revenueUsdt: 10.01,
     conversionPct: 25,
     paidConversionPct: 16.7,
     watchlistsActive: 7,

@@ -42,7 +42,7 @@ import {
 import { DEFAULT_PROFILE_ID, getUserProfile, isTelegramUserId, resolveUserId } from "./profiles";
 
 const VALID_PAYMENT_STATUSES: readonly PaymentStatus[] = ["pending", "approved", "rejected", "cancelled"];
-const VALID_PROVIDERS: readonly PaymentProvider[] = ["stars", "kaspi", "admin"];
+const VALID_PROVIDERS: readonly PaymentProvider[] = ["stars", "kaspi", "usdt", "admin"];
 
 export interface AdminAuditRow {
   id: number;
@@ -389,7 +389,7 @@ export function getAdminStats(db: Db, now: number = Date.now()): AdminStatsDTO {
       .map((row) => row.user_id)
   );
   const paidScopes = new Set(
-    (db.prepare("SELECT DISTINCT user_id FROM payments WHERE status = 'approved' AND provider IN ('stars', 'kaspi')").all() as unknown as { user_id: string }[])
+    (db.prepare("SELECT DISTINCT user_id FROM payments WHERE status = 'approved' AND provider IN ('stars', 'kaspi', 'usdt')").all() as unknown as { user_id: string }[])
       .map((row) => row.user_id)
   );
   let converted = 0;
@@ -415,9 +415,11 @@ export function getAdminStats(db: Db, now: number = Date.now()): AdminStatsDTO {
     rejectedPayments,
     starsPayments: approvedBy("stars"),
     kaspiPayments: approvedBy("kaspi"),
+    usdtPayments: approvedBy("usdt"),
     adminPayments: approvedBy("admin"),
     revenueStars: revenue("stars"),
     revenueKzt: revenue("kaspi"),
+    revenueUsdt: revenue("usdt"),
     conversionPct: pct(converted),
     paidConversionPct: pct(paidConverted),
     watchlistsActive,

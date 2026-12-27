@@ -5,12 +5,13 @@
  * Источник истины по умолчанию — значения ниже; администратор меняет тариф
  * через `/admin`, сервер хранит изменения в `meta`.
  */
+import { normalizeTonAddress } from "./tonAddress";
 
 export type SubscriptionPlan = "free" | "paid";
-export type PaymentProvider = "stars" | "kaspi" | "admin";
+export type PaymentProvider = "stars" | "kaspi" | "usdt" | "admin";
 export type PaymentStatus = "pending" | "approved" | "rejected" | "cancelled";
 export type ReceiptKind = "text" | "url" | "qr" | "photo" | "document" | "manual";
-export type PaymentCurrency = "XTR" | "KZT";
+export type PaymentCurrency = "XTR" | "KZT" | "USDT";
 
 export const DAY_MS = 24 * 3600 * 1000;
 export const SUBSCRIPTION_TARIFF_META_KEY = "subscription.tariff";
@@ -24,6 +25,9 @@ export const SUBSCRIPTION_LIMITS = {
   starsAmountMax: 1_000_000,
   kaspiAmountMin: 100,
   kaspiAmountMax: 100_000_000,
+  usdtAmountMin: 1,
+  usdtAmountMax: 100_000,
+  usdtAmountDecimals: 2,
   durationDaysMin: 1,
   durationDaysMax: 3650,
   reminderDaysBeforeMin: 0,
@@ -51,11 +55,16 @@ export interface TariffSettings {
   kaspiPhone: string;
   /** Дополнительные реквизиты/инструкция для Kaspi. */
   kaspiDetails: string;
+  /** Цена подписки в USDT (сеть TON), до 2 знаков после запятой. */
+  usdtAmount: number;
+  /** TON-адрес получателя USDT; хранится в нормализованном виде `UQ...`. */
+  usdtAddress: string;
 }
 
 /**
  * Значения по умолчанию. Цены и длительность утверждены для 1.0.0;
  * реквизиты Kaspi — нейтральная заготовка, владелец меняет их в `/admin`.
+ * USDT по умолчанию — 10 USDT за период на кошелёк TON из задания.
  */
 export const DEFAULT_TARIFF_SETTINGS: Readonly<TariffSettings> = Object.freeze({
   starsAmount: 600,
@@ -64,7 +73,9 @@ export const DEFAULT_TARIFF_SETTINGS: Readonly<TariffSettings> = Object.freeze({
   reminderDaysBefore: 3,
   kaspiRecipient: "SWEEP (24)",
   kaspiPhone: "",
-  kaspiDetails: "Перевод Kaspi на номер получателя. В комментарии укажите ваш Telegram ID."
+  kaspiDetails: "Перевод Kaspi на номер получателя. В комментарии укажите ваш Telegram ID.",
+  usdtAmount: 10,
+  usdtAddress: "UQAWhTjb_BVHPABBRAs0m5vyDv3nZgZxvG_zsJeRP2gHqqr5"
 });
 
 export const TARIFF_FIELDS: readonly (keyof TariffSettings)[] = [
@@ -74,7 +85,9 @@ export const TARIFF_FIELDS: readonly (keyof TariffSettings)[] = [
   "reminderDaysBefore",
   "kaspiRecipient",
   "kaspiPhone",
-  "kaspiDetails"
+  "kaspiDetails",
+  "usdtAmount",
+  "usdtAddress"
 ];
 
 /** Копия дефолтов тарифа. */
@@ -165,6 +178,32 @@ function checkTariffField(field: keyof TariffSettings, value: unknown): FieldChe
       }
       return { ok: true, value: clean };
     }
+    case "usdtAmount": {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        return { ok: false, error: "Цена в USDT должно быть числом" };
+      }
+      const factor = 10 ** SUBSCRIPTION_LIMITS.usdtAmountDecimals;
+      const scaled = value * factor;
+      if (Math.abs(scaled - Math.round(scaled)) > 1e-6) {
+        return {
+          ok: false,
+          error: `Цена в USDT должна иметь не более ${SUBSCRIPTION_LIMITS.usdtAmountDecimals} знаков после запятой`
+        };
+      }
+      if (value < SUBSCRIPTION_LIMITS.usdtAmountMin || value > SUBSCRIPTION_LIMITS.usdtAmountMax) {
+        return {
+          ok: false,
+          error: `Цена в USDT должно быть в диапазоне ${SUBSCRIPTION_LIMITS.usdtAmountMin}..${SUBSCRIPTION_LIMITS.usdtAmountMax}`
+        };
+      }
+      return { ok: true, value: Math.round(scaled) / factor };
+    }
+    case "usdtAddress": {
+      if (typeof value !== "string") return { ok: false, error: "Адрес USDT должен быть строкой" };
+      const normalized = normalizeTonAddress(value);
+      if (!normalized) return { ok: false, error: "Некорректный TON-адрес получателя USDT" };
+      return { ok: true, value: normalized };
+    }
   }
 }
 
@@ -233,15 +272,46 @@ export interface SubscriptionStateDTO {
   remainingMs: number;
   daysLeft: number;
   /** Актуальные цены и длительность периода для витрины оплаты. */
-  price: { stars: number; kzt: number; durationDays: number };
+  price: { stars: number; kzt: number; usdt: number; durationDays: number };
   tariff: TariffSettings;
   limits: SubscriptionLimitsDTO;
   features: SubscriptionFeaturesDTO;
 }
 
-/** Ответ `GET /api/subscription`: состояние профиля и признак входа владельца. */
+/** Счёт на оплату USDT в сети TON (точная сумма с уникальным комментарием). */
+export interface UsdtInvoiceDTO {
+  paymentId: number;
+  amount: number;
+  currency: "USDT";
+  days: number;
+  address: string;
+  memo: string;
+  createdAt: number;
+}
+
+/** Ответ `POST /api/subscription/usdt`: создан новый или переиспользован pending-счёт. */
+export interface UsdtInvoiceCreateResponseDTO {
+  ok: true;
+  reused: boolean;
+  invoice: UsdtInvoiceDTO;
+}
+
+export type UsdtCheckStatus = "paid" | "pending" | "not_found";
+
+/** Ответ `POST /api/subscription/usdt/check`: результат проверки перевода в сети TON. */
+export interface UsdtCheckResponseDTO {
+  ok: true;
+  status: UsdtCheckStatus;
+  message: string;
+  payment: PaymentDTO | null;
+  invoice: UsdtInvoiceDTO | null;
+  expiresAt: number | null;
+}
+
+/** Ответ `GET /api/subscription`: состояние профиля, признак владельца и активный счёт USDT. */
 export interface SubscriptionInfoDTO extends SubscriptionStateDTO {
   isAdmin: boolean;
+  usdtInvoice: UsdtInvoiceDTO | null;
 }
 
 export interface PaymentDTO {
@@ -357,12 +427,14 @@ export interface AdminStatsDTO {
   rejectedPayments: number;
   starsPayments: number;
   kaspiPayments: number;
+  usdtPayments: number;
   adminPayments: number;
   revenueStars: number;
   revenueKzt: number;
+  revenueUsdt: number;
   /** Доля зарегистрированных, у кого есть активная подписка или когда-либо был одобренный платёж. */
   conversionPct: number;
-  /** Доля зарегистрированных, кто хотя бы раз оплатил Stars/Kaspi (без ручных выдач). */
+  /** Доля зарегистрированных, кто хотя бы раз оплатил Stars/Kaspi/USDT (без ручных выдач). */
   paidConversionPct: number;
   watchlistsActive: number;
   watchlistsTotal: number;
@@ -389,8 +461,15 @@ export const SUBSCRIPTION_STATUS_LABELS: Record<PaymentStatus, string> = {
 export const PAYMENT_PROVIDER_LABELS: Record<PaymentProvider, string> = {
   stars: "Telegram Stars",
   kaspi: "Kaspi",
+  usdt: "USDT (TON)",
   admin: "Ручная выдача"
 };
+
+/** Форматирует сумму USDT с подписью валюты и без лишних нулей (до 2 знаков). */
+export function formatUsdtAmount(amount: number): string {
+  const safe = Number.isFinite(amount) ? Math.round(amount * 100) / 100 : 0;
+  return `${safe} USDT`;
+}
 
 /** Человекочитаемые подписи риск-флагов Kaspi для админ-панели. */
 export const RISK_FLAG_LABELS: Record<string, string> = {

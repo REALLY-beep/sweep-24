@@ -4,6 +4,8 @@ import type { FastifyInstance, InjectOptions } from "fastify";
 import { buildApp } from "../app";
 import { openDb, setMeta } from "../db";
 import { TELEGRAM_META } from "../../shared/telegram";
+import { DAY_MS, DEFAULT_TARIFF_SETTINGS } from "../../shared/subscription";
+import { USDT_TON_MASTER_ADDRESS, encodeTonFriendlyAddress } from "../../shared/tonAddress";
 import type { SecretCipher } from "../services/telegramConnection";
 import {
   activateSubscription,
@@ -58,7 +60,15 @@ afterEach(async () => {
   }
 });
 
-async function makeSecureApp(opts: { paidOwner?: boolean; kaspiFetchImpl?: typeof fetch } = {}) {
+async function makeSecureApp(
+  opts: {
+    paidOwner?: boolean;
+    kaspiFetchImpl?: typeof fetch;
+    usdtFetchImpl?: typeof fetch;
+    usdtApiKey?: string;
+    onSubscriptionChanged?: () => void | Promise<void>;
+  } = {}
+) {
   const db = openDb(":memory:");
   setMeta(db, TELEGRAM_META.provider, "personal");
   setMeta(db, TELEGRAM_META.token, CIPHER_FIXTURE);
@@ -72,7 +82,10 @@ async function makeSecureApp(opts: { paidOwner?: boolean; kaspiFetchImpl?: typeo
     version: "1.0.0",
     secretCipher: cipher,
     now: () => NOW,
-    kaspiFetchImpl: opts.kaspiFetchImpl
+    kaspiFetchImpl: opts.kaspiFetchImpl,
+    usdtFetchImpl: opts.usdtFetchImpl,
+    usdtApiKey: opts.usdtApiKey,
+    onSubscriptionChanged: opts.onSubscriptionChanged
   });
   await app.ready();
   cleanups.push(async () => {
@@ -517,5 +530,296 @@ describe("Маршруты подписки: отправка Kaspi-чека", (
       banned: true
     });
     expect((db.prepare("SELECT COUNT(*) AS n FROM payments").get() as { n: number }).n).toBe(0);
+  });
+});
+
+describe("Маршруты подписки: USDT (TON)", () => {
+  const WALLET = DEFAULT_TARIFF_SETTINGS.usdtAddress;
+  const SENDER = encodeTonFriendlyAddress("0:" + "5".repeat(64)) as string;
+  const TX_HASH = "b".repeat(64);
+
+  function tonEvent(
+    invoice: { paymentId: number; amount: number; memo: string },
+    eventId = "route-evt-1"
+  ) {
+    return {
+      event_id: eventId,
+      timestamp: Math.floor(NOW / 1000),
+      actions: [
+        {
+          type: "JettonTransfer",
+          status: "ok",
+          JettonTransfer: {
+            sender: { address: SENDER },
+            recipient: { address: WALLET },
+            amount: String(Math.round(invoice.amount * 1_000_000)),
+            jetton: { address: USDT_TON_MASTER_ADDRESS, decimals: "6", symbol: "USDT" },
+            comment: invoice.memo
+          }
+        }
+      ],
+      base_transactions: [{ hash: TX_HASH, lt: "42" }]
+    };
+  }
+
+  function jsonResponse(payload: unknown, status = 200): Response {
+    return new Response(JSON.stringify(payload), { status, headers: { "content-type": "application/json" } });
+  }
+
+  it("POST /api/subscription/usdt: авторизация, строгое тело, создание/переиспользование/rotate, 403 и usdtInvoice в GET", async () => {
+    const changed = vi.fn();
+    const { app, db } = await makeSecureApp({ onSubscriptionChanged: changed });
+    const friend = withInitData(REMOTE, 202);
+
+    // Удалённый доступ без подписи запрещён.
+    const anon = await api(app, { ...REMOTE, method: "POST", url: "/api/subscription/usdt", payload: {} });
+    expect(anon.statusCode).toBe(401);
+    expect(changed).not.toHaveBeenCalled();
+
+    const invalid: { raw?: string; body?: unknown; error: string }[] = [
+      { body: [], error: "Тело запроса должно быть JSON-объектом" },
+      { raw: "null", error: "Тело запроса должно быть JSON-объектом" },
+      { raw: "\"usdt\"", error: "Тело запроса должно быть JSON-объектом" },
+      { body: { rotate: "yes" }, error: "Поле rotate должно быть boolean" },
+      { body: { rotate: 1 }, error: "Поле rotate должно быть boolean" },
+      { body: { extra: 1 }, error: "Неподдерживаемое поле: extra" },
+      { body: { rotate: false, extra: 1 }, error: "Неподдерживаемое поле: extra" }
+    ];
+    for (const item of invalid) {
+      const res = await api(app, {
+        ...friend,
+        method: "POST",
+        url: "/api/subscription/usdt",
+        ...(item.raw !== undefined
+          ? { headers: { ...friend.headers, "content-type": "application/json" }, payload: item.raw }
+          : { payload: item.body as object })
+      });
+      expect(res.statusCode, JSON.stringify(item.body ?? item.raw)).toBe(400);
+      expect(res.json(), JSON.stringify(item.body ?? item.raw)).toEqual({ error: item.error });
+    }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM payments").get()).toEqual({ n: 0 });
+    expect(changed).not.toHaveBeenCalled();
+
+    // Пустое тело без Content-Type — допустимо: создаётся счёт 10.01 USDT.
+    const created = await api(app, { ...friend, method: "POST", url: "/api/subscription/usdt" });
+    expect(created.statusCode).toBe(200);
+    const createdBody = created.json() as {
+      ok: boolean;
+      reused: boolean;
+      invoice: { paymentId: number; amount: number; currency: string; days: number; address: string; memo: string; createdAt: number };
+    };
+    expect(createdBody).toMatchObject({
+      ok: true,
+      reused: false,
+      invoice: {
+        amount: 10.01,
+        currency: "USDT",
+        days: 30,
+        address: WALLET,
+        createdAt: NOW
+      }
+    });
+    expect(createdBody.invoice.paymentId).toBeGreaterThan(0);
+    expect(createdBody.invoice.memo).toMatch(/^sw24-usdt-[0-9a-f]{16}$/);
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    // GET /api/subscription отдаёт активный счёт и цену USDT.
+    const info = await api(app, { ...friend, method: "GET", url: "/api/subscription" });
+    expect(info.statusCode).toBe(200);
+    expect(info.json()).toMatchObject({
+      usdtInvoice: createdBody.invoice,
+      price: { stars: 600, kzt: 4500, usdt: 10, durationDays: 30 }
+    });
+
+    // Повторный POST {} переиспользует счёт и не будит runtime.
+    const reused = await api(app, { ...friend, method: "POST", url: "/api/subscription/usdt", payload: {} });
+    expect(reused.statusCode).toBe(200);
+    expect(reused.json()).toEqual({ ok: true, reused: true, invoice: createdBody.invoice });
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    // rotate=true отменяет прежний счёт и создаёт новый с другим memo.
+    const rotated = await api(app, {
+      ...friend,
+      method: "POST",
+      url: "/api/subscription/usdt",
+      payload: { rotate: true }
+    });
+    expect(rotated.statusCode).toBe(200);
+    const rotatedBody = rotated.json() as typeof createdBody;
+    expect(rotatedBody.ok).toBe(true);
+    expect(rotatedBody.reused).toBe(false);
+    expect(rotatedBody.invoice.paymentId).not.toBe(createdBody.invoice.paymentId);
+    expect(rotatedBody.invoice.memo).not.toBe(createdBody.invoice.memo);
+    expect(rotatedBody.invoice.amount).toBe(10.01);
+    expect(changed).toHaveBeenCalledTimes(2);
+    const oldRow = db
+      .prepare("SELECT status, note FROM payments WHERE id = ?")
+      .get(createdBody.invoice.paymentId) as { status: string; note: string };
+    expect(oldRow).toEqual({ status: "cancelled", note: "Заменён новым счётом USDT" });
+    expect((await api(app, { ...friend, method: "GET", url: "/api/subscription" })).json()).toMatchObject({
+      usdtInvoice: rotatedBody.invoice
+    });
+
+    // Забаненный профиль получает 403 и не создаёт счёт.
+    banUser(db, "707", { reason: "Спам", now: NOW });
+    const banned = await api(app, {
+      ...withInitData(REMOTE, 707),
+      method: "POST",
+      url: "/api/subscription/usdt",
+      payload: {}
+    });
+    expect(banned.statusCode).toBe(403);
+    expect(banned.json()).toEqual({ error: "Отправка платежей ограничена: пользователь заблокирован" });
+    expect(changed).toHaveBeenCalledTimes(2);
+  });
+
+  it("POST /api/subscription/usdt/check: строгое тело, pending/paid/not_found, 502 при сбое TON API и хук активации", async () => {
+    const fetchMock = vi.fn();
+    const changed = vi.fn();
+    const { app, db } = await makeSecureApp({
+      usdtFetchImpl: fetchMock as unknown as typeof fetch,
+      usdtApiKey: "route-ton-key",
+      onSubscriptionChanged: changed
+    });
+    const friend = withInitData(REMOTE, 202);
+    const check = (body?: unknown, extra: Partial<InjectOptions> = {}) =>
+      api(app, {
+        ...friend,
+        method: "POST",
+        url: "/api/subscription/usdt/check",
+        ...(body !== undefined ? { payload: body as object } : {}),
+        ...extra
+      });
+
+    const anon = await api(app, { ...REMOTE, method: "POST", url: "/api/subscription/usdt/check", payload: {} });
+    expect(anon.statusCode).toBe(401);
+
+    const invalid: { raw?: string; body?: unknown; error: string }[] = [
+      { body: [], error: "Тело запроса должно быть JSON-объектом" },
+      { raw: "null", error: "Тело запроса должно быть JSON-объектом" },
+      { raw: "202", error: "Тело запроса должно быть JSON-объектом" },
+      { body: { paymentId: 0 }, error: "Поле paymentId должно быть положительным целым числом" },
+      { body: { paymentId: -5 }, error: "Поле paymentId должно быть положительным целым числом" },
+      { body: { paymentId: 1.5 }, error: "Поле paymentId должно быть положительным целым числом" },
+      { body: { paymentId: "1" }, error: "Поле paymentId должно быть положительным целым числом" },
+      { body: { paymentId: Number.MAX_SAFE_INTEGER + 2 }, error: "Поле paymentId должно быть положительным целым числом" },
+      { body: { extra: true }, error: "Неподдерживаемое поле: extra" }
+    ];
+    for (const item of invalid) {
+      const rawCase = item.raw !== undefined;
+      const res = await check(undefined, rawCase
+        ? { headers: { ...friend.headers, "content-type": "application/json" }, payload: item.raw }
+        : { payload: item.body as object });
+      expect(res.statusCode, JSON.stringify(item.body ?? item.raw)).toBe(400);
+      expect(res.json(), JSON.stringify(item.body ?? item.raw)).toEqual({ error: item.error });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(changed).not.toHaveBeenCalled();
+
+    // Без счёта: not_found без обращения к сети.
+    const empty = await check();
+    expect(empty.statusCode).toBe(200);
+    expect(empty.json()).toEqual({
+      ok: true,
+      status: "not_found",
+      message: "Активного счёта USDT нет — создайте новый счёт.",
+      payment: null,
+      invoice: null,
+      expiresAt: null
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Создаём счёт (хук #1).
+    const created = await api(app, { ...friend, method: "POST", url: "/api/subscription/usdt", payload: {} });
+    expect(created.statusCode).toBe(200);
+    const invoice = (created.json() as { invoice: { paymentId: number; amount: number; memo: string; createdAt: number } }).invoice;
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    // Перевод ещё не пришёл → pending.
+    fetchMock.mockResolvedValueOnce(jsonResponse({ events: [] }));
+    const pending = await check({});
+    expect(pending.statusCode).toBe(200);
+    expect(pending.json()).toMatchObject({
+      ok: true,
+      status: "pending",
+      payment: { id: invoice.paymentId, provider: "usdt", status: "pending", amount: 10.01, currency: "USDT" },
+      invoice,
+      expiresAt: null
+    });
+    expect((pending.json() as { message: string }).message).toContain("Перевод USDT пока не найден");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [tonUrl, tonInit] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(tonUrl).toBe(`https://tonapi.io/v2/accounts/${encodeURIComponent(WALLET)}/events?limit=10`);
+    expect((tonInit.headers as Record<string, string>).Authorization).toBe("Bearer route-ton-key");
+    expect(changed).toHaveBeenCalledTimes(1);
+
+    // Сеть TON API недоступна → 502 с текстом ошибки, платёж и подписка не меняются.
+    fetchMock.mockRejectedValueOnce(new Error("network down"));
+    const failed = await check({ paymentId: invoice.paymentId });
+    expect(failed.statusCode).toBe(502);
+    expect(failed.json()).toEqual({ error: "Не удалось проверить оплату в сети TON: network down" });
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect((await api(app, { ...friend, method: "GET", url: "/api/subscription" })).json()).toMatchObject({
+      plan: "free",
+      active: false,
+      usdtInvoice: invoice
+    });
+
+    // Пришёл подходящий перевод → paid, подписка активирована, хук #2.
+    fetchMock.mockResolvedValueOnce(jsonResponse({ events: [tonEvent(invoice)] }));
+    const paid = await check({ paymentId: invoice.paymentId });
+    expect(paid.statusCode).toBe(200);
+    expect(paid.json()).toMatchObject({
+      ok: true,
+      status: "paid",
+      message: "✅ Оплата USDT получена — подписка продлена.",
+      payment: {
+        id: invoice.paymentId,
+        provider: "usdt",
+        status: "approved",
+        amount: 10.01,
+        currency: "USDT",
+        days: 30,
+        operationId: "route-evt-1",
+        receiptUrl: `https://tonviewer.com/transaction/${TX_HASH}`,
+        receiptKind: "url"
+      },
+      invoice,
+      expiresAt: NOW + 30 * DAY_MS
+    });
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    const info = await api(app, { ...friend, method: "GET", url: "/api/subscription" });
+    expect(info.json()).toMatchObject({
+      plan: "paid",
+      active: true,
+      expiresAt: NOW + 30 * DAY_MS,
+      usdtInvoice: null
+    });
+
+    // Повторная проверка уже оплаченного счёта не ходит в сеть; хук пробуждения допустимо вызывается снова.
+    const repeated = await check();
+    expect(repeated.statusCode).toBe(200);
+    expect(repeated.json()).toMatchObject({
+      status: "paid",
+      payment: { id: invoice.paymentId, status: "approved" },
+      expiresAt: NOW + 30 * DAY_MS
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(changed).toHaveBeenCalledTimes(3);
+
+    // Чужой/несуществующий paymentId — not_found без сети.
+    const foreign = await check({ paymentId: 999_999 });
+    expect(foreign.statusCode).toBe(200);
+    expect(foreign.json()).toMatchObject({
+      status: "not_found",
+      message: "Счёт USDT не найден.",
+      payment: null,
+      invoice: null,
+      expiresAt: NOW + 30 * DAY_MS
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM payments WHERE provider = 'usdt'").get()).toEqual({ n: 1 });
   });
 });

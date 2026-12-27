@@ -28,6 +28,8 @@ import type {
   KaspiSubmitResponseDTO,
   SubscriptionInfoDTO,
   TariffSettings,
+  UsdtCheckResponseDTO,
+  UsdtInvoiceCreateResponseDTO,
   UserPaymentsDTO
 } from "../../shared/subscription";
 import type {
@@ -292,6 +294,18 @@ export const api = {
     request<KaspiSubmitResponseDTO>("/subscription/kaspi", {
       method: "POST",
       body: JSON.stringify(input)
+    }),
+  /** Создаёт или переиспользует pending-счёт USDT (TON); rotate заменяет прежний счёт. */
+  createUsdtInvoice: (rotate = false) =>
+    request<UsdtInvoiceCreateResponseDTO>("/subscription/usdt", {
+      method: "POST",
+      body: JSON.stringify(rotate ? { rotate: true } : {})
+    }),
+  /** Проверяет перевод USDT в сети TON; при совпадении активирует подписку. */
+  checkUsdtPayment: (paymentId?: number) =>
+    request<UsdtCheckResponseDTO>("/subscription/usdt/check", {
+      method: "POST",
+      body: JSON.stringify(paymentId ? { paymentId } : {})
     }),
 
   /* ─────────── Админ-панель (/admin), только владелец бота ─────────── */
