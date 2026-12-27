@@ -5,6 +5,23 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.8] — 2026-12-27
+
+### Fixed
+
+- **Settings page layout:** the desktop app panel («Фоновая работа и автозапуск») is now rendered inside the first `.settings__col` under «Telegram и очередь» instead of after `.settings__grid` at full width. The left column no longer looks empty while the desktop panel sits below the whole grid: at 1920 px in the desktop app the columns are 1166 px and 1257 px high (1031 px and 1257 px in the web version, with the desktop note), and the panel is visible next to «Когда и как присылать», «Fast-режим» and «Перенос данных».
+- **Equal columns:** `.settings__grid` uses `repeat(2, minmax(0, 1fr))` instead of `0.92fr / 1.08fr`, so both columns have the same width and the panels align.
+- **Narrow screens:** at `max-width: 1200px` the grid becomes one column, `.settings__col { display: contents; }` and `.setpanel--desktop { order: 5; }` keep the order Telegram → «Когда и как присылать» → «Fast-режим» → «Перенос данных» → «Настольное приложение» (checked at 1200, 1024, 960, 768 and 390 px without horizontal overflow). Previously the grid collapsed only at 1020 px and the desktop panel still rendered after the grid.
+- **Duplicate section number:** «Перенос данных» is renumbered from «СЕКЦИЯ 04.3» to «СЕКЦИЯ 04.5»; «Настольное приложение» keeps 04.3 and «Fast-режим» keeps 04.4.
+
+### Changed
+
+- **Manual and docs:** `ManualView.tsx`, `README.md`, `README.ru.md`, `AGENTS.md`, `CONTRIBUTING.md`, `COMPARISON.md` and `COMPARISON.ru.md` describe the new settings layout. Version bumped to 1.0.8 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release artifacts are `SWEEP-24-Setup-1.0.8.exe` and `SWEEP-24-1.0.8-win32-x64.zip`.
+
+### Tests
+
+- 2 new offline tests in `src/pages/console/SettingsView.test.ts` (now 13): the desktop panel is inside the first `.settings__col` with Telegram and not in the second column, and section numbers are unique; the ≤1200 px media query sets one column, `display: contents` for columns and `order: 5` for the desktop panel. The suite is **882 tests in 68 files** (working tree with 3 foreign uncommitted tests reports 885).
+
 ## [1.0.7] — 2026-12-27
 
 ### Fixed

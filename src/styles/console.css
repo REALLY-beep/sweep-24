@@ -4172,7 +4172,7 @@
 }
 .settings__grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 16px;
   align-items: start;
 }
@@ -4421,6 +4421,18 @@
 
 /* ─────────── Адаптив пульта ─────────── */
 
+@media (max-width: 1200px) {
+  .settings__grid {
+    grid-template-columns: 1fr;
+  }
+  .settings__col {
+    display: contents;
+  }
+  .settings__grid > .settings__col > .setpanel--desktop {
+    order: 5;
+  }
+}
+
 @media (max-width: 1180px) {
   .topbar__theme .theme-toggle__name {
     display: none;
@@ -4458,7 +4470,6 @@
 
 @media (max-width: 1020px) {
   .watchlists__grid,
-  .settings__grid,
   .searches-head {
     grid-template-columns: 1fr;
   }

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -209,6 +210,31 @@ describe("SettingsView: порядок разделов и отсутствие 
     expect(html).not.toContain("@BotFather");
     expect(html).not.toContain("tg-token");
     expect(html).not.toContain("tg-mini-url");
+  });
+
+  it("держит панель настольного приложения в левой колонке под Telegram, а не под сеткой", () => {
+    const html = renderSettings(poll({ settings: SETTINGS, status: STATUS }), poll({ enabled: true }));
+    const cols = html.split('<div class="settings__col">');
+    expect(cols).toHaveLength(3);
+    expect(cols[1]).toContain('id="set-channel-title"');
+    expect(cols[1]).toContain('id="set-desktop-title"');
+    expect(cols[1]).not.toContain('id="set-rules-title"');
+    expect(cols[2]).toContain('id="set-rules-title"');
+    expect(cols[2]).toContain('id="set-fast-title"');
+    expect(cols[2]).toContain('id="set-transfer-title"');
+    expect(cols[2]).not.toContain('id="set-desktop-title"');
+    expect(html.match(/setpanel--desktop/g)).toHaveLength(1);
+    expect(html.match(/СЕКЦИЯ 04\.3/g)).toHaveLength(1);
+    expect(html).toContain("СЕКЦИЯ 04.3 / НАСТОЛЬНОЕ ПРИЛОЖЕНИЕ");
+    expect(html).toContain("СЕКЦИЯ 04.5 / ПЕРЕНОС ДАННЫХ");
+  });
+
+  it("на узких экранах сохраняет порядок Telegram → правила → Fast → перенос → настольное приложение", () => {
+    const css = readFileSync(new URL("../../styles/console.css", import.meta.url), "utf8");
+    const narrow = css.slice(css.indexOf("@media (max-width: 1200px)"), css.indexOf("@media (max-width: 1180px)"));
+    expect(narrow).toMatch(/\.settings__grid\s*\{[^}]*grid-template-columns:\s*1fr;/s);
+    expect(narrow).toMatch(/\.settings__col\s*\{[^}]*display:\s*contents;/s);
+    expect(narrow).toMatch(/\.setpanel--desktop\s*\{[^}]*order:\s*5;/s);
   });
 
   it("не показывает старый мастер токена, Mini App и ручную панель SyncConnect", () => {

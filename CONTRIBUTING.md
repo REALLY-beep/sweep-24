@@ -17,7 +17,7 @@ Requirements: Node.js 24+ (the project uses built-in `node:sqlite`), npm, Git. P
 ```bash
 npm ci
 npm run dev        # API + simulator on 127.0.0.1:8790 and Vite on http://localhost:5173
-npm test           # offline Vitest suite (880 tests in 68 files; report the totals from your run)
+npm test           # offline Vitest suite (882 tests in 68 files; report the totals from your run)
 npm run typecheck
 npm run build
 ```
@@ -42,7 +42,7 @@ The default mode is `demo`: it never contacts OLX.kz. If you test live mode manu
    - Telegram Stars and Kaspi payments, receipt parsing and anti-fraud checks → `server/services/payments.test.ts`, `server/services/kaspiReceipt.test.ts`;
    - USDT (TON) payments: wallet deep links and micro-unit conversion (`shared/usdtLinks.test.ts`), TON API request/parsing (`server/services/usdtTon.test.ts`), invoices/offsets/memo matching/activation/polling (`server/services/usdtPayments.test.ts`), runtime watcher and shutdown (`server/runtime.usdt.test.ts`), and the `payments` table migration (`server/db.test.ts`); TON API calls are always mocked via `usdtFetchImpl`/`fetch` with no live network;
    - subscription/admin HTTP routes and admin services/audit → `server/routes/subscriptionRoutes.test.ts`, `server/routes/adminRoutes.test.ts`, `server/services/admin.test.ts`;
-   - subscription panel (Stars-only checkout hero, status/progress, CTA `?start=stars`, steps, hidden legacy USDT/Kaspi rows and `usdtInvoice`, payment history), admin UI and tariff forms (including the reserved USDT price/address) → `src/components/SubscriptionPanel.test.ts`, `src/lib/adminForm.test.ts`, `src/pages/AdminPage.test.ts`, `src/pages/admin/AdminPanels.test.ts`, `src/pages/console/SettingsView.test.ts`; bot Stars-only screen, `/start stars`/`/start sub`, legacy callback redirects and legacy USDT/Kaspi flows with `legacyPayments: true` → `server/services/telegramBot.test.ts`;
+   - subscription panel (Stars-only checkout hero, status/progress, CTA `?start=stars`, steps, hidden legacy USDT/Kaspi rows and `usdtInvoice`, payment history), admin UI and tariff forms (including the reserved USDT price/address) → `src/components/SubscriptionPanel.test.ts`, `src/lib/adminForm.test.ts`, `src/pages/AdminPage.test.ts`, `src/pages/admin/AdminPanels.test.ts`, `src/pages/console/SettingsView.test.ts` (settings layout: the desktop panel under Telegram in the left column, unique section numbers, ≤1200 px single-column order); bot Stars-only screen, `/start stars`/`/start sub`, legacy callback redirects and legacy USDT/Kaspi flows with `legacyPayments: true` → `server/services/telegramBot.test.ts`;
    - notification settings, queue, dispatcher, price history and price-drop rules → `shared/notifications.test.ts`, `server/services/notifications.test.ts`, `server/services/priceHistory.test.ts`, `server/app.notifications.test.ts`, `server/runtime.notifications.test.ts`;
    - fast mode settings, API, bot switch and wake behavior → `server/services/fastMode.test.ts`, `server/app.fastMode.test.ts`, `server/services/telegramBot.test.ts`, plus query-watch/runtime/notification and SettingsView tests;
    - bot/Mini App display of old price and drops → `server/services/telegramBot.test.ts`, `src/lib/format.test.ts`, `src/pages/console/WatchlistsView.test.ts`;

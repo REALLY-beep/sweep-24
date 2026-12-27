@@ -344,7 +344,7 @@ export function SettingsView() {
       <Screw className="panel__screw panel__screw--br" />
       <div className="panel__head">
         <div>
-          <span className="mono-label">СЕКЦИЯ 04.3 / ПЕРЕНОС ДАННЫХ</span>
+          <span className="mono-label">СЕКЦИЯ 04.5 / ПЕРЕНОС ДАННЫХ</span>
           <h2 id="set-transfer-title" className="panel__title">
             Перенос данных
           </h2>
@@ -480,6 +480,143 @@ export function SettingsView() {
               )}
             </section>
           )}
+
+          {/* ── Настольное приложение: фон и автозапуск ── */}
+          {data && status && form && settings && !mini && <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">
+            <Screw className="panel__screw panel__screw--tl" />
+            <Screw className="panel__screw panel__screw--tr" />
+            <Screw className="panel__screw panel__screw--bl" />
+            <Screw className="panel__screw panel__screw--br" />
+            <div className="panel__head">
+              <div>
+                <span className="mono-label">СЕКЦИЯ 04.3 / НАСТОЛЬНОЕ ПРИЛОЖЕНИЕ</span>
+                <h2 id="set-desktop-title" className="panel__title">
+                  Фоновая работа и автозапуск
+                </h2>
+              </div>
+              {bridge && prefsApi && prefs ? (
+                <span className={cx("setdesktop-badge mono-label", prefs.background && "is-on")}>
+                  <Led tone={prefs.background ? "ink" : "dim"} />
+                  {prefs.background ? "ФОН ВКЛЮЧЁН" : "ФОН ВЫКЛЮЧЕН"}
+                </span>
+              ) : (
+                <Monitor size={18} aria-hidden="true" />
+              )}
+            </div>
+
+            {!bridge && (
+              <div className="setdesktop-note">
+                <p>
+                  Фоновая работа в трее и автозапуск доступны в настольном приложении для Windows: там фоновый режим
+                  включён по умолчанию, а «×» и «—» прячут окно в трей. Веб-версия на сервере работает круглосуточно и
+                  без окна — эти настройки ей не нужны.
+                </p>
+              </div>
+            )}
+
+            {bridge && !prefsApi && (
+              <div className="setdesktop-note">
+                <p>
+                  В этой версии настольного приложения ещё нет настроек фона. Обновите приложение до 0.7.1 или новее
+                  через «Статус работы» → «Проверить обновления».
+                </p>
+              </div>
+            )}
+
+            {bridge && prefsApi && prefsError && (
+              <div className="notice notice--err" role="alert">
+                <TriangleAlert size={15} aria-hidden="true" />
+                <span>{prefsError}</span>
+              </div>
+            )}
+
+            {bridge && prefsApi && !prefs && !prefsError && (
+              <p className="setdesktop-loading mono-label" role="status">
+                <span className="spinner" aria-hidden="true" /> ЧИТАЕМ НАСТРОЙКИ ПРИЛОЖЕНИЯ…
+              </p>
+            )}
+
+            {bridge && prefsApi && prefs && (
+              <>
+                <div className="setdesktop-state" role="status">
+                  <span className="setdesktop-state__item">
+                    <Led tone={prefs.background ? "ink" : "dim"} />
+                    <span>
+                      Фоновый режим: <b>{prefs.background ? "включён" : "выключен"}</b>
+                      {prefs.background
+                        ? " — «×» и «—» прячут окно в трей"
+                        : " — «×» завершает приложение"}
+                    </span>
+                  </span>
+                  <span className="setdesktop-state__item">
+                    <Led tone={prefs.autostart ? "ink" : "dim"} />
+                    <span>
+                      Автозапуск: <b>{prefs.autostart ? "включён" : "выключен"}</b>
+                      {prefs.autostart && prefs.background ? " — старт скрытно в трей" : ""}
+                    </span>
+                  </span>
+                </div>
+                <div className="setprefs">
+                  <div className="setpref">
+                    <div>
+                      <span className="setpref__title">Оставаться в трее после закрытия и сворачивания</span>
+                      <p className="setfield__hint">
+                        Включено по умолчанию. Кнопки «×» и «—» прячут окно в системный трей: опрос OLX.kz, поиски и
+                        уведомления продолжают работать. При первом скрытии пульт один раз покажет подсказку. Значок в
+                        трее открывает окно обратно, пункт «Выход» полностью завершает приложение.
+                      </p>
+                    </div>
+                    <Toggle
+                      checked={prefs.background}
+                      onChange={(next) => void updatePrefs({ background: next })}
+                      label="Фоновый режим"
+                      onText="В ТРЕЕ"
+                      offText="ВЫКЛ"
+                      disabled={prefsBusy}
+                      ariaLabel="Оставаться в трее после закрытия окна"
+                    />
+                  </div>
+
+                  <div className="setpref">
+                    <div>
+                      <span className="setpref__title">Запускать при входе в систему</span>
+                      <p className="setfield__hint">
+                        {!prefs.autostartSupported
+                          ? "Автозапуск доступен только в собранной настольной версии приложения."
+                          : prefs.background
+                            ? "При входе в систему пульт запустится свёрнутым в трей и сразу начнёт следить за лентой."
+                            : "При входе в систему пульт запустится как обычно — с открытым окном. Включите фоновый режим, чтобы стартовать скрытно в трей."}
+                      </p>
+                    </div>
+                    <Toggle
+                      checked={prefs.autostart}
+                      onChange={(next) => void updatePrefs({ autostart: next })}
+                      label="Автозапуск"
+                      onText="ВКЛ"
+                      offText="ВЫКЛ"
+                      disabled={prefsBusy || !prefs.autostartSupported}
+                      ariaLabel="Запускать приложение при входе в систему"
+                    />
+                  </div>
+                </div>
+                {prefs.background && !prefs.trayAvailable && (
+                  <div className="notice notice--err" role="alert">
+                    <TriangleAlert size={15} aria-hidden="true" />
+                    <span>
+                      Значок в системном трее сейчас недоступен, поэтому закрытие окна завершит приложение. Перезапустите
+                      пульт и попробуйте включить фоновый режим снова.
+                    </span>
+                  </div>
+                )}
+                {prefsNote && (
+                  <div className={cx("notice", prefsNote.type === "ok" ? "notice--ok" : "notice--err")} role="status">
+                    {prefsNote.type === "ok" ? <Check size={15} aria-hidden="true" /> : <TriangleAlert size={15} aria-hidden="true" />}
+                    <span>{prefsNote.text}</span>
+                  </div>
+                )}
+              </>
+            )}
+          </section>}
         </div>
 
         <div className="settings__col">
@@ -709,143 +846,6 @@ export function SettingsView() {
           {transferPanel}
         </div>
       </div>
-
-      {/* ── Настольное приложение: фон и автозапуск ── */}
-      {data && status && form && settings && !mini && <section className="panel setpanel setpanel--desktop" aria-labelledby="set-desktop-title">
-            <Screw className="panel__screw panel__screw--tl" />
-            <Screw className="panel__screw panel__screw--tr" />
-            <Screw className="panel__screw panel__screw--bl" />
-            <Screw className="panel__screw panel__screw--br" />
-            <div className="panel__head">
-              <div>
-                <span className="mono-label">СЕКЦИЯ 04.3 / НАСТОЛЬНОЕ ПРИЛОЖЕНИЕ</span>
-                <h2 id="set-desktop-title" className="panel__title">
-                  Фоновая работа и автозапуск
-                </h2>
-              </div>
-              {bridge && prefsApi && prefs ? (
-                <span className={cx("setdesktop-badge mono-label", prefs.background && "is-on")}>
-                  <Led tone={prefs.background ? "ink" : "dim"} />
-                  {prefs.background ? "ФОН ВКЛЮЧЁН" : "ФОН ВЫКЛЮЧЕН"}
-                </span>
-              ) : (
-                <Monitor size={18} aria-hidden="true" />
-              )}
-            </div>
-
-            {!bridge && (
-              <div className="setdesktop-note">
-                <p>
-                  Фоновая работа в трее и автозапуск доступны в настольном приложении для Windows: там фоновый режим
-                  включён по умолчанию, а «×» и «—» прячут окно в трей. Веб-версия на сервере работает круглосуточно и
-                  без окна — эти настройки ей не нужны.
-                </p>
-              </div>
-            )}
-
-            {bridge && !prefsApi && (
-              <div className="setdesktop-note">
-                <p>
-                  В этой версии настольного приложения ещё нет настроек фона. Обновите приложение до 0.7.1 или новее
-                  через «Статус работы» → «Проверить обновления».
-                </p>
-              </div>
-            )}
-
-            {bridge && prefsApi && prefsError && (
-              <div className="notice notice--err" role="alert">
-                <TriangleAlert size={15} aria-hidden="true" />
-                <span>{prefsError}</span>
-              </div>
-            )}
-
-            {bridge && prefsApi && !prefs && !prefsError && (
-              <p className="setdesktop-loading mono-label" role="status">
-                <span className="spinner" aria-hidden="true" /> ЧИТАЕМ НАСТРОЙКИ ПРИЛОЖЕНИЯ…
-              </p>
-            )}
-
-            {bridge && prefsApi && prefs && (
-              <>
-                <div className="setdesktop-state" role="status">
-                  <span className="setdesktop-state__item">
-                    <Led tone={prefs.background ? "ink" : "dim"} />
-                    <span>
-                      Фоновый режим: <b>{prefs.background ? "включён" : "выключен"}</b>
-                      {prefs.background
-                        ? " — «×» и «—» прячут окно в трей"
-                        : " — «×» завершает приложение"}
-                    </span>
-                  </span>
-                  <span className="setdesktop-state__item">
-                    <Led tone={prefs.autostart ? "ink" : "dim"} />
-                    <span>
-                      Автозапуск: <b>{prefs.autostart ? "включён" : "выключен"}</b>
-                      {prefs.autostart && prefs.background ? " — старт скрытно в трей" : ""}
-                    </span>
-                  </span>
-                </div>
-                <div className="setprefs">
-                  <div className="setpref">
-                    <div>
-                      <span className="setpref__title">Оставаться в трее после закрытия и сворачивания</span>
-                      <p className="setfield__hint">
-                        Включено по умолчанию. Кнопки «×» и «—» прячут окно в системный трей: опрос OLX.kz, поиски и
-                        уведомления продолжают работать. При первом скрытии пульт один раз покажет подсказку. Значок в
-                        трее открывает окно обратно, пункт «Выход» полностью завершает приложение.
-                      </p>
-                    </div>
-                    <Toggle
-                      checked={prefs.background}
-                      onChange={(next) => void updatePrefs({ background: next })}
-                      label="Фоновый режим"
-                      onText="В ТРЕЕ"
-                      offText="ВЫКЛ"
-                      disabled={prefsBusy}
-                      ariaLabel="Оставаться в трее после закрытия окна"
-                    />
-                  </div>
-
-                  <div className="setpref">
-                    <div>
-                      <span className="setpref__title">Запускать при входе в систему</span>
-                      <p className="setfield__hint">
-                        {!prefs.autostartSupported
-                          ? "Автозапуск доступен только в собранной настольной версии приложения."
-                          : prefs.background
-                            ? "При входе в систему пульт запустится свёрнутым в трей и сразу начнёт следить за лентой."
-                            : "При входе в систему пульт запустится как обычно — с открытым окном. Включите фоновый режим, чтобы стартовать скрытно в трей."}
-                      </p>
-                    </div>
-                    <Toggle
-                      checked={prefs.autostart}
-                      onChange={(next) => void updatePrefs({ autostart: next })}
-                      label="Автозапуск"
-                      onText="ВКЛ"
-                      offText="ВЫКЛ"
-                      disabled={prefsBusy || !prefs.autostartSupported}
-                      ariaLabel="Запускать приложение при входе в систему"
-                    />
-                  </div>
-                </div>
-                {prefs.background && !prefs.trayAvailable && (
-                  <div className="notice notice--err" role="alert">
-                    <TriangleAlert size={15} aria-hidden="true" />
-                    <span>
-                      Значок в системном трее сейчас недоступен, поэтому закрытие окна завершит приложение. Перезапустите
-                      пульт и попробуйте включить фоновый режим снова.
-                    </span>
-                  </div>
-                )}
-                {prefsNote && (
-                  <div className={cx("notice", prefsNote.type === "ok" ? "notice--ok" : "notice--err")} role="status">
-                    {prefsNote.type === "ok" ? <Check size={15} aria-hidden="true" /> : <TriangleAlert size={15} aria-hidden="true" />}
-                    <span>{prefsNote.text}</span>
-                  </div>
-                )}
-              </>
-            )}
-          </section>}
     </div>
   );
 }
