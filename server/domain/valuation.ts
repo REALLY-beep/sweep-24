@@ -70,6 +70,101 @@ const round1000 = (n: number) => Math.round(n / 1000) * 1000;
 const clamp = (n: number, a: number, b: number) => Math.min(b, Math.max(a, n));
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
+/**
+ * Скидка/наценка к рынку учитывается только за пределами рыночного диапазона.
+ * Внутри полосы [rangeLow, rangeHigh] скидки нет: discountPct = 0, discountAbs = 0.
+ * Ниже rangeLow цена дешевле рынка (положительная скидка), выше rangeHigh — дороже (отрицательная).
+ */
+export function rangeGatedDiscount(
+  price: number,
+  marketEstimate: number | null,
+  rangeLow: number | null,
+  rangeHigh: number | null
+): { discountAbs: number; discountPct: number } | null {
+  if (!Number.isFinite(price) || marketEstimate == null || !Number.isFinite(marketEstimate) || marketEstimate <= 0) {
+    return null;
+  }
+  if (
+    rangeLow != null &&
+    rangeHigh != null &&
+    Number.isFinite(rangeLow) &&
+    Number.isFinite(rangeHigh) &&
+    rangeLow <= rangeHigh &&
+    price >= rangeLow &&
+    price <= rangeHigh
+  ) {
+    return { discountAbs: 0, discountPct: 0 };
+  }
+  const discountAbs = marketEstimate - price;
+  const pct = round1((discountAbs / marketEstimate) * 100);
+  return { discountAbs, discountPct: pct === 0 ? 0 : pct };
+}
+
+/**
+ * Пересчёт старой оценки лота, оказавшегося внутри рыночного диапазона:
+ * по новому правилу скидка там не начисляется (0% / 0 ₸, вердикт «по рынку»),
+ * а скор и риск-флаги приводятся к тем же формулам, что и в buildValuation.
+ * Возвращает null, если у лота нет рыночной оценки или диапазона либо цена вне полосы.
+ */
+export function normalizeValuationInBand(
+  v: Valuation,
+  input: { price: number; latencyMs: number; condition: string }
+): Valuation | null {
+  if (
+    v.marketEstimate == null ||
+    !Number.isFinite(v.marketEstimate) ||
+    v.marketEstimate <= 0 ||
+    v.rangeLow == null ||
+    v.rangeHigh == null ||
+    v.rangeLow > v.rangeHigh ||
+    !Number.isFinite(input.price) ||
+    input.price < v.rangeLow ||
+    input.price > v.rangeHigh
+  ) {
+    return null;
+  }
+  const risk: RiskFlag[] = v.risk
+    .filter((r) => r.code !== "too_cheap")
+    .map((r) => (r.code === "new_seller" && r.severity !== "low" ? { ...r, severity: "low" } : r));
+  const suspicious = risk.some(
+    (r) => r.severity === "high" || (r.code === "too_cheap" && r.severity === "medium") || r.code === "prepay"
+  );
+  const verdict: Verdict = suspicious ? "suspicious" : "fair";
+  let score = 0;
+  const lat = input.latencyMs;
+  score += lat <= 25000 ? 12 : lat <= 60000 ? 9 : lat <= 300000 ? 6 : 3;
+  score += v.confidence === "high" ? 6 : v.confidence === "medium" ? 4 : 1;
+  score +=
+    input.condition === "like_new"
+      ? 6
+      : input.condition === "good"
+        ? 5
+        : input.condition === "used"
+          ? 3
+          : 0;
+  if (v.signals.urgent) score += 2;
+  for (const r of risk) score -= r.severity === "high" ? 40 : r.severity === "medium" ? 12 : 4;
+  score = Math.round(clamp(score, 0, 100));
+  if (verdict === "suspicious") score = Math.min(score, 32);
+  const reasons = v.reasons.map((r) =>
+    r.label === "Цена ниже рынка" ||
+    r.label === "Цена выше рынка" ||
+    r.label === "Цена на уровне рынка" ||
+    r.label === "Цена в пределах рыночного диапазона"
+      ? { label: "Цена в пределах рыночного диапазона", value: "0.0% · 0 ₸", tone: "neutral" as const }
+      : r
+  );
+  return {
+    ...v,
+    discountPct: 0,
+    discountAbs: 0,
+    score,
+    verdict,
+    risk,
+    reasons
+  };
+}
+
 function formatTenge(n: number): string {
   return `${Math.round(n).toLocaleString("ru-RU").replace(/\u00a0/g, " ")} ₸`;
 }
@@ -281,11 +376,9 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
     rangeHigh = round1000(marketEstimate * (1 + spread));
   }
 
-  const discountAbs = priced && marketEstimate != null ? marketEstimate - input.price : null;
-  const discountPct =
-    priced && marketEstimate != null && marketEstimate > 0 && discountAbs != null
-      ? round1((discountAbs / marketEstimate) * 100)
-      : null;
+  const discount = priced ? rangeGatedDiscount(input.price, marketEstimate, rangeLow, rangeHigh) : null;
+  const discountAbs = discount?.discountAbs ?? null;
+  const discountPct = discount?.discountPct ?? null;
 
   // Риск-флаги
   const risk: RiskFlag[] = [];
@@ -381,7 +474,12 @@ export function buildValuation(input: ValuationInput, comps: Comp[]): Valuation 
   }
   if (priced && discountPct != null && discountAbs != null) {
     reasons.push({
-      label: discountPct >= 1 ? "Цена ниже рынка" : discountPct <= -1 ? "Цена выше рынка" : "Цена на уровне рынка",
+      label:
+        discountPct > 0
+          ? "Цена ниже рынка"
+          : discountPct < 0
+            ? "Цена выше рынка"
+            : "Цена в пределах рыночного диапазона",
       value: `${discountPct > 0 ? "+" : ""}${discountPct.toFixed(1)}% · ${formatTenge(Math.abs(discountAbs))}`,
       tone: discountPct >= 14 ? "good" : discountPct < -8 ? "warn" : "neutral"
     });

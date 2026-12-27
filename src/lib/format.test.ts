@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatDurationMs, formatPriceDropPct, priceDropPct } from "./format";
+import { formatDiscountPct, formatDiscountToMarket, formatDurationMs, formatPriceDropPct, priceDropPct } from "./format";
 
 describe("снижение цены", () => {
   it("считает процент и метку только при снижении", () => {
@@ -12,6 +12,20 @@ describe("снижение цены", () => {
     expect(formatPriceDropPct(150_000, undefined)).toBeNull();
     expect(formatPriceDropPct(Number.NaN, 200_000)).toBeNull();
     expect(formatPriceDropPct(150_000, 0)).toBeNull();
+  });
+});
+
+describe("скидка к рынку", () => {
+  it("нулевая скидка внутри полосы показывается без минуса и наценки", () => {
+    expect(formatDiscountPct(0)).toBe("0.0%");
+    expect(formatDiscountPct(-0)).toBe("0.0%");
+    expect(formatDiscountToMarket(0)).toBe("в пределах рынка");
+    expect(formatDiscountPct(12.34)).toBe("−12.3%");
+    expect(formatDiscountPct(-9.87)).toBe("+9.9%");
+    expect(formatDiscountToMarket(12.34).replace(/\u00a0/g, " ")).toBe("−12.3% к рынку");
+    expect(formatDiscountToMarket(-9.87).replace(/\u00a0/g, " ")).toBe("+9.9% к рынку");
+    expect(formatDiscountPct(null)).toBe("—");
+    expect(formatDiscountToMarket(undefined)).toBe("—");
   });
 });
 

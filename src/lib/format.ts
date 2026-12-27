@@ -10,11 +10,12 @@ export function formatTenge(n: number | null | undefined): string {
   return `${formatNumber(n)}${NBSP}₸`;
 }
 
-/** Скидка к рынку: положительное значение — цена ниже рынка (показываем «−24.6%») */
+/** Скидка к рынку: положительное значение — цена ниже рынка (показываем «−24.6%»). */
 export function formatDiscountPct(discountPct: number | null | undefined): string {
   if (discountPct == null || !Number.isFinite(discountPct)) return "—";
+  if (discountPct === 0) return "0.0%";
   const abs = Math.abs(discountPct).toFixed(1);
-  if (discountPct >= 0) return `−${abs}%`;
+  if (discountPct > 0) return `−${abs}%`;
   return `+${abs}%`;
 }
 
@@ -32,9 +33,10 @@ export function formatPriceDropPct(price: number, previousPrice: number | null |
   return pct == null ? null : `−${pct.toFixed(1)}%`;
 }
 
-/** Подпись «к рынку»: «−24.6% к рынку» / «+12.0% к рынку» */
+/** Подпись «к рынку»: «−24.6% к рынку» / «+12.0% к рынку»; внутри полосы скидки нет */
 export function formatDiscountToMarket(discountPct: number | null | undefined): string {
   if (discountPct == null || !Number.isFinite(discountPct)) return "—";
+  if (discountPct === 0) return "в пределах рынка";
   return `${formatDiscountPct(discountPct)}${NBSP}к рынку`;
 }
 

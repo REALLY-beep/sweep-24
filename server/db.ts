@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 import type { PriceHistoryKind } from "../shared/types";
-import type { Valuation } from "./domain/valuation";
+import { normalizeValuationInBand, type Valuation } from "./domain/valuation";
 
 export type Db = DatabaseSync;
 
@@ -326,6 +326,59 @@ CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit(created_at DES
 ${LISTING_REPORTS_SCHEMA}
 `;
 
+const BAND_DISCOUNT_MIGRATION_KEY = "migration.band_discount_v1";
+
+/**
+ * Одноразовая миграция оценок, посчитанных до 1.0.3: у лотов внутри
+ * рыночного диапазона скидка больше не начисляется (0% / 0 ₸, «по рынку»).
+ */
+function migrateBandDiscounts(db: Db): void {
+  const done = db
+    .prepare("SELECT value FROM meta WHERE key = ?")
+    .get(BAND_DISCOUNT_MIGRATION_KEY) as { value: string } | undefined;
+  if (done?.value === "1") return;
+  const rows = db
+    .prepare(
+      `SELECT id, price, latency_ms, condition, valuation_json
+       FROM listings
+       WHERE market_estimate IS NOT NULL
+         AND range_low IS NOT NULL
+         AND range_high IS NOT NULL
+         AND price >= range_low
+         AND price <= range_high
+         AND discount_pct IS NOT NULL
+         AND discount_pct != 0`
+    )
+    .all() as unknown as { id: string; price: number; latency_ms: number; condition: string; valuation_json: string }[];
+  // Пустой/чистой базе не оставляем meta-ключ: иначе inspectDatabase примет её
+  // за неклассифицированную и seedDemo откажется её заполнять. Новые лоты и так
+  // считаются по новому правилу, поэтому отмечать нечего.
+  if (rows.length === 0) return;
+  const update = db.prepare(
+    "UPDATE listings SET discount_pct = ?, score = ?, verdict = ?, valuation_json = ? WHERE id = ?"
+  );
+  withTransaction(db, () => {
+    for (const row of rows) {
+      let valuation: Valuation;
+      try {
+        valuation = JSON.parse(row.valuation_json) as Valuation;
+      } catch {
+        continue;
+      }
+      const next = normalizeValuationInBand(valuation, {
+        price: row.price,
+        latencyMs: row.latency_ms,
+        condition: row.condition
+      });
+      if (!next) continue;
+      update.run(next.discountPct, next.score, next.verdict, JSON.stringify(next), row.id);
+    }
+    db.prepare(
+      "INSERT INTO meta(key, value) VALUES (?, '1') ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    ).run(BAND_DISCOUNT_MIGRATION_KEY);
+  });
+}
+
 /**
  * Идемпотентная миграция старых баз: добавляет колонки правил поиска,
  * не пересоздавая таблицы и не теряя данные. Вызывается после SCHEMA.
@@ -387,6 +440,7 @@ function migrateSchema(db: Db): void {
   );
   // Жалобы на объявления: таблица могла отсутствовать в старых базах до 1.1.
   db.exec(LISTING_REPORTS_SCHEMA);
+  migrateBandDiscounts(db);
 }
 
 const PREPARED_CACHE_LIMIT = 256;

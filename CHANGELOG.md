@@ -5,6 +5,17 @@ All notable changes to SWEEP (24) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] — 2026-12-27
+
+### Changed
+
+- **Discount to market only outside the market band:** `rangeGatedDiscount(price, marketEstimate, rangeLow, rangeHigh)` in `server/domain/valuation.ts` returns `{ discountAbs: 0, discountPct: 0 }` whenever the price is inside `[rangeLow, rangeHigh]` inclusively; `buildValuation` uses it for both comparables-based and prior-based valuations. Below `rangeLow` the discount stays positive — `(marketEstimate − price) / marketEstimate × 100` — and above `rangeHigh` it becomes negative (markup). Inside the band the explanation row reads «Цена в пределах рыночного диапазона» (`0.0% · 0 ₸`, neutral tone), `too_cheap` never fires, `new_seller` stays low, and the verdict is `fair` unless another high-severity risk applies (e.g. `prepay`); `deal` and `overpriced` now only arise outside the band. Without a valid range the previous formula is kept.
+- **Stale valuations and migration:** `normalizeValuationInBand(v, { price, latencyMs, condition })` recalculates an in-band valuation (zeroes the discount, drops `too_cheap`, lowers `new_seller` to low, recomputes score/verdict/reason); `migrateBandDiscounts` in `server/db.ts` runs from `migrateSchema`, rewrites such listings once and records `migration.band_discount_v1`. The key and UPDATEs are applied only when at least one in-band listing with a non-zero discount exists, so an empty/fresh database remains `empty` and `seedDemo` still works. `toListingDTO` in `server/services/queries.ts` additionally gates `discountPct`/`discountAbs` through `rangeGatedDiscount` and downgrades stale `deal`/`overpriced` verdicts inside the band to `fair` (leaving `suspicious` intact) even before the migration runs.
+- **Zero-discount formatting and UI:** `formatDiscountPct(0)` returns `0.0%`, `formatDiscountToMarket(0)` returns «в пределах рынка», and the `Inspector` strip shows `0.0%` for values within ±0.05 instead of `−0.0%`.
+- **Docs and landing:** `README.md`, `README.ru.md`, the built-in manual (`src/pages/console/ManualView.tsx`), `AGENTS.md`, `COMPARISON.md`, `COMPARISON.ru.md` and the landing (`src/pages/LandingPage.tsx` feature card, FAQ and static sample — now 185 000 ₸ vs market ~272 000 ₸, 32.0% deal below the 204 000 ₸ lower bound) describe the band rule.
+- **Docs and version (1.0.3):** bumped to 1.0.3 in `package.json`, `desktop/package.json`, `package-lock.json` and `src/lib/build.ts`; release artifacts are now `SWEEP-24-1.0.3-win32-x64.zip` and `SWEEP-24-Setup-1.0.3.exe`; `README.md`, `README.ru.md`, `AGENTS.md`, `CONTRIBUTING.md`, `COMPARISON.md` and `COMPARISON.ru.md` updated. The suite is now **825 tests in 63 files**.
+- **Tests:** +8 tests — `server/domain/valuation.test.ts` (16, +4: band boundaries, comparables and prior builds, stale-valuation normalization), `server/services/queries.test.ts` (23, +1: DTO gating and verdict downgrade), `server/services/notifications.test.ts` (32, +2: `migration.band_discount_v1` migration and no key on an empty database), `src/lib/format.test.ts` (3, +1: zero-discount formatting).
+
 ## [1.0.2] — 2026-12-26
 
 ### Changed

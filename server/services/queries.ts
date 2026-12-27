@@ -24,7 +24,7 @@ import { getNotificationStatus } from "./notifications";
 import { isPaidActive } from "./subscriptions";
 import { FREE_MAX_ACTIVE_WATCHLISTS } from "../../shared/subscription";
 import { fuzzyTokenEquals, norm, translit, words } from "../domain/text";
-import type { Valuation } from "../domain/valuation";
+import { rangeGatedDiscount, type Valuation } from "../domain/valuation";
 import { syncWatchlistKey } from "../../shared/sync";
 
 const HOUR = 3600 * 1000;
@@ -46,6 +46,19 @@ function parseValuation(json: string): Valuation | null {
 
 export function toListingDTO(row: ListingRow, valuation?: Valuation | null): ListingDTO {
   const val = valuation !== undefined ? valuation : parseValuation(row.valuation_json);
+  const storedDiscountPct = row.discount_pct;
+  const gated =
+    storedDiscountPct != null
+      ? rangeGatedDiscount(row.price, row.market_estimate, row.range_low, row.range_high)
+      : null;
+  const discountPct = storedDiscountPct == null ? null : gated?.discountPct ?? storedDiscountPct;
+  const discountAbs =
+    storedDiscountPct == null
+      ? null
+      : gated?.discountAbs ?? (row.market_estimate != null ? row.market_estimate - row.price : null);
+  const storedVerdict = (row.verdict ?? "unknown") as Verdict;
+  const verdict: Verdict =
+    discountPct === 0 && (storedVerdict === "deal" || storedVerdict === "overpriced") ? "fair" : storedVerdict;
   return {
     id: row.id,
     source: row.source,
@@ -80,10 +93,10 @@ export function toListingDTO(row: ListingRow, valuation?: Valuation | null): Lis
     marketEstimate: row.market_estimate,
     rangeLow: row.range_low,
     rangeHigh: row.range_high,
-    discountPct: row.discount_pct,
-    discountAbs: row.discount_pct != null && row.market_estimate != null ? row.market_estimate - row.price : null,
+    discountPct,
+    discountAbs,
     score: row.score,
-    verdict: (row.verdict ?? "unknown") as Verdict,
+    verdict,
     confidence: row.confidence as ListingDTO["confidence"],
     comps: row.comps,
     favorite: Boolean(row.favorite),

@@ -66,7 +66,11 @@ export function Inspector({ detail, now, onBack, onPatched, onReport, reported =
   const priceLabelPos = Math.max(14, Math.min(86, pricePos));
 
   const stripDiscount =
-    l.discountPct == null ? "—" : `${l.discountPct >= 0 ? "-" : "+"}${Math.abs(l.discountPct).toFixed(1)}%`;
+    l.discountPct == null
+      ? "—"
+      : Math.abs(l.discountPct) < 0.05
+        ? "0.0%"
+        : `${l.discountPct > 0 ? "-" : "+"}${Math.abs(l.discountPct).toFixed(1)}%`;
 
   return (
     <div className="insp">

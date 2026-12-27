@@ -12,7 +12,7 @@ import { matchAndAlert, notifyPriceDrop } from "../domain/alerts";
 import { parseQuery } from "../domain/normalize";
 import { buildValuation } from "../domain/valuation";
 import { seededRnd } from "../domain/demo";
-import { seedDemo } from "../domain/seed";
+import { inspectDatabase, seedDemo } from "../domain/seed";
 import { activateSubscription } from "./subscriptions";
 import {
   NOTIFICATION_LAST_DIGEST_META_KEY,
@@ -399,6 +399,127 @@ describe("миграция схемы уведомлений", () => {
     ).toBe(1);
     again.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("мигрирует старую скидку внутри рыночной полосы, не трогает лоты ниже полосы и идемпотентна", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-band-migrate-"));
+    const file = path.join(dir, "old.db");
+    const input = {
+      modelKey: "iphone-13",
+      storageGb: 128,
+      price: 120000,
+      city: "Алматы",
+      condition: "good" as const,
+      title: "iPhone 13 128GB",
+      description: "Состояние хорошее, без дефектов",
+      hasPhoto: true,
+      sellerNew: false,
+      sellerRating: 4.8,
+      sellerListings: 4,
+      latencyMs: 5000
+    };
+    const comps = [{ price: 200000, city: "Алматы", condition: "good" as const, storageGb: 128 }];
+    const fresh = buildValuation(input, comps);
+    expect(fresh.rangeLow).toBe(120000);
+    expect(fresh.discountPct).toBe(0);
+    expect(fresh.verdict).toBe("fair");
+    const legacy = {
+      ...fresh,
+      discountPct: 25,
+      discountAbs: 40000,
+      verdict: "deal" as const,
+      score: 77,
+      risk: [
+        ...fresh.risk,
+        { code: "too_cheap" as const, label: "Скидка 25% — проверь историю продавца", severity: "low" as const }
+      ],
+      reasons: fresh.reasons.map((r) =>
+        r.label === "Цена в пределах рыночного диапазона"
+          ? { label: "Цена ниже рынка", value: "+25.0% · 40 000 ₸", tone: "good" as const }
+          : r
+      )
+    };
+    const below = buildValuation({ ...input, price: 100000 }, comps);
+    expect(below.discountPct).toBeGreaterThan(0);
+    expect(below.verdict).toBe("deal");
+
+    const db = openDb(file);
+    const baseRow = {
+      source: "olx" as const,
+      title: "iPhone 13 128GB",
+      description: "Состояние хорошее, без дефектов",
+      city: "Алматы",
+      modelKey: "iphone-13",
+      modelName: "iPhone 13",
+      brand: "Apple",
+      storageGb: 128,
+      ramGb: null,
+      condition: "good",
+      sellerName: "Продавец",
+      sellerRating: 4.8,
+      sellerListings: 4,
+      sellerNew: false,
+      hasPhoto: true,
+      postedAt: NOW - 3000,
+      caughtAt: NOW,
+      latencyMs: 5000
+    };
+    insertListing(db, {
+      ...baseRow,
+      id: "legacy-band",
+      externalId: "legacy-band",
+      url: "https://www.olx.kz/d/obyavlenie/legacy-band.html",
+      price: 120000,
+      valuation: legacy
+    });
+    insertListing(db, {
+      ...baseRow,
+      id: "legacy-below",
+      externalId: "legacy-below",
+      url: "https://www.olx.kz/d/obyavlenie/legacy-below.html",
+      price: 100000,
+      valuation: below
+    });
+    expect(getMeta(db, "migration.band_discount_v1")).toBeNull();
+    db.close();
+
+    const reopened = openDb(file);
+    expect(getMeta(reopened, "migration.band_discount_v1")).toBe("1");
+    const bandRow = reopened
+      .prepare("SELECT discount_pct, score, verdict, valuation_json FROM listings WHERE id = 'legacy-band'")
+      .get() as { discount_pct: number; score: number; verdict: string; valuation_json: string };
+    expect(bandRow.discount_pct).toBe(0);
+    expect(bandRow.score).toBe(fresh.score);
+    expect(bandRow.verdict).toBe("fair");
+    const parsed = JSON.parse(bandRow.valuation_json) as typeof fresh;
+    expect(parsed.discountPct).toBe(0);
+    expect(parsed.discountAbs).toBe(0);
+    expect(parsed.score).toBe(fresh.score);
+    expect(parsed.verdict).toBe("fair");
+    expect(parsed.risk.map((r) => r.code)).not.toContain("too_cheap");
+    expect(parsed.reasons.find((r) => r.label === "Цена в пределах рыночного диапазона")?.value).toBe("0.0% · 0 ₸");
+
+    const belowRow = reopened
+      .prepare("SELECT discount_pct, verdict FROM listings WHERE id = 'legacy-below'")
+      .get() as { discount_pct: number; verdict: string };
+    expect(belowRow.discount_pct).toBe(below.discountPct);
+    expect(belowRow.verdict).toBe(below.verdict);
+    reopened.close();
+
+    const again = openDb(file);
+    const bandAgain = again
+      .prepare("SELECT discount_pct, score, verdict FROM listings WHERE id = 'legacy-band'")
+      .get() as { discount_pct: number; score: number; verdict: string };
+    expect(bandAgain).toEqual({ discount_pct: 0, score: fresh.score, verdict: "fair" });
+    again.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("не создаёт ключ миграции скидок в пустой базе", () => {
+    const db = openDb(":memory:");
+    expect(getMeta(db, "migration.band_discount_v1")).toBeNull();
+    expect(inspectDatabase(db).kind).toBe("empty");
+    db.close();
   });
 
   it("служебные ключи уведомлений не мешают считать пустую базу пустой, а seedDemo чистит очередь", () => {

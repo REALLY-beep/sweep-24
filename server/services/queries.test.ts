@@ -14,6 +14,7 @@ import {
   normalizeWatchlistName,
   searchListings,
   setWatchlistActive,
+  toListingDTO,
   updateListing,
   updateWatchlist,
   validateWatchlistName,
@@ -244,6 +245,57 @@ describe("поиск по ленте", () => {
     expect(unknownDetails?.discountPct).toBeNull();
     expect(unknownDetails?.discountAbs).toBeNull();
     expect(unknownDetails?.marketEstimate).toBeNull();
+    fresh.close();
+  });
+
+  it("DTO обнуляет старую скидку внутри полосы и понижает deal/overpriced до fair", () => {
+    const fresh = openDb(":memory:");
+    const freshVal = insertCustomListing(fresh, {
+      id: "band-1",
+      caughtAt: NOW - 1000,
+      price: 170000,
+      modelKey: "iphone-13",
+      storageGb: 128
+    });
+    expect(freshVal.rangeLow!).toBeLessThan(170000);
+    expect(freshVal.rangeHigh!).toBeGreaterThan(170000);
+    expect(freshVal.discountPct).toBe(0);
+    expect(freshVal.verdict).toBe("fair");
+
+    const legacyVal = {
+      ...freshVal,
+      discountPct: 12.5,
+      discountAbs: freshVal.marketEstimate! - 170000,
+      verdict: "deal",
+      score: 88
+    };
+    const stale = (verdict: string, discountPct: number) => {
+      fresh
+        .prepare("UPDATE listings SET discount_pct = ?, score = ?, verdict = ?, valuation_json = ? WHERE id = ?")
+        .run(discountPct, 88, verdict, JSON.stringify({ ...legacyVal, verdict, discountPct }), "band-1");
+      const row = getListingRow(fresh, "band-1")!;
+      const dto = toListingDTO(row);
+      expect(dto.discountPct).toBe(0);
+      expect(dto.discountAbs).toBe(0);
+      return { dto, row };
+    };
+
+    const { dto: dealDto } = stale("deal", 12.5);
+    expect(dealDto.verdict).toBe("fair");
+    expect(stale("overpriced", -9.5).dto.verdict).toBe("fair");
+    expect(stale("suspicious", 5).dto.verdict).toBe("suspicious");
+
+    const { dto, row } = stale("deal", 12.5);
+    expect(row.discount_pct).toBe(12.5);
+    expect(dto.risk.map((r) => r.code)).not.toContain("too_cheap");
+    const detail = getListingDetail(fresh, "band-1");
+    expect(detail?.discountPct).toBe(0);
+    expect(detail?.discountAbs).toBe(0);
+    expect(detail?.verdict).toBe("fair");
+    const feed = searchListings(fresh, { limit: 100, now: NOW }).items.find((l) => l.id === "band-1");
+    expect(feed?.discountPct).toBe(0);
+    expect(feed?.discountAbs).toBe(0);
+    expect(feed?.verdict).toBe("fair");
     fresh.close();
   });
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { priorPrice } from "./ontology";
-import { buildValuation, type Comp, type ValuationInput } from "./valuation";
+import { buildValuation, normalizeValuationInBand, rangeGatedDiscount, type Comp, type Valuation, type ValuationInput } from "./valuation";
 
 const baseInput: ValuationInput = {
   modelKey: "iphone-13",
@@ -255,5 +255,131 @@ describe("оценщик стоимости", () => {
       expect(v.risk.find((r) => r.code === "prepay")?.severity, text).toBe("high");
       expect(v.verdict, text).toBe("suspicious");
     }
+  });
+
+  it("rangeGatedDiscount обнуляет скидку внутри полосы включительно и считает её только за границами", () => {
+    expect(rangeGatedDiscount(160000, 160000, 120000, 200000)).toEqual({ discountAbs: 0, discountPct: 0 });
+    expect(rangeGatedDiscount(120000, 160000, 120000, 200000)).toEqual({ discountAbs: 0, discountPct: 0 });
+    expect(rangeGatedDiscount(200000, 160000, 120000, 200000)).toEqual({ discountAbs: 0, discountPct: 0 });
+    expect(rangeGatedDiscount(100000, 160000, 120000, 200000)).toEqual({ discountAbs: 60000, discountPct: 37.5 });
+    expect(rangeGatedDiscount(220000, 160000, 120000, 200000)).toEqual({ discountAbs: -60000, discountPct: -37.5 });
+    // Без диапазона поведение прежнее: скидка считается от рынка.
+    expect(rangeGatedDiscount(160000, 160000, null, null)).toEqual({ discountAbs: 0, discountPct: 0 });
+    expect(rangeGatedDiscount(100000, 160000, null, null)).toEqual({ discountAbs: 60000, discountPct: 37.5 });
+    expect(rangeGatedDiscount(100000, 0, 120000, 200000)).toBeNull();
+    expect(rangeGatedDiscount(Number.NaN, 160000, 120000, 200000)).toBeNull();
+    // Перевёрнутый диапазон не гейтит скидку.
+    expect(rangeGatedDiscount(100000, 160000, 200000, 120000)).toEqual({ discountAbs: 60000, discountPct: 37.5 });
+  });
+
+  it("по кампарам: внутри полосы 0% и fair, ниже rangeLow — скидка, выше rangeHigh — наценка", () => {
+    const comps: Comp[] = [
+      { price: 180000, city: "Алматы", condition: "good" },
+      { price: 175000, city: "Алматы", condition: "good" },
+      { price: 190000, city: "Алматы", condition: "good" },
+      { price: 200000, city: "Шымкент", condition: "good" }
+    ];
+    const ref = buildValuation({ ...baseInput, price: 150000 }, comps);
+    const estimate = ref.marketEstimate!;
+    const low = ref.rangeLow!;
+    const high = ref.rangeHigh!;
+    expect(low).toBeLessThan(estimate);
+    expect(estimate).toBeLessThan(high);
+
+    for (const price of [low, estimate, high]) {
+      const v = buildValuation({ ...baseInput, price }, comps);
+      expect(v.discountPct, `цена ${price}`).toBe(0);
+      expect(v.discountAbs, `цена ${price}`).toBe(0);
+      expect(v.verdict, `цена ${price}`).toBe("fair");
+      expect(v.risk.map((r) => r.code), `цена ${price}`).not.toContain("too_cheap");
+      const reason = v.reasons.find((r) => r.label === "Цена в пределах рыночного диапазона");
+      expect(reason?.value, `цена ${price}`).toBe("0.0% · 0 ₸");
+      expect(reason?.tone, `цена ${price}`).toBe("neutral");
+    }
+
+    const below = buildValuation({ ...baseInput, price: low - 1000 }, comps);
+    expect(below.discountAbs).toBe(estimate - (low - 1000));
+    expect(below.discountPct).toBeGreaterThan(0);
+    expect(below.verdict).toBe("deal");
+
+    const above = buildValuation({ ...baseInput, price: high + 1000 }, comps);
+    expect(above.discountAbs).toBe(estimate - (high + 1000));
+    expect(above.discountPct).toBeLessThan(0);
+    expect(above.verdict).toBe("overpriced");
+  });
+
+  it("по приору: внутри полосы скидки нет, за границами — скидка и наценка", () => {
+    const ref = buildValuation({ ...baseInput, price: 150000 }, []);
+    expect(ref.method).toBe("prior");
+    const estimate = ref.marketEstimate!;
+    const low = ref.rangeLow!;
+    const high = ref.rangeHigh!;
+
+    for (const price of [low, estimate, high]) {
+      const v = buildValuation({ ...baseInput, price }, []);
+      expect(v.discountPct, `цена ${price}`).toBe(0);
+      expect(v.discountAbs, `цена ${price}`).toBe(0);
+      expect(v.verdict, `цена ${price}`).toBe("fair");
+      expect(v.reasons.find((r) => r.label === "Цена в пределах рыночного диапазона")?.value).toBe("0.0% · 0 ₸");
+    }
+
+    const below = buildValuation({ ...baseInput, price: low - 10000 }, []);
+    expect(below.discountPct).toBeGreaterThan(0);
+    expect(below.discountAbs).toBe(estimate - (low - 10000));
+    expect(below.verdict).toBe("deal");
+
+    const above = buildValuation({ ...baseInput, price: high + 10000 }, []);
+    expect(above.discountPct).toBeLessThan(0);
+    expect(above.verdict).toBe("overpriced");
+  });
+
+  it("normalizeValuationInBand приводит старую оценку внутри полосы к свежей без скидки", () => {
+    const comps: Comp[] = [
+      { price: 180000, city: "Алматы", condition: "good" },
+      { price: 175000, city: "Алматы", condition: "good" },
+      { price: 190000, city: "Алматы", condition: "good" },
+      { price: 200000, city: "Шымкент", condition: "good" }
+    ];
+    const input: ValuationInput = {
+      ...baseInput,
+      price: 150000,
+      sellerNew: true,
+      sellerRating: null,
+      sellerListings: 0
+    };
+    const ref = buildValuation(input, comps);
+    const low = ref.rangeLow!;
+    const high = ref.rangeHigh!;
+    const price = low + 1000;
+    const fresh = buildValuation({ ...input, price }, comps);
+    expect(fresh.discountPct).toBe(0);
+    expect(fresh.verdict).toBe("fair");
+
+    const legacy: Valuation = {
+      ...fresh,
+      discountPct: 24.1,
+      discountAbs: fresh.marketEstimate! - price,
+      verdict: "deal",
+      score: 88,
+      risk: [
+        { code: "too_cheap", label: "Скидка 24% — проверь историю продавца", severity: "low" },
+        { code: "new_seller", label: "Новый продавец без истории", severity: "medium" }
+      ],
+      reasons: fresh.reasons.map((r) =>
+        r.label === "Цена в пределах рыночного диапазона"
+          ? { label: "Цена ниже рынка", value: "+20.0% · 40 000 ₸", tone: "good" }
+          : r
+      )
+    };
+
+    const normalized = normalizeValuationInBand(legacy, {
+      price,
+      latencyMs: input.latencyMs,
+      condition: input.condition
+    });
+    expect(normalized).toEqual(fresh);
+
+    expect(normalizeValuationInBand(legacy, { price: low - 1, latencyMs: input.latencyMs, condition: input.condition })).toBeNull();
+    expect(normalizeValuationInBand(legacy, { price: high + 1, latencyMs: input.latencyMs, condition: input.condition })).toBeNull();
   });
 });
